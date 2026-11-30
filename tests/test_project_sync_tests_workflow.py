@@ -11,6 +11,17 @@ WORKFLOW = ROOT / ".github" / "workflows" / "project-sync-tests.yml"
 
 
 class ProjectSyncTestsWorkflowTests(unittest.TestCase):
+    def test_invalid_pr_metadata_precedes_dependency_install_and_tests(self) -> None:
+        source = WORKFLOW.read_text(encoding="utf-8")
+        verify = source.split("  verify:", 1)[1].split("  mcp-stdio-python311:", 1)[0]
+        metadata = verify.index("      - name: Validate PR owner metadata")
+        install = verify.index("      - name: Install MCP runtime dependencies")
+        unit = verify.index("      - name: Unit tests")
+        self.assertLess(metadata, install)
+        self.assertLess(install, unit)
+        self.assertIn("if: github.event_name == 'pull_request'", verify[metadata:install])
+        self.assertNotIn("continue-on-error:", verify[metadata:install])
+
     def test_main_push_filter_covers_feature_spec_and_operations_routes(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         push = re.search(
