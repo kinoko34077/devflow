@@ -304,6 +304,26 @@ class GoalPlanAssessmentTests(unittest.TestCase):
                     self.assertEqual(main(), 0)
                     self.assertIn("SKIPPED_NO_DECLARED_PLAN", output.call_args.args[0])
 
+    def test_optional_pilot_routes_only_declaration_candidates_before_runner(self):
+        from tools.outcome_observation_pilot import BEGIN as OUTCOME_BEGIN, END as OUTCOME_END
+
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/goal-plan-assessment-pilot.yml"
+        source = workflow.read_text(encoding="utf-8")
+        job = source.split("  assess-declared-plan:", 1)[1]
+        route, separator, _ = job.partition("    runs-on:")
+        self.assertTrue(separator)
+        self.assertIn("    if: >-", route)
+        self.assertIn("github.event.pull_request.body == null ||", route)
+        # Both delimiters of each optional declaration must remain candidates:
+        # a partial, duplicate, or malformed declaration is not a no-packet skip.
+        markers = (PLAN_MARKER_START, PLAN_MARKER_END, OUTCOME_BEGIN, OUTCOME_END)
+        expected = [f"contains(github.event.pull_request.body, '{marker}')" for marker in markers]
+        condition = " ".join(route.split("    if: >-", 1)[1].split())
+        self.assertEqual(
+            condition,
+            "${{ github.event.pull_request.body == null || " + " || ".join(expected) + " }}",
+        )
+
     def test_existing_gate_keeps_read_permissions_and_runs_plan_check_on_pull_requests(self):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/goal-plan-assessment-pilot.yml"
         source = workflow.read_text(encoding="utf-8")
