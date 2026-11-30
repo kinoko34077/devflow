@@ -18,6 +18,17 @@ class RepositoryBootstrapWorkflowTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", text)
         self.assertNotIn("schedule:", text)
 
+    def test_noncandidate_issue_events_skip_runner_before_actor_admission(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        admission = text[text.index("  actor-admission:"):text.index("  validate:")]
+        prefix = re.search(r'^TITLE_PREFIX = "([^"]+)"$', CLI.read_text(encoding="utf-8"), re.M)
+        self.assertIsNotNone(prefix)
+        condition = "    if: ${{ startsWith(github.event.issue.title, '" + prefix.group(1) + "') }}"
+        self.assertIn(condition, admission.splitlines())
+        self.assertLess(admission.index(condition), admission.index("runs-on:"))
+        self.assertIn("needs: actor-admission", text)
+        self.assertIn("needs: [actor-admission, validate]", text)
+
     def test_validation_job_has_no_bootstrap_secret_and_provision_is_gated(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         validate_start = text.index("  validate:")
