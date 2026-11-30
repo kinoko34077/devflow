@@ -809,12 +809,22 @@ class NativeCIEvidenceCLITests(unittest.TestCase):
         self.f.pr["body"] += "\nPRIVATE_BODY_NOT_RETURNED"
         status, result, calls = self.run_cli(
             ["ci-pr-evidence", "--repository", self.repo, "--pr-number", "7"])
-        self.assertEqual((status, calls, len(self.f.calls)), (0, 1, 2))
+        self.assertEqual((status, calls, len(self.f.calls)), (0, 1, 3))
         self.assertEqual(result["metadata"]["status"], "VALID")
         self.assertEqual(result["candidate"]["kind"], "SYNTHETIC_MERGE")
         self.assertIsNone(result["tested_tree"])
         self.assertNotIn("PRIVATE_BODY_NOT_RETURNED", json.dumps(result))
         self.assertFalse(result["can_authorize_execution"])
+        self.assertFalse(result["can_skip_verification"])
+
+    def test_stale_base_does_not_hide_valid_metadata_or_prove_tree(self):
+        self.f.branch["commit"]["sha"] = "f" * 40
+        status, result, _ = self.run_cli(
+            ["ci-pr-evidence", "--repository", self.repo, "--pr-number", "7"])
+        self.assertEqual(status, 0)
+        self.assertEqual(result["metadata"]["status"], "VALID")
+        self.assertEqual(result["candidate"]["reason"], "CANDIDATE_BASE_STALE")
+        self.assertIsNone(result["tested_tree"])
         self.assertFalse(result["can_skip_verification"])
 
     def test_native_run_job_result_not_code_equivalence(self):

@@ -38,6 +38,7 @@ class ReaderFixture:
     def __init__(self):
         self.pr = copy.deepcopy(PR)
         self.commit = copy.deepcopy(COMMIT)
+        self.branch = {"name": "main", "commit": {"sha": BASE}}
         self.run = copy.deepcopy(RUN)
         self.jobs = {"total_count": 1, "jobs": [copy.deepcopy(JOB)]}
         self.calls = []
@@ -57,6 +58,8 @@ class ReaderFixture:
             return self.pr
         if suffix == "git/commits/" + MERGE:
             return self.commit
+        if suffix == "branches/main":
+            return self.branch
         if suffix == "actions/workflows/13/runs":
             self.fixed_query = urlsplit(url).query
             return (self.workflow_runs if self.workflow_runs is not None
@@ -84,7 +87,8 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertEqual(result["candidate"]["tree_sha"], TREE)
         self.assertEqual(result["candidate"]["kind"], "SYNTHETIC_MERGE")
         self.assertIsNone(result["tested_tree"])
-        self.assertEqual(len(f.calls), 2)
+        self.assertEqual(len(f.calls), 3)
+        self.assertEqual(result["live_base_sha"], BASE)
         original_digest = result["metadata"]["input_digest"]
         f.pr["body"] = "unrelated text"
         edited = f.read_pr()
@@ -99,6 +103,47 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertEqual(r["candidate"]["reason"], "CANDIDATE_PARENT_MISMATCH")
         self.assertEqual(r["metadata"]["status"], "VALID")
 
+    def test_stale_pr_snapshot_and_matching_merge_parents_are_not_current(self):
+        f = ReaderFixture()
+        f.branch["commit"]["sha"] = "f" * 40
+        r = f.read_pr()
+        self.assertEqual(r["candidate"]["reason"], "CANDIDATE_BASE_STALE")
+        self.assertEqual(r["live_base_sha"], "f" * 40)
+        self.assertEqual(r["metadata"]["status"], "VALID")
+        self.assertNotIn("tree_sha", r["candidate"])
+        self.assertIsNone(r["tested_tree"])
+        self.assertEqual(len(f.calls), 3)
+
+    def test_live_base_unavailable_or_wrong_identity_keeps_metadata(self):
+        for branch in ({"name": "other", "commit": {"sha": BASE}},
+                       {"name": "main", "commit": {"sha": "bad"}},
+                       {"name": "main", "commit": None}, None):
+            with self.subTest(branch=branch):
+                f = ReaderFixture()
+                f.branch = branch
+                r = f.read_pr()
+                self.assertEqual(r["candidate"]["reason"], "LIVE_BASE_HEAD_UNAVAILABLE")
+                self.assertEqual(r["metadata"]["status"], "VALID")
+        f = ReaderFixture()
+        f.failed.add(f"/repos/{REPO}/branches/main")
+        self.assertEqual(f.read_pr()["candidate"]["reason"], "LIVE_BASE_HEAD_UNAVAILABLE")
+
+    def test_branch_name_is_not_a_path_or_tag_alias(self):
+        f = ReaderFixture()
+        for name in ("../main", "a/../main", "/main", "main/", "", "a//b", "a?b"):
+            with self.subTest(name=name), self.assertRaises(DevflowMCPError):
+                f.reader.get_branch_head(REPO, name)
+        self.assertEqual(f.calls, [])
+
+    def test_branch_with_slash_is_one_encoded_parameter(self):
+        observed = []
+        def transport(url, headers):
+            observed.append(urlsplit(url).path)
+            return {"name": "release/v1", "commit": {"sha": BASE}}
+        self.assertEqual(GitHubReader(transport=transport).get_branch_head(
+            REPO, "release/v1"), BASE)
+        self.assertEqual(observed, [f"/repos/{REPO}/branches/release%2Fv1"])
+
     def test_candidate_failure_preserves_metadata(self):
         f = ReaderFixture()
         f.failed.add(f"/repos/{REPO}/git/commits/{MERGE}")
@@ -110,7 +155,9 @@ class NativeEvidenceTests(unittest.TestCase):
         f = ReaderFixture()
         f.pr.update(state="closed", merged=True)
         f.commit["parents"] = [{"sha": BASE}]
+        f.failed.add(f"/repos/{REPO}/branches/main")
         r = f.read_pr()
+        self.assertEqual(len(f.calls), 2)
         self.assertEqual(r["candidate"]["kind"], "MERGED_COMMIT")
         self.assertIsNone(r["tested_tree"])
 

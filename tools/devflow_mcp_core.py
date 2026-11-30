@@ -468,6 +468,22 @@ class GitHubReader:
             raise DevflowMCPError("Invalid GitHub pull request response.")
         return result
 
+    def get_branch_head(self, repository: str, branch: str) -> str:
+        """Observe one exact branch head; never resolve a tag or a SHA alias."""
+        if (not isinstance(branch, str) or not branch
+                or any(not part or part in (".", "..") for part in branch.split("/"))
+                or any(ord(ch) < 33 or ord(ch) == 127 or ch in "\\~^:?*[" for ch in branch)
+                or ".." in branch or "@{" in branch):
+            raise DevflowMCPError("Invalid Git branch name.")
+        encoded = urllib.parse.quote(branch, safe="")
+        result = self._read(self._repository_url(repository, f"branches/{encoded}"))
+        commit = result.get("commit") if isinstance(result, dict) else None
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        if (not isinstance(result, dict) or result.get("name") != branch
+                or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)):
+            raise DevflowMCPError("Git branch head identity unavailable.")
+        return sha
+
     def get_git_commit(self, repository: str, sha: str) -> dict[str, Any]:
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
             raise DevflowMCPError("Invalid Git commit SHA.")

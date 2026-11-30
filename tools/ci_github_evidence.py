@@ -113,6 +113,18 @@ def read_pr_verification(reader: GitHubReader, repository: str, number: int) -> 
                 [_object(parent).get("sha") for parent in parents] != [base["sha"], head["sha"]]):
             result["candidate"] = _read_failure("CANDIDATE_PARENT_MISMATCH")
             return result
+        # GitHub's PR base snapshot and merge ref can both be stale after
+        # main advances. Compare the actual target branch before presenting
+        # a synthetic candidate as current; do not refresh a historical merge.
+        try:
+            live_base = reader.get_branch_head(repository, base.get("ref"))
+        except DevflowMCPError:
+            result["candidate"] = _read_failure("LIVE_BASE_HEAD_UNAVAILABLE")
+            return result
+        result["live_base_sha"] = live_base
+        if live_base != base["sha"]:
+            result["candidate"] = _read_failure("CANDIDATE_BASE_STALE")
+            return result
     result["candidate"] = {
         "status": "OBSERVED", "kind": kind, "sha": candidate_sha, "tree_sha": tree,
         "source_ref": f"https://github.com/{repository}/commit/{candidate_sha}",
