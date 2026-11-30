@@ -31,6 +31,13 @@ Owner: [devflow #1121](https://github.com/kinoko34077/devflow/issues/1121)。状
 - 観測は原子的でない。実行直前には必要なsource revalidationを行う。R1残存/R3で信頼できる実checkout・検証定義・実解決依存・環境の証拠を最小限記録する契約を実証する。高価なログ走査や無条件再実行を前提にしない。native run/job観測と実コード保証の意味を混同しない。
 
 
+## 既存read-only CLI接続（R2先行・native観測限定）
+
+既存の `python -m tools.devflow_read_cli` に `ci-pr-evidence --repository OWNER/REPO --pr-number N` と `ci-run-evidence --repository OWNER/REPO --run-id N` を追加する。既存認証・reader・R1原典観測を直接利用し、他操作の引数や混合targetを拒否。新しいアクセス権、ログ/PR本文の出力、任意receipt・host policyの入力、取得器の複製は行わない。
+
+JSONは現行のPR metadata/candidateまたはrun/jobの観測に限定し、can_authorize_execution=false・can_skip_verification=false・requires_source_revalidation=true。終了値0はOBSERVEDの意味のみ（失敗したrunも観測可能、候補tree未確認も区別）。UNKNOWN/PARTIAL/引数不正は2。native REUSE_CANDIDATEは当該run/job結果の観測でありテスト済みtree・別保証・統合可否を証明しない。一般CI等価性・真正receipt接続・MCP公開tool/既存workflow変更は未受入のまま。
+
+
 ## 実行証拠の結合（R1）
 
 `read_execution_verification` は既存native run/job観測を利用する内部入口。特定のコード実行保証に限り、`ExecutionInputs` で実checkoutのtree SHA、検証定義、実解決環境、実解決依存、適用policyの各SHA-256を比較する。metadata等の別保証にこの次元を強制しない。ハッシュ対象と正規化は保証ownerの信頼済み収集契約が定める（この入口はハッシュから実行内容を推定しない）。
@@ -39,3 +46,21 @@ Owner: [devflow #1121](https://github.com/kinoko34077/devflow/issues/1121)。状
 - repo/guarantee、run ID・workflow ID/path/event/head、最新job一覧上のjob ID/name/attemptを照合する。jobの実checkout SHAは既存GitHubReaderのcommit GETでtreeを再確認。PR event headのtreeをtested_treeへ転記しない。欠落・不一致・不正・部分観測はUNKNOWN/HOLDで当該保証の省略不可。
 - 正常結合後のみtested_treeを返し、既存 `assess_verification` で要求の全入力と観測・現在結果・期限を比較する。現行workflow/jobの非成功は成功証拠にならず、期限切れやidentity差はRUN。REUSE_CANDIDATEは既存gateの解除ではない。原典再検証が必要。
 - 本段階のfixtureは信頼済み収集側を模擬し、結合と同等判定のみ実証する。実GitHub runに真正receiptがない場合は従来通りtested_tree未知。次に保護された実行主体による測定・証拠配送・認証の実証を行う。既存MCP専用release gate、CI実行、権限、公開、保存、consumerは変更しない。
+
+
+## 固定供給候補のnative証拠（R1・Base #66接続）
+
+初回の承認済み固定版供給に一般的なコード等価性・全consumer展開を前提としない。保護されたpolicy側で選択済みの固定repo/ID、channel、policy revision、commit、branch、workflow ID/path、必須job名を `FixedSourceRequirement` に渡す。既存 `GitHubReader` のexact workflow push照会と `read_run_verification` の最新job・run再照合を使用し、対象runの一意性、repo/head repo ID、head/branch/workflow/event、成功・必須jobの一意な成功、commit treeを確認する。
+
+`NATIVE_SOURCE_CANDIDATE` は指定固定版のnative成功と供給元treeの観測結果だけを表す。実行済みtreeは推定せず `tested_tree=null`、`can_authorize_execution=false`。取得不能・曖昧・drift・欠落はUNKNOWN、非成功はNOT_SUCCESSFUL。正規policyの真正性、pin/チャネル採否、host保護、供給物検証、実行許可・offline承認は別責務。公開JSON/MCP/CLIからpolicyを受け取らない。既存専用MCP release managerの実運用gateは変更しない。初回供給後の自動候補選択や実行証拠の測定/認証は別受入。
+
+
+## 保護host固定承認resolver（R1・非稼働候補）
+
+`tools/reference_host_policy.py` は既存 `FixedSourceRequirement` / `read_fixed_source_verification` と Base #76/#77 の `ResolveApproved(repository,channel,policyRevision,pin)` を接続する一つのhost専用入口。別のCI判定・Git供給・cache・公開MCPは追加しない。
+
+- 保護host ownerが承認したUTF-8 TOMLの**実bytes SHA-256**をpolicy revisionとする。host側が絶対pathと期待digestを固定する。requestのrevisionはそのdigestと一致する必要がある。policyの採否・実行主体・path・digest・resolver実装をconsumerに選ばせない。
+- `schema_version=1`、`[[sources]]` の各項目は repository、repository_id、channel、commit、tree_sha、branch、workflow_id、workflow_path、required_jobs。repo/channelごとに固定承認版一つ。pin省略はpolicyの固定版、明示pinは完全一致だけ。policyの未知項目・重複・不正・digest不一致・対象外をGET前に拒否。64KiBは設定読み取り時の資源上限であってsource件数の固定ではない。
+- native evidenceは毎回既存入口で確認し、policyのtreeと照合する。成功時のみ `RESOLVED` と既存Base resolverの repository/repository_id/channel/policy_revision/commit/mode=CURRENT を返す。source_ref/tree_shaは診断素材、実行済みtreeではない。失敗は非zero終了かつmodeなし。OFFLINEへの自動降格、未承認版の探索・承認・昇格はしない。
+- 保護済みprofileから、固定されたPython 3.11以上・絶対script pathを `-I -B` で呼ぶ。host設定の `--host-policy` と `--approved-digest` はconsumer requestの値で上書きしない。残り `--repository --channel --policy-revision --pin` のみ既存resolver引数。JSON/終了値はこの保護された呼出経路内で確認し、任意の外部JSON/stdoutを真正承認として採用しない。引数でdigestを指定できること自体は真正性・権限の証明ではない。
+- 初回の明示固定版承認を一般CI等価性の完成まで遅延させない。将来の承認済み自動選択policyは別途受入する。既存保護manager・profile/credential/ACL・consumer・workflow・CI省略は未変更。試験policyは本番承認ではなく、実運用に用いるpolicy、信頼anchor、host配置/実行主体の保護、失効・差替え管理は独立Reviewと必要Human gateの対象。

@@ -5,7 +5,8 @@ import unittest
 from urllib.parse import urlsplit
 
 from tools.ci_github_evidence import (
-    ExecutionInputs, TrustedExecutionReceipt, read_execution_verification,
+    ExecutionInputs, FixedSourceRequirement, TrustedExecutionReceipt,
+    read_execution_verification, read_fixed_source_verification,
     read_pr_verification, read_run_verification,
 )
 from tools.devflow_mcp_core import GitHubReader, DevflowMCPError
@@ -42,6 +43,7 @@ class ReaderFixture:
         self.calls = []
         self.run_reads = 0
         self.changed_run = None
+        self.workflow_runs = None
         self.failed = set()
         self.reader = GitHubReader(transport=self.get)
 
@@ -55,6 +57,10 @@ class ReaderFixture:
             return self.pr
         if suffix == "git/commits/" + MERGE:
             return self.commit
+        if suffix == "actions/workflows/13/runs":
+            self.fixed_query = urlsplit(url).query
+            return (self.workflow_runs if self.workflow_runs is not None
+                    else {"total_count": 1, "workflow_runs": [self.run]})
         if suffix == "actions/runs/42/jobs":
             self.query = urlsplit(url).query
             return self.jobs
@@ -283,6 +289,225 @@ class ExecutionEvidenceTests(unittest.TestCase):
         self.f.jobs["jobs"][0].update(status="completed", conclusion="success")
         self.f.run.update(status="completed", conclusion="failure")
         self.assertEqual(self.read()["decision"]["action"], "RUN")
+
+
+class FixedSourceEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.f = ReaderFixture()
+        self.f.run.update(
+            head_sha=MERGE, event="push", head_branch="main",
+            repository={"full_name": REPO, "id": 1234},
+            head_repository={"full_name": REPO, "id": 1234},
+        )
+        self.f.jobs["jobs"][0]["head_sha"] = MERGE
+        self.required = FixedSourceRequirement(
+            REPO, 1234, "stable", "policy-1", MERGE, "main", 13,
+            RUN["path"], ("verify",),
+        )
+
+    def read(self, required=None):
+        return read_fixed_source_verification(
+            self.f.reader, self.required if required is None else required,
+        )
+
+    def test_fixed_native_success_distinct_from_code_equivalence_and_authority(self):
+        r = self.read()
+        self.assertEqual(r["status"], "NATIVE_SOURCE_CANDIDATE")
+        self.assertEqual(r["tree_sha"], TREE)
+        self.assertEqual(r["commit"], MERGE)
+        self.assertEqual(r["repository_id"], 1234)
+        self.assertEqual(r["channel"], "stable")
+        self.assertEqual(r["policy_revision"], "policy-1")
+        self.assertEqual(r["run_id"], 42)
+        self.assertEqual(len(r["job_source_refs"]), 1)
+        self.assertFalse(r["can_authorize_execution"])
+        self.assertIsNone(r["tested_tree"])
+        self.assertTrue(r["requires_source_revalidation"])
+        self.assertEqual(len(self.f.calls), 5)
+        self.assertIn("head_sha=" + MERGE, self.f.fixed_query)
+        self.assertIn("event=push", self.f.fixed_query)
+        self.assertIn("branch=main", self.f.fixed_query)
+
+    def test_invalid_requirements_stop_before_read(self):
+        for changes in (
+            {"repository_id": True}, {"commit": "main"}, {"workflow_id": 0},
+            {"channel": ""}, {"policy_revision": ""}, {"branch": ""},
+            {"required_jobs": ()}, {"required_jobs": ("verify", "verify")},
+            {"required_jobs": "verify"},
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.read(replace(self.required, **changes))["status"], "UNKNOWN")
+        self.assertEqual(self.f.calls, [])
+
+    def test_native_lookup_must_be_complete_and_unique(self):
+        for packet in (
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 2, "workflow_runs": [self.f.run]},
+            {"total_count": 2, "workflow_runs": [self.f.run, self.f.run]},
+            {"total_count": True, "workflow_runs": [self.f.run]},
+        ):
+            self.f.workflow_runs = packet
+            self.assertEqual(self.read()["reason"], "FIXED_SOURCE_RUN_NOT_UNIQUE")
+
+    def test_wrong_repo_id_head_branch_workflow_event_or_commit_rejected(self):
+        original = copy.deepcopy(self.f.run)
+        for changes in (
+            {"repository": {"full_name": REPO, "id": 1235}},
+            {"head_repository": {"id": 1235}},
+            {"repository": {"full_name": REPO, "id": 1234.0}},
+            {"head_repository": {"id": 1234.0}},
+            {"head_branch": "feature"}, {"head_sha": HEAD},
+            {"workflow_id": 99}, {"event": "pull_request"}, {"path": "other.yml"},
+        ):
+            with self.subTest(changes=changes):
+                self.f.run = original | changes
+                self.assertEqual(self.read()["reason"], "FIXED_SOURCE_RUN_IDENTITY_UNPROVEN")
+
+    def test_partial_latest_jobs_or_run_drift_is_not_success(self):
+        self.f.workflow_runs = {"total_count": 1, "workflow_runs": [copy.deepcopy(self.f.run)]}
+        self.f.run["run_attempt"] = 3
+        self.assertEqual(self.read()["reason"], "FIXED_SOURCE_RUN_CHANGED_OR_INCOMPLETE")
+        self.f.workflow_runs = None
+        self.f.jobs["total_count"] = 2
+        self.assertEqual(self.read()["reason"], "FIXED_SOURCE_RUN_CHANGED_OR_INCOMPLETE")
+
+    def test_missing_duplicate_or_unsuccessful_required_job(self):
+        self.assertEqual(self.read(replace(self.required, required_jobs=("missing",)))
+                         ["reason"], "FIXED_SOURCE_REQUIRED_JOB_NOT_UNIQUE")
+        self.f.jobs["jobs"][0]["conclusion"] = "skipped"
+        self.assertEqual(self.read()["status"], "NOT_SUCCESSFUL")
+        self.f.jobs["jobs"][0]["conclusion"] = "success"
+        self.f.jobs["jobs"].append(dict(self.f.jobs["jobs"][0], id=11))
+        self.f.jobs["total_count"] = 2
+        self.assertEqual(self.read()["reason"], "FIXED_SOURCE_REQUIRED_JOB_NOT_UNIQUE")
+
+    def test_nonsuccessful_run_and_missing_tree_do_not_qualify(self):
+        self.f.run["conclusion"] = "failure"
+        self.assertEqual(self.read()["status"], "NOT_SUCCESSFUL")
+        self.f.run["conclusion"] = "success"
+        self.f.commit["tree"]["sha"] = None
+        self.assertEqual(self.read()["reason"], "FIXED_SOURCE_TREE_UNPROVEN")
+
+
+class HostFixedPolicyTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        from tools.reference_host_policy import resolve_fixed_reference
+        self.resolve = resolve_fixed_reference
+        self.hashlib = hashlib
+        self.f = ReaderFixture()
+        self.f.run.update(
+            head_sha=MERGE, event="push", head_branch="main",
+            repository={"full_name": REPO, "id": 1234},
+            head_repository={"full_name": REPO, "id": 1234},
+        )
+        self.f.jobs["jobs"][0]["head_sha"] = MERGE
+        self.policy = f"""schema_version = 1
+
+[[sources]]
+repository = "{REPO}"
+repository_id = 1234
+channel = "stable"
+commit = "{MERGE}"
+tree_sha = "{TREE}"
+branch = "main"
+workflow_id = 13
+workflow_path = "{RUN['path']}"
+required_jobs = ["verify"]
+""".encode("utf-8")
+        self.digest = self.hashlib.sha256(self.policy).hexdigest()
+
+    def read(self, policy=None, digest=None, **changes):
+        params = dict(repository=REPO, channel="stable", policy_revision=self.digest,
+                      pinned_commit="")
+        params.update(changes)
+        return self.resolve(
+            self.f.reader, self.policy if policy is None else policy,
+            self.digest if digest is None else digest, **params,
+        )
+
+    def read_changed_policy(self, policy):
+        digest = self.hashlib.sha256(policy).hexdigest()
+        return self.read(policy, digest, policy_revision=digest)
+
+    def test_approved_fixed_policy_selects_default_or_matching_pin(self):
+        for pin in ("", MERGE):
+            result = self.read(pinned_commit=pin)
+            self.assertEqual(result["status"], "RESOLVED")
+            self.assertEqual(result["mode"], "CURRENT")
+            self.assertEqual(result["repository"], REPO)
+            self.assertEqual(result["repository_id"], 1234)
+            self.assertEqual(result["policy_revision"], self.digest)
+            self.assertEqual(result["commit"], MERGE)
+            self.assertEqual(result["tree_sha"], TREE)
+            self.assertTrue(result["requires_source_revalidation"])
+        self.assertEqual(len(self.f.calls), 10)
+
+    def test_policy_identity_and_request_scope_rejected_before_read(self):
+        cases = [
+            self.read(self.policy + b"\n"),
+            self.read(digest="0" * 64),
+            self.read(policy_revision="0" * 64),
+            self.read(repository="other/repo"),
+            self.read(channel="preview"),
+            self.read(pinned_commit=HEAD),
+            self.read(pinned_commit="main"),
+        ]
+        for result in cases:
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertNotIn("mode", result)
+        self.assertEqual(self.f.calls, [])
+
+    def test_bad_policy_schema_and_duplicate_source_fail_before_read(self):
+        for raw in (
+            self.policy.replace(b"schema_version = 1", b"schema_version = true"),
+            self.policy.replace(b"repository_id = 1234", b"repository_id = 1234.0"),
+            self.policy.replace(b'channel = "stable"', b'channel = "stable"\nchannel = "other"'),
+            self.policy + b'\nunknown = "bad"\n',
+            self.policy.replace(b'required_jobs = ["verify"]', b'required_jobs = []'),
+            self.policy.replace(b'required_jobs = ["verify"]', b'required_jobs = [["verify"]]'),
+            self.policy + self.policy[self.policy.index(b"[[sources]]"):],
+            b"\xff",
+        ):
+            with self.subTest(raw=raw[:70]):
+                self.assertEqual(self.read_changed_policy(raw)["status"], "BLOCKED")
+        self.assertEqual(self.f.calls, [])
+
+    def test_matching_native_success_cannot_substitute_for_policy_tree(self):
+        policy = self.policy.replace(TREE.encode(), b"f" * 40)
+        result = self.read_changed_policy(policy)
+        self.assertEqual(result, {"status": "BLOCKED", "reason": "REFERENCE_TREE_MISMATCH"})
+
+    def test_native_failure_or_unavailable_never_falls_back_offline(self):
+        self.f.run["conclusion"] = "failure"
+        self.assertEqual(self.read(), {"status": "BLOCKED", "reason": "REFERENCE_NATIVE_EVIDENCE_UNAVAILABLE"})
+        self.f.run["conclusion"] = "success"
+        self.f.workflow_runs = {"total_count": 0, "workflow_runs": []}
+        self.assertEqual(self.read(), {"status": "BLOCKED", "reason": "REFERENCE_NATIVE_EVIDENCE_UNAVAILABLE"})
+
+    def test_direct_isolated_cli_rejects_unapproved_pin_and_bad_digest(self):
+        import json
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+        script = Path(__file__).resolve().parents[1] / "tools/reference_host_policy.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.toml"
+            path.write_bytes(self.policy)
+            args = [sys.executable, "-I", "-B", str(script),
+                    "--host-policy", str(path), "--approved-digest", self.digest,
+                    "--repository", REPO, "--channel", "stable",
+                    "--policy-revision", self.digest]
+            result = subprocess.run(args + ["--pin", HEAD], cwd=tmp, capture_output=True,
+                                    text=True, check=False, timeout=20)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout), {"status": "BLOCKED", "reason": "REFERENCE_PIN_NOT_APPROVED"})
+            path.write_bytes(self.policy + b"\n")
+            result = subprocess.run(args, cwd=tmp, capture_output=True, text=True,
+                                    check=False, timeout=20)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout), {"status": "BLOCKED", "reason": "HOST_POLICY_IDENTITY_MISMATCH"})
 
 
 if __name__ == "__main__":
