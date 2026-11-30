@@ -9,6 +9,14 @@ permissions: {}
 
 jobs:
   assess-declared-plan:
+    # Negative-only routing: a marker never proves an accepted declaration.
+    # Either delimiter (including malformed packets) retains the trusted-base checks.
+    if: >-
+      ${{ github.event.pull_request.body == null ||
+          contains(github.event.pull_request.body, '<!-- DEVFLOW_GOAL_PLAN_V1_BEGIN -->') ||
+          contains(github.event.pull_request.body, '<!-- DEVFLOW_GOAL_PLAN_V1_END -->') ||
+          contains(github.event.pull_request.body, '<!-- DEVFLOW_OUTCOME_OBSERVATION_V1_BEGIN -->') ||
+          contains(github.event.pull_request.body, '<!-- DEVFLOW_OUTCOME_OBSERVATION_V1_END -->') }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
