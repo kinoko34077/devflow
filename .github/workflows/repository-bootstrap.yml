@@ -13,6 +13,9 @@ concurrency:
 
 jobs:
   actor-admission:
+    # Negative-only routing: a title match never authorizes repository creation.
+    # Candidate events still pass all existing actor, source and provision gates.
+    if: ${{ startsWith(github.event.issue.title, '[REPO CREATE] ') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
