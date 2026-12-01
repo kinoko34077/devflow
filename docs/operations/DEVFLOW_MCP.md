@@ -140,8 +140,10 @@ exactly the same `tools.devflow_mcp_core.default_service()` as the stdio MCP:
 
 ```sh
 python -m tools.devflow_read_cli bootstrap --repository kinoko34077/devflow
-python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep --include-published-supply
+python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep
 ```
+
+Add `--include-published-supply` only when the current decision needs published Control candidate evidence (see U3 below). Ordinary work/message check-in does not require this additional read. An omitted supply section means not requested, not an observed empty publication.
 
 ### Unresolved Issue discovery within Work View
 
@@ -293,7 +295,7 @@ unchanged. Runtime conflicts, reviewer/worker identity,
 work-source hash, and formal supply/Claim admission remain separate. The optional direct-source preflight may add up to 16 bounded GETs but never
 modifies an existing published Control or Issue.
 
-The Workspace command combines repository TASK observations, bounded recipient KAEP discovery and published Control candidate evidence. It does not prove there are no historical requests when `has_unknown_work=true`; a published candidate is not a currently claimable Task. The additional flags are optional; for smaller checks or old clients, `work-view` and `inbox` remain valid, and the manual Control/#503 fallback remains in force. Existing operating Codex processes are not silently migrated by updating this document; the new tool must be visible to that client's own MCP registry after its normal refresh. Portfolio-wide discovery starts with existing `get_portfolio_projection()`, which does not authorize widening repository-scoped work or selecting a runnable Task.
+The Workspace command combines repository TASK observations and bounded recipient KAEP discovery. Published Control candidate evidence is an independent opt-in observation. It does not prove there are no historical requests when `has_unknown_work=true`; a published candidate is not a currently claimable Task. The additional flags are optional; for smaller checks or old clients, `work-view` and `inbox` remain valid, and the manual Control/#503 fallback remains in force. Existing operating Codex processes are not silently migrated by updating this document; the new tool must be visible to that client's own MCP registry after its normal refresh. Portfolio-wide discovery starts with existing `get_portfolio_projection()`, which does not authorize widening repository-scoped work or selecting a runnable Task.
 
 For one Issue's source-linked effective Goal Context, both client paths call the
 same `DevflowService.get_issue_goal_context` method and return the same structured
