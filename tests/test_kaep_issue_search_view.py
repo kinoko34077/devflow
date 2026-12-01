@@ -76,7 +76,8 @@ class SearchListTests(unittest.TestCase):
         self.assertEqual(SEARCH_RECIPIENTS, RECIPIENT_ORDER)
 
     def run_view(self, repositories, source_issues, source_comments, search=None,
-                 *, max_candidates=40, recipient="claude-code"):
+                 *, max_candidates=40, recipient="claude-code",
+                 include_expected_head=False):
         queries = search if search is not None else {
             repo: searched(repo, [n for r, n in source_issues if r == repo])
             for repo in repositories
@@ -92,6 +93,7 @@ class SearchListTests(unittest.TestCase):
             repositories, queries, fetch_original_issue=read_issue,
             fetch_comments=read_comments, expected_actor=OWNER,
             recipient=recipient, max_candidates=max_candidates,
+            include_expected_head=include_expected_head,
         )
         return result, seen
 
@@ -184,6 +186,7 @@ class SearchListTests(unittest.TestCase):
         self.assertEqual(row["issue_type"], "SPEC")  # Legacy tag, NOT role.
         self.assertEqual(row["reply_observation"], "PENDING_REPLY")
         self.assertEqual(row["head_freshness"], "NOT_REVALIDATED")
+        self.assertNotIn("expected_head", row)  # Published/default shape unchanged.
         self.assertEqual(len(calls), 2)
         self.assertNotIn("test-only inert source", json.dumps(out))
         self.assertIn("6193914061", to_markdown(out))
@@ -195,6 +198,20 @@ class SearchListTests(unittest.TestCase):
         self.assertIn("No verified rows", to_markdown(out, issue_type="BUG"))
 
 
+
+    def test_opt_in_observed_head_distinguishes_null_without_another_read(self):
+        r = root()
+        r["scope"]["expected_head"] = None
+        out, calls = self.run_view(
+            [DEV], {(DEV, 576): issue()}, {(DEV, 576): [comment(31, r)]},
+            include_expected_head=True,
+        )
+        self.assertEqual(len(out["rows"]), 1)
+        self.assertIn("expected_head", out["rows"][0])
+        self.assertIsNone(out["rows"][0]["expected_head"])
+        self.assertEqual(out["rows"][0]["head_freshness"], "NOT_REVALIDATED")
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(out["can_authorize_execution"])
 
     def test_valid_old_original_visible_but_partial_when_later_wrapper_invalid(self):
         old = root(number=51)
