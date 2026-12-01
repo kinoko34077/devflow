@@ -140,8 +140,10 @@ exactly the same `tools.devflow_mcp_core.default_service()` as the stdio MCP:
 
 ```sh
 python -m tools.devflow_read_cli bootstrap --repository kinoko34077/devflow
-python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep --include-published-supply
+python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep
 ```
+
+Add `--include-published-supply` only when the current decision needs published Control candidate evidence (see U3 below). Ordinary work/message check-in does not require this additional read. An omitted supply section means not requested, not an observed empty publication.
 
 ### Unresolved Issue discovery within Work View
 
