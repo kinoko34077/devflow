@@ -843,6 +843,36 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertTrue(all(r["issue_role"] is None for r in rows))
         self.assertFalse(result["can_authorize_execution"])
 
+    def test_workspace_b6_preserves_distinct_original_review_heads(self):
+        old = message(issue=22)
+        old["kind"] = "REVIEW_REQUEST"
+        old["intent"] = "REVIEW"
+        old["scope"]["effect"] = "WRITE_INTENT"
+        old["evidence_refs"] = [f"https://github.com/{REPO}/pull/54"]
+        newer = {
+            **old,
+            "message_id": "msg_review_new_head",
+            "exchange_id": "ex_review_new_head",
+            "idempotency_key": "review.new.head",
+            "scope": {**old["scope"], "expected_head": "b" * 40},
+        }
+        self.index_mock.return_value = demo_index((22, 31, old))
+        reader = fixture_reader(
+            [unclassified_issue(22)],
+            comments={(REPO, 22): [issue_comment(31, old), issue_comment(32, newer)]},
+            recent_comments={REPO: [recent_marker(issue=22, cid=32, msg=newer)]},
+        )
+        result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+            "demo", recipient="claude-code", include_recent_kaep=True)
+        rows = result["sections"]["messages"]["entries"]
+        self.assertEqual({r["source_message_id"]: r["expected_head"] for r in rows},
+                         {old["message_id"]: "a" * 40, newer["message_id"]: "b" * 40})
+        self.assertTrue(all(r["head_freshness"] == "NOT_REVALIDATED" for r in rows))
+        self.assertTrue(all(r["observed_state"] == "PENDING_REPLY" for r in rows))
+        self.assertEqual(reader.calls.count((REPO, "comments", 22)), 1)
+        self.assertFalse(result["can_authorize_execution"])
+        self.assertTrue(result["has_unknown_work"])
+
     def test_workspace_b6_overflow_retains_index_and_reports_unchecked_sources(self):
         old = {n: message(issue=n) for n in range(100, 141)}
         newer = message(issue=900)
@@ -903,7 +933,10 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(d["status"], "PARTIAL_UNKNOWN")
         self.assertEqual(d["index_status"], "UNAVAILABLE")
         self.assertEqual(d["warnings"][-1]["reason_code"], "PUBLIC_INDEX_UNAVAILABLE")
-        self.assertEqual(len(result["sections"]["messages"]["entries"]), 1)
+        rows = result["sections"]["messages"]["entries"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["expected_head"], "a" * 40)
+        self.assertEqual(rows[0]["head_freshness"], "NOT_REVALIDATED")
         self.assertTrue(result["has_unknown_work"])
 
     def test_workspace_indexed_original_failure_preserves_independent_recent_request(self):
