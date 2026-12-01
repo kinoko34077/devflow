@@ -272,6 +272,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
                 "recipient": "claude-code",
                 "message_id": message_id,
                 "reply_observation": "PENDING_REPLY",
+                "issue_state": "open",
                 "source_validation": "STRICT_COMPLETE_FOR_CANDIDATE",
                 "issue_role": "UNCLASSIFIED",
                 "source_origin": "PUBLIC_INDEX_AND_LIVE_ORIGINAL_UNION",
@@ -692,12 +693,88 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(section["recent_discovery"]["status"], "BOUNDED_UNION_READ")
         self.assertEqual(len(section["entries"]), 1)
         self.assertEqual(section["entries"][0]["source_message_id"], root["message_id"])
+        self.assertEqual(section["entries"][0]["source_issue_state"], "open")
         self.assertEqual(
             section["entries"][0]["source_ref"],
             f"https://github.com/{REPO}/issues/21#issuecomment-11",
         )
         self.assertTrue(result["has_unknown_work"])
         self.assertFalse(result["can_authorize_execution"])
+
+    def test_workspace_b6_retains_closed_original_without_promoting_pending_reply(self):
+        old = message(issue=22)
+        old["kind"] = "REVIEW_REQUEST"
+        old["intent"] = "REVIEW"
+        old["scope"]["effect"] = "WRITE_INTENT"
+        old["evidence_refs"] = [f"https://github.com/{REPO}/pull/54"]
+        # A legacy reply can name the root yet fail the exact scope contract.
+        reply = {
+            **old,
+            "message_id": "msg_closed_legacy_ack",
+            "idempotency_key": "closed.legacy.ack",
+            "in_reply_to": old["message_id"],
+            "kind": "ACK",
+            "recipient": "chatgpt",
+            "scope": {**old["scope"], "effect": "READ_ONLY"},
+        }
+        closed = {**unclassified_issue(22), "state": "closed"}
+        reader = fixture_reader(
+            [closed],
+            comments={(REPO, 22): [issue_comment(31, old), issue_comment(32, reply)]},
+            recent_comments={REPO: [recent_marker(issue=22, cid=32, msg=reply)]},
+        )
+        for index_available in (True, False):
+            with self.subTest(index_available=index_available):
+                self.index_mock.side_effect = (
+                    None if index_available else InvalidMessage("PUBLIC_INDEX_READ_UNAVAILABLE")
+                )
+                self.index_mock.return_value = demo_index((22, 31, old))
+                result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+                    "demo", recipient="claude-code", include_recent_kaep=True,
+                )
+                rows = result["sections"]["messages"]["entries"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["source_message_id"], old["message_id"])
+                self.assertEqual(rows[0]["source_issue_state"], "closed")
+                self.assertEqual(rows[0]["observed_state"], "PENDING_REPLY")
+                self.assertEqual(rows[0]["source_validation"], "STRICT_COMPLETE_FOR_CANDIDATE")
+                self.assertEqual(result["sections"]["known_tasks"]["entries"], [])
+                self.assertTrue(result["has_unknown_work"])
+                self.assertFalse(result["can_authorize_execution"])
+        self.assertEqual(reader.calls.count((REPO, 22)), 2)
+        self.assertEqual(reader.calls.count((REPO, "comments", 22)), 2)
+
+    def test_workspace_b6_preserves_later_closed_state_for_same_task_root(self):
+        root = message(issue=21)
+        open_task = task()
+        reader = fixture_reader(
+            [open_task],
+            comments={(REPO, 21): [issue_comment(11, root)]},
+            recent_comments={REPO: [recent_marker(issue=21, cid=11, msg=root)]},
+        )
+        self.index_mock.return_value = demo_index((21, 11, root))
+        get_issue = reader.get_issue
+
+        def observe_closed(repo, number):
+            row = get_issue(repo, number)
+            return {**row, "state": "closed"} if (repo, number) == (REPO, 21) else row
+
+        reader.get_issue = observe_closed
+        service = devflow_mcp_core.DevflowService(reader)
+        task_only = service.get_agent_workspace("demo", recipient="claude-code")
+        self.assertNotIn("source_issue_state", task_only["sections"]["messages"]["entries"][0])
+        combined = service.get_agent_workspace(
+            "demo", recipient="claude-code", include_recent_kaep=True,
+        )
+        rows = combined["sections"]["messages"]["entries"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source_issue_state"], "closed")
+        self.assertEqual(rows[0]["observed_state"], "PENDING_REPLY")
+        self.assertEqual(rows[0]["source_message_id"], root["message_id"])
+        self.assertEqual(len(combined["sections"]["known_tasks"]["entries"]), 1)
+        self.assertFalse(combined["can_authorize_execution"])
+        self.assertEqual(reader.calls.count((REPO, 21)), 1)
+        self.assertEqual(reader.calls.count((REPO, "comments", 21)), 2)
 
     def test_workspace_reuses_successful_b6_comment_read_only_within_one_call(self):
         root = message(issue=21)
