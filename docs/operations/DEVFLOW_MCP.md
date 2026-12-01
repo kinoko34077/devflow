@@ -150,9 +150,14 @@ python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --re
 identity- and schema-validated canonical Controls already present in the
 same devflow Open Issue listing. `role_review_issue_numbers` locates the
 remaining unresolved roles in that listing, including legacy, invalid and
-untrusted metadata. Resolve those numbers against the returned repository
-and inspect the originals only as needed. They are not TASKs, assignments
-or permissions. Controls may have independent Human/security/cross-repository
+untrusted metadata. `role_review_issue_titles` maps the same numbers (JSON
+string keys) to titles already observed in the same listing, so consumers can
+select relevant originals without fetching the full Projection or every Issue
+just to see its title. A repeated Issue number has a null title; an unavailable
+source has a null map. Titles are unverified discovery hints, not role or
+work-state evidence. Resolve numbers against the returned repository and
+inspect the originals only as needed. They are not TASKs, assignments or
+permissions. Controls may have independent Human/security/cross-repository
 attention; their verified role is not proof that no such attention exists.
 Bot-authored Controls that would require additional bootstrap-provenance
 reads and ambiguous or invalid identities remain unresolved. No title-only
@@ -619,7 +624,7 @@ Deployment/rollback: Clients must explicitly opt in; old MCP/CLI consumers are n
 
 ### U2 opt-in bounded indexed + recent KAEP discovery (devflow #869 / #872 / #881)
 
-Add `include_recent_kaep=true` to `get_agent_workspace`, or use `python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep`. The **same existing flag** now reuses B6 `kaep_live_union_cli.read_union`: the pinned **uncredentialed** public Pages candidate index and the latest authenticated GitHub updated-comment window are combined, then each deduplicated original Issue is checked by the existing canonical B6 verifier once. The entire public index is validated, but only the explicitly selected Workspace repository is queried or returned; no GitHub bearer token goes to Pages. Original Issue TASK classification is **not** required for KAEP discovery. Indexed old non-TASK requests and live unindexed recent requests may be visible together, without converting messages into task assignments.
+Add `include_recent_kaep=true` to `get_agent_workspace`, or use `python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep`. The **same existing flag** now reuses B6 `kaep_live_union_cli.read_union`: the pinned **uncredentialed** public Pages candidate index and the latest authenticated GitHub updated-comment window are combined, then each deduplicated original Issue is checked by the existing canonical B6 verifier once. The entire public index is validated, but only the explicitly selected Workspace repository is queried or returned; no GitHub bearer token goes to Pages. Original Issue TASK classification is **not** required for KAEP discovery. Indexed old non-TASK requests and live unindexed recent requests may be visible together, without converting messages into task assignments. The scoped original-source read retains the stored `expected_head` (including null) in each B6 message row, with `head_freshness=NOT_REVALIDATED`. Consumers can distinguish requests for different heads before deciding which current original to inspect; the value is not proof of current HEAD or permission to execute. Both union and recent-only fallback reuse the verified root without extra requests. Public snapshot and unscoped CLI output are unchanged.
 
 Within a single Workspace call, B6 first checks the exact original Issue and its bounded comment history. The TASK Inbox then reuses successful comment rows for the same repository and Issue (identical read bounds); both consumers retain their own strict validation and diagnostics. Failed reads are not reused as empty results, and later Workspace calls fetch current sources again. This avoids duplicate comment requests without adding a persistent cache, changing source coverage, or granting execution authority.
 

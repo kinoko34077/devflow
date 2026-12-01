@@ -1088,6 +1088,7 @@ class DevflowService:
                 "status": "SOURCE_UNAVAILABLE",
                 "verified_control_issue_numbers": None,
                 "role_review_issue_numbers": None,
+                "role_review_issue_titles": None,
             }
         unresolved = {
             record.number for record in projection.records
@@ -1136,10 +1137,20 @@ class DevflowService:
                 except (DevflowMCPError, TypeError, ValueError):
                     continue
                 verified.add(number)
+        role_review = unresolved - verified
+        # Reuse titles already parsed from the same Open listing. A repeated
+        # number may represent a changed row during pagination; never select
+        # one of those observations as the title of that locator.
+        titles: dict[str, str | None] = {}
+        for record in projection.records:
+            if record.number in role_review:
+                key = str(record.number)
+                titles[key] = None if key in titles else record.title
         return {
             "status": "AVAILABLE",
             "verified_control_issue_numbers": sorted(verified),
-            "role_review_issue_numbers": sorted(unresolved - verified),
+            "role_review_issue_numbers": sorted(role_review),
+            "role_review_issue_titles": titles,
         }
 
     def get_repository_projection(self, repository: str) -> dict[str, Any]:
@@ -1652,6 +1663,7 @@ class DevflowService:
                 [repository], recipient=recipient, expected_actor=DEFAULT_OWNER,
                 recent_read=recent_reader, issue_read=original_issue,
                 comments_read=original_comments,
+                include_expected_head=True,
             )
             recent["status"] = "PARTIAL_UNKNOWN"
             recent["index_status"] = "UNAVAILABLE"
@@ -2104,6 +2116,8 @@ class DevflowService:
                         "source_message_id": row["message_id"],
                         "observed_state": row["reply_observation"],
                         "source_validation": row["source_validation"],
+                        "expected_head": row.get("expected_head"),
+                        "head_freshness": "NOT_REVALIDATED",
                         "issue_role": row.get("issue_role"),
                         "discovery_basis": (
                             row.get("source_origin") or "B6_RECENT_COMMENT_ORIGINAL"

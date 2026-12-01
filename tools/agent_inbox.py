@@ -142,6 +142,12 @@ class RequestCancellationObservation:
                 self.observations[root_id] = "CANCEL_ACK_OBSERVED"
 
 
+def _trusted_comment_actor(comment: Mapping[str, Any], expected_actor: str) -> bool:
+    """Caller validates the comment shape; retain the same principal gate."""
+    return (comment["user"]["login"].casefold() == expected_actor.casefold()
+            and is_trusted_principal(comment))
+
+
 def _issue_messages_for_recipients(
     comments: Sequence[Mapping[str, Any]], *, repository: str,
     issue_number: int, recipients: Sequence[str], expected_actor: str,
@@ -167,10 +173,7 @@ def _issue_messages_for_recipients(
         body = comment.get("body")
         if type(body) is not str:
             raise InvalidMessage("INVALID_GITHUB_COMMENT")
-        trusted_principal = (
-            login.casefold() == expected_actor.casefold()
-            and is_trusted_principal(comment)
-        )
+        trusted_principal = _trusted_comment_actor(comment, expected_actor)
         if has_kaep_marker(body) and not trusted_principal:
             # Never let outsider-authored data participate in the global
             # mailbox collision/codec check, or hide legitimate owner roots.
@@ -180,6 +183,19 @@ def _issue_messages_for_recipients(
             trusted_actor_ids.add(cid)
         trusted_comments.append(comment)
     parsed = read_mailbox(trusted_comments, task_ref=task_ref)
+    return _project_parsed_messages_for_recipients(
+        parsed, repository=repository, issue_number=issue_number,
+        recipients=recipients, trusted_actor_ids=trusted_actor_ids,
+        warnings=warnings,
+    )
+
+
+def _project_parsed_messages_for_recipients(
+    parsed: Sequence[tuple[int, dict[str, Any]]], *, repository: str,
+    issue_number: int, recipients: Sequence[str],
+    trusted_actor_ids: set[int], warnings: list[dict[str, Any]],
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Pure projection of caller-validated mailbox rows; never grants authority."""
     cancellation_reader = RequestCancellationObservation()
     cancellations = cancellation_reader.observations
     roots_by_recipient: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {
