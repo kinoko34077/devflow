@@ -1304,6 +1304,12 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "status": "AVAILABLE",
             "verified_control_issue_numbers": [16, 17],
             "role_review_issue_numbers": [18, 19, 20, 21, 22, 23, 24],
+            "role_review_issue_titles": {
+                "18": "[REPO] other", "19": "[REPO] bot",
+                "20": "[REPO] duplicate", "21": "[REPO] duplicate",
+                "22": "[REPO] wrong", "23": "[REPO] marker",
+                "24": "[WORK ORDER] genuine legacy work",
+            },
         })
         self.assertEqual(view["coverage_status"], "INCOMPLETE")
         self.assertEqual(view["observed_task_view"]["unresolved_open_issue_count"], 9)
@@ -1334,6 +1340,7 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "status": "AVAILABLE",
             "verified_control_issue_numbers": [],
             "role_review_issue_numbers": [16],
+            "role_review_issue_titles": {"16": None},
         })
         self.assertEqual(view["coverage_status"], "INCOMPLETE")
         self.assertFalse(view["observed_task_view"]["can_authorize_execution"])
@@ -1354,6 +1361,7 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "status": "AVAILABLE",
             "verified_control_issue_numbers": [],
             "role_review_issue_numbers": [2],
+            "role_review_issue_titles": {"2": "[REPO] spoof"},
         })
         self.assertEqual(view["coverage_status"], "INCOMPLETE")
 
@@ -1428,6 +1436,7 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "status": "SOURCE_UNAVAILABLE",
             "verified_control_issue_numbers": None,
             "role_review_issue_numbers": None,
+            "role_review_issue_titles": None,
         })
         self.assertFalse(view["can_replace_manual_active_work"])
 
