@@ -2,6 +2,10 @@
 
 Status: **M1 bounded comparator accepted; M2 devflow-only native postmerge PR-stage and explicit owner-linked review pilots accepted on 2026-10-22**. Full multi-repository transition coverage, unlinked/undeclared PR relevance, M3 and M4 remain OPEN. No active Control authority, no repair bot, no replacement for Cursor #576 or SMC #588.
 
+## Current operating boundary (#325 / #726 / #1197)
+
+The devflow-only automatic merged-PR diagnostic workflow has been retired. GitHub-native PR stages and owner links need not be copied into Control; read their live owning sources instead. Reconcile only independently meaningful affected Control claims. The bounded read-only comparator and explicit CLI remain available when a concrete discrepancy needs checking. Required PR owner metadata validation, the shared pinned `workflow_call` and its separately accepted callers remain unchanged. The old event pilot sections below describe historical evidence, not an automatic execution obligation or an active devflow-only workflow. In the retained current event CLI, `POTENTIAL_MISMATCH` and `RECONCILIATION_REVIEW_REQUIRED` are advisory exit 0; `UNKNOWN` is nonzero. The separate owner-Issue audit retains its strict exits.
+
 ## What causes the defect?
 
 The controlling worker can accept a scoped PR/Issue transition without changing the directly affected human-readable `Next Action` on a Repository Control. GitHub Project / Repo Monitor can then present a snapshot that is structurally trusted and current but **semantically wrong** about that one task. Conversely `Work Status=AUDITED` and an open implementation PR are often perfectly compatible, because audit status and a task's implementation state are separate dimensions.
@@ -90,7 +94,7 @@ It does not install a webhook, modify branch protection, update an Issue,
 or make a scheduler. A strict UNKNOWN is a reason to inspect the affected
 canonical surfaces, not permission to mark failure/complete.
 
-## M2 devflow-only merged-PR event（単一Controlの実証）
+## Historical M2 devflow-only merged-PR event（単一Controlの実証・退役前）
 
 `.github/workflows/control-semantic-postmerge.yml`は**devflow内のみ**の`pull_request.closed && merged=true`を受信し、既存read-only `tools/control_semantic_postmerge_event.py`→`check_pr_transition_once`→M1 `compare_claim`へ渡す。権限は`contents:read`／`issues:read`／`pull-requests:read`のみ。認証済みeventのrepo/PR identity、Control #16のcurrent `## Next Action`と**そのPRの正確なリンク・stage**を照合する。ControlもPRも書かず、検査候補とsanitized結果をrun summaryへ記録する。
 
@@ -100,7 +104,7 @@ canonical surfaces, not permission to mark failure/complete.
 
 **実際の正負例：** [PR #776](https://github.com/kinoko34077/devflow/pull/776) merge `af280d0c9d6e23b31d31cdee949a030380240cf9`、Required [#39695059094](https://github.com/kinoko34077/devflow/actions/runs/39695059094) 2,132 PASS、post-main [#39695388127](https://github.com/kinoko34077/devflow/actions/runs/39695388127)成功。実自動[event #39695388458](https://github.com/kinoko34077/devflow/actions/runs/39695388458)がControl #16の古いPR #776 OPENをexit2で検出。ownerが該当stageをMERGEDへ修正後、同run再試行attempt2成功。[記録](https://github.com/kinoko34077/devflow/issues/726#issuecomment-6329124725)。一方docs [PR #777](https://github.com/kinoko34077/devflow/pull/777)の直接PR紐付けがない実[event #39696030967](https://github.com/kinoko34077/devflow/actions/runs/39696030967)は成功しても、`NOT_APPLICABLE`相当の限定負例であり`ALIGNED`と認定しない。一般化した自動修復・M3/M4受入は未達。
 
-## M2 PR直結参照がない場合のowner-linked review（devflow限定）
+## Historical M2 PR直結参照がない場合のowner-linked review（devflow限定・当時のexit契約）
 
 PRをControl #16の現行Next Actionへ明示していなくても、既存Work Orderに関係するmergeはあり得る。`NOT_APPLICABLE`を不整合なしと誤解しないため、同じ`tools/control_semantic_postmerge_event.py`がPR templateの**1件の実効所有宣言**（`- Owning-Issue: #726`またはcanonical URL、従来の非bullet `Owning-Issue: URL`も対応）を解析する。
 
@@ -150,8 +154,8 @@ This remains a line-anchored, single-reference parser, not generic
 natural-language Issue inference. It does not infer product acceptance,
 fix 57 repository workflow coverage, or
 automatically update a Control. Unit regressions prove the limited
-parser contract. **Native merged PR event live proof remains a separate
-acceptance gate**; never close a real owner Issue merely for a test.
+parser contract. **If an explicitly selected future event pilot requires live proof, assess that
+separately**; no automatic devflow-only event run is required, and never close a real owner Issue merely for a test.
 
 ### Required PR owner metadata gate (devflow PRs)
 
