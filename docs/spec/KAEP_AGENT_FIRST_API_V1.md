@@ -260,3 +260,15 @@ python -m tools.kaep_source_roster_shadow --expect-notice-actor kinoko34077 --ex
 対象は従来通り、実際に署名やactorを検証した #503の正規pointerと、明示的に取得したM3の信頼済みTASK原典候補に限定。**任意Issueの全件探索ではない。** 指定値を超える候補は黙って捨てず `BLOCKED` とし、根拠のない「原典が全部取得できた」「依頼なし」を決して返さない。デフォルト20件はAPI・CLIの両方で維持、40件超も拒否する。既知の `INVALID_WRAPPER` や actor/recipient・reply-chain の検査、`has_unknown_work=true`、`can_authorize_execution=false`、B5 cursor rev17および #503/manual Control fallbackは維持。
 
 この変更は「前回20件の上限で止まった候補が、明示した範囲で同一原典検証を受けられる」という有限受入だけを目的とする。履歴に埋もれた未知Issue、モデル本人性、異時点パリティ、全Sourceの網羅性、動的HTTP/APIやGPT無人起動の完了を意味しない。有料Provider・Cloudflare D1/Authは使用しない。
+
+## 公開owner横断の新着候補発見（明示opt-in）
+
+既に稼働している受信者が、依頼元リポジトリ名を知らない場合に、次の既存CLI入口を使用できる。
+
+```sh
+python -m tools.kaep_live_union_cli --recipient codex --response-format agent-api --discover-public-repositories
+```
+
+GitHubの公開owner・open Issue・KAEPマーカー検索を更新順で1ページ取得する。検索結果は未信頼の位置候補に過ぎない。既存indexのリポジトリ範囲を維持し、最大3リポジトリの残り枠だけを追加する。追加先は既存の公開owner数値ID・公開可視性の検証に合格した場合のみ参照する。検索候補、既存index、直近コメント候補を既存unionに統合し、最大40原典を同じ厳格な検証器で読み取る。超過時は新着検索・直近コメント候補を優先し、未読件数と部分性を保持する。新規データベース、全履歴走査、別のKAEPデコーダは設けない。
+
+検索は網羅的・原子的ではない。常にPARTIAL_UNKNOWN・非権限状態を保持し、検索障害や未検証の追加repoは既存範囲を消さず警告する。既存の個別指定、Workspace scoped、過去report、marker scan、offsetとは混用しない。従来のCLI既定は不変。原典のactor・recipient・reply chainを厳格に再検証し、現HEAD・作業権限は別検証。公開ownerの発見許可は非公開原典の公開、Claim、モデル起動やスケジュール変更を許可しない。#680が本機構のOwner。

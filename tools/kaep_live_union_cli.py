@@ -194,11 +194,91 @@ def _collect_recent_source_hints(
     return recent_sources, counts, updated_pages_read, warnings
 
 
+def _owner_recent_search() -> dict[str, Any]:
+    # Existing bounded authenticated GET search, not a repository crawler.
+    return strict._gh_json(
+        "/search/issues",
+        query='user:kinoko34077 is:public is:issue is:open '
+              '"kaep:message:v0.2" in:comments sort:updated-desc',
+    )
+
+
+def _owner_public_repository(repository: str) -> dict[str, Any]:
+    if not REPOSITORY.fullmatch(repository):
+        fail("INVALID_REPOSITORY")
+    return strict._gh_json("/repos/" + repository)
+
+
+def _discover_owner_recent_sources(
+    base_repositories: list[str], *,
+    search_read: Callable[[], dict[str, Any]],
+    repository_read: Callable[[str], dict[str, Any]],
+) -> tuple[list[str], list[tuple[str, int]], list[dict[str, str]]]:
+    """Select bounded public-owner locators; never trust search as a mailbox.
+
+    Existing scope is retained. At most the available repository slots are
+    verified through the shared public-owner numeric identity check. An
+    unavailable discovery lane must not erase known-scope observations.
+    """
+    warnings = [{"repository": base_repositories[0],
+                 "reason_code": "OWNER_PUBLIC_SEARCH_BOUNDED"}]
+    try:
+        result = search_read()
+        if (type(result) is not dict or type(result.get("items")) is not list
+                or len(result["items"]) > strict.SEARCH_PAGE_SIZE
+                or type(result.get("total_count")) is not int
+                or result["total_count"] < len(result["items"])
+                or type(result.get("incomplete_results")) is not bool):
+            fail("INVALID_OWNER_SEARCH_RESULT")
+        ordered: list[tuple[str, int]] = []
+        for item in result["items"]:
+            url = item.get("html_url") if type(item) is dict else None
+            match = strict.URL.fullmatch(url) if type(url) is str else None
+            if (match is None or "pull_request" in item
+                    or item.get("state") != "open"
+                    or item.get("repository_url") !=
+                        "https://api.github.com/repos/" + match.group(1)):
+                fail("INVALID_OWNER_SEARCH_LOCATOR")
+            key = (match.group(1), int(match.group(2)))
+            if key not in ordered:
+                ordered.append(key)
+        if result["incomplete_results"] or result["total_count"] > len(result["items"]):
+            warnings.append({"repository": base_repositories[0],
+                             "reason_code": "OWNER_PUBLIC_SEARCH_PAGE_PARTIAL"})
+    except (InvalidMessage, OSError, ValueError, TypeError):
+        warnings.append({"repository": base_repositories[0],
+                         "reason_code": "OWNER_PUBLIC_SEARCH_UNAVAILABLE"})
+        return [], [], warnings
+
+    extra_candidates = list(dict.fromkeys(
+        repo for repo, _ in ordered if repo not in base_repositories
+    ))
+    slots = delta.MAX_REPOSITORIES - len(base_repositories)
+    selected = []
+    for repo in extra_candidates[:slots]:
+        try:
+            verified = public_locator._validated_public_repository_page(
+                [repository_read(repo)])
+            if verified != [repo]:
+                fail("OWNER_SEARCH_REPOSITORY_MISMATCH")
+        except (InvalidMessage, OSError, ValueError, TypeError):
+            warnings.append({"repository": base_repositories[0],
+                             "reason_code": "OWNER_PUBLIC_REPOSITORY_UNVERIFIED"})
+            continue
+        selected.append(repo)
+    if len(extra_candidates) > len(selected):
+        warnings.append({"repository": base_repositories[0],
+                         "reason_code": "OWNER_PUBLIC_SEARCH_SCOPE_PARTIAL"})
+    allowed = set(base_repositories) | set(selected)
+    return selected, [key for key in ordered if key[0] in allowed], warnings
+
+
 def _source_origin(
     repo: str, number: int, *,
     indexed_sources: set[tuple[str, int]],
     recent_sources: set[tuple[str, int]],
     marker_in_scope: set[tuple[str, int]],
+    owner_search_sources: frozenset[tuple[str, int]] = frozenset(),
 ) -> str:
     """Choose the same precedence for verified roots and locator candidates.
 
@@ -213,6 +293,8 @@ def _source_origin(
         return "LATEST_COMMENT_SOURCE"
     if key in marker_in_scope:
         return "INCREMENTAL_MARKER_SOURCE"
+    if key in owner_search_sources:
+        return "OWNER_PUBLIC_SEARCH_SOURCE"
     return "PREVIOUS_REPORT_SOURCE"
 
 
@@ -221,6 +303,7 @@ def _build_source_candidate_ledger(
     source_errors: list[Any], indexed_sources: set[tuple[str, int]],
     recent_sources: set[tuple[str, int]],
     marker_in_scope: set[tuple[str, int]],
+    owner_search_sources: frozenset[tuple[str, int]] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Show every bounded locator, without claiming a delivered assignment.
 
@@ -253,6 +336,7 @@ def _build_source_candidate_ledger(
             "origin": _source_origin(
                 repo, number, indexed_sources=indexed_sources,
                 recent_sources=recent_sources, marker_in_scope=marker_in_scope,
+                owner_search_sources=owner_search_sources,
             ),
             "matching_recipient_roots": count,
             "source_observation": (
@@ -273,6 +357,7 @@ def _project_verified_union_rows(
     indexed_sources: set[tuple[str, int]],
     recent_sources: set[tuple[str, int]],
     marker_in_scope: set[tuple[str, int]],
+    owner_search_sources: frozenset[tuple[str, int]] = frozenset(),
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Project strict verified roots and compare two different baselines.
 
@@ -311,6 +396,7 @@ def _project_verified_union_rows(
             "source_origin": _source_origin(
                 repo, number, indexed_sources=indexed_sources,
                 recent_sources=recent_sources, marker_in_scope=marker_in_scope,
+                owner_search_sources=owner_search_sources,
             ),
             "changed_from_snapshot": changed,
             "index_presence": "INDEXED_AND_LIVE" if old else "LIVE_ORIGINAL_ONLY",
@@ -329,6 +415,9 @@ def read_union(
     previous_report: dict[str, Any] | None = None,
     scoped_repository: str | None = None,
     source_offset: int | None = None,
+    discover_public_repositories: bool = False,
+    owner_search_read: Callable[[], dict[str, Any]] = _owner_recent_search,
+    public_repository_read: Callable[[str], dict[str, Any]] = _owner_public_repository,
 ) -> dict[str, Any]:
     """Recheck one deduplicated cohort in canonical original sources.
 
@@ -345,6 +434,14 @@ def read_union(
         # Prior snapshots are not a page-stable cursor: never compare root
         # absence across independently selected source batches.
         fail("PAGED_PREVIOUS_REPORT_UNSUPPORTED")
+    if type(discover_public_repositories) is not bool or (
+        discover_public_repositories and (
+            scoped_repository is not None or additional_repositories
+            or previous_report is not None or public_marker_discovery is not None
+            or source_offset is not None
+        )
+    ):
+        fail("INVALID_OWNER_PUBLIC_DISCOVERY_SCOPE")
     info = cached.validate_index(snapshot)
     # Optional Workspace consumer scope is a strict subset of a fully validated
     # public snapshot (or one explicitly requested extra repo). No other
@@ -376,6 +473,18 @@ def read_union(
             [scoped_repository] if scoped_repository not in snapshot["repositories"]
             else []
         )
+    owner_ordered: list[tuple[str, int]] = []
+    owner_warnings: list[dict[str, str]] = []
+    discovered_repositories: list[str] = []
+    if discover_public_repositories:
+        discovered_repositories, owner_ordered, owner_warnings = (
+            _discover_owner_recent_sources(
+                repos, search_read=owner_search_read,
+                repository_read=public_repository_read,
+            )
+        )
+        repos.extend(discovered_repositories)
+    owner_search_sources = frozenset(owner_ordered)
     if public_marker_discovery is None:
         public_marker_keys: set[tuple[str, int]] = set()
         marker_partial = False
@@ -407,23 +516,26 @@ def read_union(
         )
     )
 
+    warnings.extend(owner_warnings)
     recent_sources = set(ordered_recent_sources)
     all_candidate_sources = sorted(
         indexed_sources | recent_sources | marker_in_scope | prior_source_keys
+        | owner_search_sources
     )
     # CLI default and explicit offset retain their existing contracts. A
     # scoped Workspace read can still use the bounded original-source budget
     # rather than dropping the whole indexed cohort when the union overflows.
     if source_offset is None:
         if len(all_candidate_sources) > MAX_SOURCES:
-            if scoped_repository is None:
+            if scoped_repository is None and not discover_public_repositories:
                 fail("UNION_SOURCE_LIMIT")
-            # Recent comments are returned in updated-desc order. Their
-            # locators have priority only for discovery, never for authority.
-            remaining = [key for key in all_candidate_sources if key not in recent_sources]
-            all_sources = (ordered_recent_sources + remaining)[:MAX_SOURCES]
+            # Recent search and comment locators have discovery priority,
+            # never authority. The selected cohort is not a stable offset.
+            priority = list(dict.fromkeys(owner_ordered + ordered_recent_sources))
+            remaining = [key for key in all_candidate_sources if key not in priority]
+            all_sources = (priority + remaining)[:MAX_SOURCES]
             warnings.append({
-                "repository": scoped_repository,
+                "repository": scoped_repository or repos[0],
                 "reason_code": "UNION_SOURCE_LIMIT_PARTIAL",
             })
         else:
@@ -468,12 +580,14 @@ def read_union(
         indexed_by_key=indexed_by_key, prior_rows=prior_rows,
         recipient=recipient, indexed_sources=indexed_sources,
         recent_sources=recent_sources, marker_in_scope=marker_in_scope,
+        owner_search_sources=owner_search_sources,
     )
     candidates = _build_source_candidate_ledger(
         all_sources, verified_rows=out_rows,
         source_errors=verified["errors"],
         indexed_sources=indexed_sources, recent_sources=recent_sources,
         marker_in_scope=marker_in_scope,
+        owner_search_sources=owner_search_sources,
     )
 
     # Unselected indexed roots were not read in this batch; never classify
@@ -500,6 +614,10 @@ def read_union(
         "snapshot_observed_at": snapshot["observed_at"],
         "repositories_checked": list(repos),
         "explicit_additional_repositories": effective_additional,
+        **({
+            "discovered_additional_repositories": discovered_repositories,
+            "owner_public_search_issue_count": len(owner_search_sources),
+        } if discover_public_repositories else {}),
         "repository_scope_proven_complete": False,
         **info,
         "recent_comments_observed": counts,
@@ -562,6 +680,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Default union JSON or same-call allowlisted Agent API JSON; no HTTP server")
     parser.add_argument("--additional-repository", action="append", default=[],
                         help="Explicit owner-managed repository to read (max 3 total)")
+    parser.add_argument("--discover-public-repositories", action="store_true",
+                        help="Opt-in bounded recent public owner search; no repository names required")
     parser.add_argument("--offline-index", type=Path)
     marker_input = parser.add_mutually_exclusive_group()
     marker_input.add_argument("--public-marker-discovery", type=Path,
@@ -580,6 +700,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="Opt-in bounded updated-desc GitHub comment pages (default: 1)")
     args = parser.parse_args(argv)
     try:
+        if args.discover_public_repositories and (
+            args.additional_repository or args.previous_report is not None
+            or args.scan_public_markers or args.public_marker_discovery is not None
+            or args.source_offset is not None or args.offline_index is not None
+        ):
+            fail("INVALID_OWNER_PUBLIC_DISCOVERY_SCOPE")
         if args.offline_index is None:
             index = cached.fetch_public_json()
         else:
@@ -616,7 +742,8 @@ def main(argv: list[str] | None = None) -> int:
             recent_read=recent_reader,
             additional_repositories=tuple(args.additional_repository),
             public_marker_discovery=public_markers,
-            previous_report=prior, source_offset=args.source_offset)
+            previous_report=prior, source_offset=args.source_offset,
+            discover_public_repositories=args.discover_public_repositories)
         if args.response_format == "agent-api":
             result = project_agent_view(result)
     except (InvalidMessage, OSError, ValueError, UnicodeError, TypeError) as exc:
