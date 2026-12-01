@@ -64,3 +64,11 @@ JSONは現行のPR metadata/candidateまたはrun/jobの観測に限定し、can
 - native evidenceは毎回既存入口で確認し、policyのtreeと照合する。成功時のみ `RESOLVED` と既存Base resolverの repository/repository_id/channel/policy_revision/commit/mode=CURRENT を返す。source_ref/tree_shaは診断素材、実行済みtreeではない。失敗は非zero終了かつmodeなし。OFFLINEへの自動降格、未承認版の探索・承認・昇格はしない。
 - 保護済みprofileから、固定されたPython 3.11以上・絶対script pathを `-I -B` で呼ぶ。host設定の `--host-policy` と `--approved-digest` はconsumer requestの値で上書きしない。残り `--repository --channel --policy-revision --pin` のみ既存resolver引数。JSON/終了値はこの保護された呼出経路内で確認し、任意の外部JSON/stdoutを真正承認として採用しない。引数でdigestを指定できること自体は真正性・権限の証明ではない。
 - 初回の明示固定版承認を一般CI等価性の完成まで遅延させない。将来の承認済み自動選択policyは別途受入する。既存保護manager・profile/credential/ACL・consumer・workflow・CI省略は未変更。試験policyは本番承認ではなく、実運用に用いるpolicy、信頼anchor、host配置/実行主体の保護、失効・差替え管理は独立Reviewと必要Human gateの対象。
+
+## 共通hostの配置準備（B1/B3/B4・source候補）
+
+`tools/reference_host_stage.py` は #66 の既存profile固定layoutへ、既に保護側がadmitした `base-source` と `devflow-source`、固定policy実bytes/期待digest、絶対Git/Python、任意の承認済みVerify実bytesを配置する共通組立処理。CI/Bootstrapがそれぞれ手書きで同じprofile/configを組み立てない。repo取得・版承認・policy選択・ACL・認証は追加しない。consumer/Issue入力から呼ばない。
+
+- 既存profile素材を固定pathからexact bytesで使用し、既存resolver・CLIが存在することを確認。新規の独立host root内だけに固定4素材を排他的作成、profileを最後に置く。既存素材があれば上書きせず拒否。途中失敗時は今回作成物のみ消去。rootの保護・checkoutの真正性は呼出元の前提であり、path照合から推定しない。
+- Verify未提供時は通常hostのみ（既存Seed側が正式Verify欠落を拒否）。古いVerifyを再利用しない。BootstrapとCIの信頼済み構成側から同じstageを利用し、既存書込資格情報をhost子プロセスへ渡さない。
+- 実行入口は信頼済み絶対scriptを Python `-I -B` で呼び、`--host-root --git-executable --python-executable --channel --approved-policy --approved-digest [--trusted-verify]` を保護側固定値で与える。実運用の正規caller、承認済み版の取得/保護、正式Verifyのrequired context維持、実機受入は別。staging成功はadmission/真正CI receipt/本番稼働を意味しない。
