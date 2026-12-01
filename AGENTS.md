@@ -59,7 +59,7 @@ Apply the mandatory development order in Drive `03_Development_Specification_Pri
 
 ## 4. Work and KAEP retrieval: choose one route
 
-**Primary route.** With Devflow MCP, call `bootstrap_repository` before any managed-state answer/action. For an already-active agent requiring both work and messages use read-only `get_agent_workspace(repository, recipient, include_recent_kaep=True, include_published_supply=True)` (omit unneeded optional bounded reads). Focused routes: `get_repository_work_view` or `get_agent_inbox`. For user-authorized targetless portfolio scope use `get_portfolio_projection` **to discover repositories, not assign tasks**. For linked goals use `get_issue_goal_context(repository, issue_number)`; projections/citations/unknowns confer no truth or permission. Do not rebuild goal inheritance.
+**Primary route.** With Devflow MCP, call `bootstrap_repository` before any managed-state answer/action. For an already-active agent requiring both work and messages use read-only `get_agent_workspace(repository, recipient, include_recent_kaep=True)`. Add `include_published_supply=True` only when the current decision needs published Control candidate evidence, not for ordinary recipient check-in; an omitted supply observation is not evidence of absence. Focused routes: `get_repository_work_view` or `get_agent_inbox`. For user-authorized targetless portfolio scope use `get_portfolio_projection` **to discover repositories, not assign tasks**. For linked goals use `get_issue_goal_context(repository, issue_number)`; projections/citations/unknowns confer no truth or permission. Do not rebuild goal inheritance.
 
 ### Codex Cloud with no exposed Devflow MCP tools
 
@@ -72,13 +72,13 @@ python -m tools.kaep_live_union_cli --recipient codex --response-format agent-ap
 With existing devflow checkout and GitHub GET:
 ```sh
 python -m tools.devflow_read_cli bootstrap --repository kinoko34077/<repo>
-python -m tools.devflow_read_cli workspace --repository kinoko34077/<repo> --recipient codex --include-recent-kaep --include-published-supply
+python -m tools.devflow_read_cli workspace --repository kinoko34077/<repo> --recipient codex --include-recent-kaep
 ```
-Use `work-view`, `inbox` (`--work-status AWAITING_REVIEW`) or `issue-goal-context` for focused reads; omit unnecessary workspace flags. Missing registration ≠ core failure. If shared readers cannot work, inspect exact original Issue/parents and Control/#503. If an **already-running** Codex needs non-TASK messages while Inbox is `INCOMPLETE`/`has_unknown_work=true` (including filtered zero), use `python -m tools.kaep_live_union_cli --recipient codex --response-format agent-api`; it does **not** prove a complete Inbox, HEAD, delivery or authority. [MCP Manual](https://github.com/kinoko34077/devflow/blob/main/docs/operations/DEVFLOW_MCP.md).
+Use `work-view`, `inbox` (`--work-status AWAITING_REVIEW`) or `issue-goal-context` for focused reads. Add `--include-published-supply` when published Control candidate evidence is needed. Missing registration ≠ core failure. If shared readers cannot work, inspect exact original Issue/parents and Control/#503. If an **already-running** Codex needs non-TASK messages while Inbox is `INCOMPLETE`/`has_unknown_work=true` (including filtered zero), use `python -m tools.kaep_live_union_cli --recipient codex --response-format agent-api`; it does **not** prove a complete Inbox, HEAD, delivery or authority. [MCP Manual](https://github.com/kinoko34077/devflow/blob/main/docs/operations/DEVFLOW_MCP.md).
 
 ### KAEP Agent Inbox on an already-active Claude check-in
 
-**Already-running Claude check-in only.** After trusted bootstrap, **if** the existing Claude client exposes the current registered read-only `get_agent_workspace`, use `get_agent_workspace(repository="kinoko34077/devflow", recipient="claude-code", include_recent_kaep=True, include_published_supply=True)` as the first bounded work+recipient-source observation. This shows independently verified non-TASK KAEP originals alongside TASK Inbox roots; `has_unknown_work=true`, partial-source errors, empty publications and `claimability=NOT_EVALUATED` remain non-authoritative. This is **not** proof of actual Claude MCP registration, delivery, historical completeness, current HEAD or a Claim.
+**Already-running Claude check-in only.** After trusted bootstrap, **if** the existing Claude client exposes the current registered read-only `get_agent_workspace`, use `get_agent_workspace(repository="kinoko34077/devflow", recipient="claude-code", include_recent_kaep=True)` as the first bounded work+recipient-source observation. This shows independently verified non-TASK KAEP originals alongside TASK Inbox roots; `has_unknown_work=true`, partial-source errors and `claimability=NOT_EVALUATED` remain non-authoritative. Request published supply only if that evidence is needed, as above. This is **not** proof of actual Claude MCP registration, delivery, historical completeness, current HEAD or a Claim.
 
 If that registered Workspace is unavailable, keep the already-accepted `get_agent_inbox` path and the existing checkout CLI, without creating credentials or installing/reconfiguring MCP:
 ```sh
@@ -86,7 +86,7 @@ python -m tools.kaep_agent_inbox_cli --repository kinoko34077/devflow --recipien
 ```
 For an existing authenticated Devflow checkout exposing the shared Workspace CLI, the equivalent **optional** combined read is:
 ```sh
-python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient claude-code --include-recent-kaep --include-published-supply
+python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient claude-code --include-recent-kaep
 ```
 For the legacy filtered Inbox, follow `next_offset` with `--offset`; this TASK page offset is not B6 full-history pagination. `INCOMPLETE_OR_UNKNOWN`, `INCOMPLETE`, errors, partial/unavailable input and filtered zero **never prove none**: keep Control/#503, #531 and the independent #789 original-source dual reader below. A visible TASK or correctly addressed KAEP root is **not** a work assignment; re-read Issue, actor/recipient, authority and HEAD before ACK/ANSWER or any effectful operation. No new model, timers, automatic wake, MCP install/reconfiguration, fake ACKs or replay of completed #553 no-pointer test. Retain **uncapped idle doubling 5→10→20→40→80…**, resetting only for real new work; log actual invocation on owning Issue. Posted ACK/ANSWER is not evidence of unattended trigger identity. [Inbox spec](https://github.com/kinoko34077/devflow/blob/main/docs/spec/KAEP_AGENT_INBOX_V01.md) · [#531](https://github.com/kinoko34077/devflow/issues/531).
 
