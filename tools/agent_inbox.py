@@ -101,6 +101,47 @@ def select_task_records(
     }
 
 
+class RequestCancellationObservation:
+    """Accumulate trusted cooperative cancellations during the existing read pass.
+
+    Callers feed decoded original comments in ascending comment-ID order.
+    No task, execution or model-identity authority is inferred.
+    """
+
+    def __init__(self) -> None:
+        self._roots: dict[str, dict[str, Any]] = {}
+        self._cancels: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.observations: dict[str, str] = {}
+
+    def observe(self, msg: dict[str, Any]) -> None:
+        """Observe a message whose transport actor the caller verified."""
+        parent = msg["in_reply_to"]
+        kind = msg["kind"]
+        if (parent is None and kind == "REQUEST"
+                and msg["scope"]["effect"] == "READ_ONLY"
+                and msg["intent"] in ("PING", "ANALYZE", "TEST", "REPORT")
+                and msg["recipient"] != "chatgpt"):
+            self._roots[msg["message_id"]] = msg
+            return
+        if msg["intent"] != "CANCEL":
+            return
+        if kind == "CANCEL_REQUEST" and parent in self._roots:
+            root = self._roots[parent]
+            if (msg["exchange_id"] == root["exchange_id"]
+                    and msg["task_ref"] == root["task_ref"]
+                    and msg["scope"] == root["scope"]
+                    and msg["recipient"] == root["recipient"]):
+                self._cancels[msg["message_id"]] = (parent, msg)
+                self.observations.setdefault(parent, "CANCEL_REQUEST_OBSERVED")
+        elif kind == "CANCEL_ACK" and parent in self._cancels:
+            root_id, request = self._cancels[parent]
+            if (msg["exchange_id"] == request["exchange_id"]
+                    and msg["task_ref"] == request["task_ref"]
+                    and msg["scope"] == request["scope"]
+                    and msg["recipient"] == "chatgpt"):
+                self.observations[root_id] = "CANCEL_ACK_OBSERVED"
+
+
 def _issue_messages_for_recipients(
     comments: Sequence[Mapping[str, Any]], *, repository: str,
     issue_number: int, recipients: Sequence[str], expected_actor: str,
@@ -139,6 +180,8 @@ def _issue_messages_for_recipients(
             trusted_actor_ids.add(cid)
         trusted_comments.append(comment)
     parsed = read_mailbox(trusted_comments, task_ref=task_ref)
+    cancellation_reader = RequestCancellationObservation()
+    cancellations = cancellation_reader.observations
     roots_by_recipient: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {
         target: {} for target in recipients
     }
@@ -147,6 +190,8 @@ def _issue_messages_for_recipients(
     # root are unnecessary. Trusted actor, kind and recipient gates remain.
     replies_by_parent: dict[str, list[dict[str, Any]]] = {}
     for cid, msg in parsed:
+        if cid in trusted_actor_ids:
+            cancellation_reader.observe(msg)
         parent_id = msg["in_reply_to"]
         if (parent_id is not None and msg["kind"] in KNOWN_REPLY_KINDS
                 and msg["recipient"] == "chatgpt"
@@ -198,10 +243,13 @@ def _issue_messages_for_recipients(
                     root["kind"] == "REVIEW_REQUEST"
                     and "REVIEW_FEEDBACK" in reply_kinds
                 ) else "ANSWER_OBSERVED" if "ANSWER" in reply_kinds else
+                          cancellations[message_id] if message_id in cancellations else
                           "BLOCKED_OBSERVED" if "BLOCKED" in reply_kinds else
                           "ACK_OBSERVED" if "ACK" in reply_kinds else "PENDING_REPLY",
                 "source_url": f"https://github.com/{repository}/issues/{issue_number}#issuecomment-{cid}",
                 "actor_login_verified_only": True,
+                **({"cancellation_observation": cancellations[message_id]}
+                   if message_id in cancellations else {}),
             })
         out.sort(key=lambda row: row["source_comment_id"])
         out_by_recipient[target] = out
