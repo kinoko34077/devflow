@@ -2116,6 +2116,7 @@ class DevflowService:
                         "source_message_id": row["message_id"],
                         "observed_state": row["reply_observation"],
                         "source_validation": row["source_validation"],
+                        "source_issue_state": row["issue_state"],
                         "expected_head": row.get("expected_head"),
                         "head_freshness": "NOT_REVALIDATED",
                         "issue_role": row.get("issue_role"),
@@ -2127,7 +2128,7 @@ class DevflowService:
                     if row["issue_url"] != successor_index_url
                 ]
                 known = {
-                    (item["source_ref"], item["source_message_id"])
+                    (item["source_ref"], item["source_message_id"]): item
                     for item in (messages or [])
                 }
                 if messages is None and extra_rows:
@@ -2136,7 +2137,12 @@ class DevflowService:
                     key = (row["source_ref"], row["source_message_id"])
                     if key not in known:
                         messages.append(row)
-                        known.add(key)
+                        known[key] = row
+                    else:
+                        # Retain the original Issue state independently of
+                        # the TASK Inbox reply/status observation. The B6
+                        # Issue GET can observe a later close than the list.
+                        known[key]["source_issue_state"] = row["source_issue_state"]
             except (DevflowMCPError, kaep_live_delta_view.InvalidMessage,
                     TypeError, ValueError, KeyError):
                 # Source errors are local to B6. Never erase valid TASK roots,
