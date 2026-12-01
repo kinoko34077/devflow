@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
@@ -110,6 +111,31 @@ def stage_reference_host(
     return host_root / names[3]
 
 
+def render_reference_verify_caller(source_sha: str) -> bytes:
+    """Extend the existing one-job Verify template with an immutable action.
+
+    The admitted central source SHA is provided by the trusted host owner,
+    never a repository Bootstrap Request. This initial fixed-source caller
+    is for representative acceptance, not automatic channel promotion.
+    """
+    if not isinstance(source_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+        raise ReferenceHostStageError("Immutable Verify source SHA required")
+    source = Path(__file__).resolve().parents[1] / "templates/bootstrap/verify.yml"
+    legacy = source.read_bytes()
+    # Do not silently append a step to a changed or multi-job template.
+    template = legacy.decode("utf-8")
+    jobs = template.split("\njobs:\n")
+    if (len(jobs) != 2
+            or re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):\s*$", jobs[1]) != ["verify"]
+            or "    name: verify\n" not in jobs[1]
+            or "    steps:\n" not in jobs[1]):
+        raise ReferenceHostStageError("Existing Verify template contract changed")
+    return legacy.rstrip(b"\r\n") + (
+        "\n      - name: Run admitted central Base verification\n"
+        "        uses: kinoko34077/devflow/actions/reference-verify@" + source_sha + "\n"
+    ).encode("ascii")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host-root", type=Path, required=True)
@@ -118,7 +144,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--channel", required=True)
     parser.add_argument("--approved-policy", type=Path, required=True)
     parser.add_argument("--approved-digest", required=True)
-    parser.add_argument("--trusted-verify", type=Path)
+    verify = parser.add_mutually_exclusive_group()
+    verify.add_argument("--trusted-verify", type=Path)
+    verify.add_argument("--verify-source-sha")
     args = parser.parse_args(argv)
     try:
         if not args.approved_policy.is_absolute() or (
@@ -132,7 +160,9 @@ def main(argv: list[str] | None = None) -> int:
             channel=args.channel,
             approved_policy=args.approved_policy.read_bytes(),
             approved_digest=args.approved_digest,
-            trusted_verify=args.trusted_verify.read_bytes() if args.trusted_verify else None,
+            trusted_verify=(render_reference_verify_caller(args.verify_source_sha)
+                            if args.verify_source_sha is not None else
+                            args.trusted_verify.read_bytes() if args.trusted_verify else None),
         )
     except (OSError, ValueError, ReferenceHostStageError):
         print("Trusted reference host staging failed", file=sys.stderr)

@@ -72,3 +72,11 @@ JSONは現行のPR metadata/candidateまたはrun/jobの観測に限定し、can
 - 既存profile素材を固定pathからexact bytesで使用し、既存resolver・CLIが存在することを確認。新規の独立host root内だけに固定4素材を排他的作成、profileを最後に置く。既存素材があれば上書きせず拒否。途中失敗時は今回作成物のみ消去。rootの保護・checkoutの真正性は呼出元の前提であり、path照合から推定しない。
 - Verify未提供時は通常hostのみ（既存Seed側が正式Verify欠落を拒否）。古いVerifyを再利用しない。BootstrapとCIの信頼済み構成側から同じstageを利用し、既存書込資格情報をhost子プロセスへ渡さない。
 - 実行入口は信頼済み絶対scriptを Python `-I -B` で呼び、`--host-root --git-executable --python-executable --channel --approved-policy --approved-digest [--trusted-verify]` を保護側固定値で与える。実運用の正規caller、承認済み版の取得/保護、正式Verifyのrequired context維持、実機受入は別。staging成功はadmission/真正CI receipt/本番稼働を意味しない。
+
+## 初回固定版のnative Verify接続候補（B3/R3）
+
+既存 `templates/bootstrap/verify.yml` の native `verify` job・main push/PR trigger・diff check・contents:readを保持し、`render_reference_verify_caller` が承認済みdevflowの完全SHAを指定したcomposite action 1stepを追加する。通常のminimal/legacy callerは変更しない。既存source/workerの実装を再利用し、追加runner・別判定器・既存保護contextの変更なし。既存stage CLIの `--verify-source-sha` は保護側が供給する値で、`--trusted-verify` と排他的。
+
+`actions/reference-verify` はGitHubのimmutable remote action packageを信頼根として、既存resolverで同一policy内の `host-entry-v1`（実行入口）を `stable-v1`（供給Base版）とは独立に解決し、native Gitでexact host commit/treeを確認する。既存stage・profile・CLI verificationへ委譲。consumerがpolicy/host repo/refを選ばない。初回のpolicyは本人承認済みstable-v1だけで、未受入hostを追加していない。host-entry-v1がない現在はfail closed。実host sourceのmain受入・native push証拠後に同じ承認policyへ加える。
+
+このsource候補は初回代表用で、実caller/production workflowは未変更。SHA pinは初回の不変供給を実証するためで、通常の中央更新に各consumer caller変更を要求する方式を恒久化しない。保護済み互換channelの実際の参照解決・失効/復旧は別受入。GitHub hosted Linuxの非privileged検証に限定し、Project実行と同じOS userの隔離だけでは真正receipt/host改変防止を証明しない。実native check/必要隔離の受入前に既存required gateの置換・CI省略・本番seed供給を行わない。
