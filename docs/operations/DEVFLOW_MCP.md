@@ -150,9 +150,14 @@ python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --re
 identity- and schema-validated canonical Controls already present in the
 same devflow Open Issue listing. `role_review_issue_numbers` locates the
 remaining unresolved roles in that listing, including legacy, invalid and
-untrusted metadata. Resolve those numbers against the returned repository
-and inspect the originals only as needed. They are not TASKs, assignments
-or permissions. Controls may have independent Human/security/cross-repository
+untrusted metadata. `role_review_issue_titles` maps the same numbers (JSON
+string keys) to titles already observed in the same listing, so consumers can
+select relevant originals without fetching the full Projection or every Issue
+just to see its title. A repeated Issue number has a null title; an unavailable
+source has a null map. Titles are unverified discovery hints, not role or
+work-state evidence. Resolve numbers against the returned repository and
+inspect the originals only as needed. They are not TASKs, assignments or
+permissions. Controls may have independent Human/security/cross-repository
 attention; their verified role is not proof that no such attention exists.
 Bot-authored Controls that would require additional bootstrap-provenance
 reads and ambiguous or invalid identities remain unresolved. No title-only

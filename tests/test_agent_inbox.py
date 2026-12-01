@@ -432,6 +432,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(result["sections"]["known_tasks"]["unresolved_issue_discovery"], {
             "status": "AVAILABLE", "verified_control_issue_numbers": [],
             "role_review_issue_numbers": [],
+            "role_review_issue_titles": {},
         })
         self.assertEqual(reader.calls.count((REPO, "open")), 1)
         self.assertEqual(reader.calls.count((REPO, "comments", 21)), 1)
@@ -503,6 +504,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(result["sections"]["known_tasks"]["unresolved_issue_discovery"], {
             "status": "AVAILABLE", "verified_control_issue_numbers": [],
             "role_review_issue_numbers": [22],
+            "role_review_issue_titles": {"22": "Untyped discussion"},
         })
         self.assertEqual(reader.calls.count((REPO, "open")), 1)
         self.assertEqual(result["sections"]["known_tasks"]["scoped_read_precedence"], "LIVE_SOURCE_FOR_EXACT_KNOWN_TASKS")
@@ -531,6 +533,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(result["sections"]["known_tasks"]["unresolved_issue_discovery"], {
             "status": "SOURCE_UNAVAILABLE", "verified_control_issue_numbers": None,
             "role_review_issue_numbers": None,
+            "role_review_issue_titles": None,
         })
         self.assertIsNone(result["sections"]["messages"]["entries"])
         self.assertTrue(result["has_unknown_work"])
