@@ -392,6 +392,8 @@ def _project_verified_union_rows(
             "reply_observation": row["reply_observation"],
             "source_validation": row["source_validation"],
             "head_freshness": "NOT_REVALIDATED",
+            **({"expected_head": row["expected_head"]}
+               if "expected_head" in row else {}),
             "incremental_marker_observed": (repo, number) in marker_in_scope,
             "source_origin": _source_origin(
                 repo, number, indexed_sources=indexed_sources,
@@ -570,6 +572,7 @@ def read_union(
         fetch_comments=comments_read, expected_actor="kinoko34077",
         recipient=recipient, max_candidates=MAX_SOURCES,
         source_workers=2,
+        include_expected_head=scoped_repository is not None,
     )
     current_by_key = {
         (r["repository"], r["issue_number"], r["source_comment_id"], r["message_id"]): r

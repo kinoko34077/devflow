@@ -1663,6 +1663,7 @@ class DevflowService:
                 [repository], recipient=recipient, expected_actor=DEFAULT_OWNER,
                 recent_read=recent_reader, issue_read=original_issue,
                 comments_read=original_comments,
+                include_expected_head=True,
             )
             recent["status"] = "PARTIAL_UNKNOWN"
             recent["index_status"] = "UNAVAILABLE"
@@ -2115,6 +2116,8 @@ class DevflowService:
                         "source_message_id": row["message_id"],
                         "observed_state": row["reply_observation"],
                         "source_validation": row["source_validation"],
+                        "expected_head": row.get("expected_head"),
+                        "head_freshness": "NOT_REVALIDATED",
                         "issue_role": row.get("issue_role"),
                         "discovery_basis": (
                             row.get("source_origin") or "B6_RECENT_COMMENT_ORIGINAL"
