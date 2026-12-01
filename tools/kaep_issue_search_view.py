@@ -212,10 +212,23 @@ def _verify_candidate_mailbox(
     parsed = read_mailbox(trusted, task_ref=f"{repo}#{number}")
     verify_reply_chain([m for _, m in parsed])
     recipients = RECIPIENTS if recipient == "all" else (recipient,)
-    by_recipient, _warnings = agent_inbox._issue_messages_for_recipients(
-        trusted, repository=repo, issue_number=number,
-        recipients=recipients, expected_actor=expected_actor,
-    )
+    # The same strict original is already decoded and chain-verified. Keep
+    # the Inbox numeric actor gate independently checked on these source rows.
+    # Non-equivalent actor scopes retain the original Inbox read path.
+    trusted_ids = {
+        c["id"] for c in trusted
+        if agent_inbox._trusted_comment_actor(c, expected_actor)
+    }
+    if all(cid in trusted_ids for cid, _ in parsed):
+        by_recipient, _warnings = agent_inbox._project_parsed_messages_for_recipients(
+            parsed, repository=repo, issue_number=number,
+            recipients=recipients, trusted_actor_ids=trusted_ids, warnings=[],
+        )
+    else:
+        by_recipient, _warnings = agent_inbox._issue_messages_for_recipients(
+            trusted, repository=repo, issue_number=number,
+            recipients=recipients, expected_actor=expected_actor,
+        )
     return recipients, by_recipient, quarantined
 
 

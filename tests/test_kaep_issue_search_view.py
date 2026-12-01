@@ -11,7 +11,7 @@ from tools.kaep_mailbox_codec import (
     RECIPIENT_ORDER,
     encode_comment,
 )
-from tools import agent_inbox
+from tools import agent_inbox, kaep_issue_search_view as search_view
 from tools.kaep_request_sender import make_request
 from tools.kaep_issue_search_view import (
     RECIPIENTS as SEARCH_RECIPIENTS,
@@ -141,21 +141,21 @@ class SearchListTests(unittest.TestCase):
         })
         comments = [comment(201, one), comment(202, two),
                     comment(203, three), comment(204, reply)]
-        counts = []
-        strict_reader = agent_inbox.read_mailbox
-
-        def counted(*args, **kwargs):
-            counts.append(1)
-            return strict_reader(*args, **kwargs)
-
-        with patch.object(agent_inbox, "read_mailbox", side_effect=counted):
+        with (patch.object(search_view, "read_mailbox",
+                           wraps=search_view.read_mailbox) as preflight,
+              patch.object(search_view, "verify_reply_chain",
+                           wraps=search_view.verify_reply_chain) as chain,
+              patch.object(agent_inbox, "read_mailbox",
+                           wraps=agent_inbox.read_mailbox) as duplicate):
             out, seen = self.run_view(
                 [DEV], {(DEV, 576): issue()},
                 {(DEV, 576): comments}, recipient="all",
             )
-        # The canonical source preflight remains independent. Only the
-        # Inbox projection is now shared across all four recipient views.
-        self.assertEqual(len(counts), 1)
+        # Preserve the full strict source and chain checks, then project the
+        # very same decoded rows for all recipients instead of decoding twice.
+        preflight.assert_called_once()
+        chain.assert_called_once()
+        duplicate.assert_not_called()
         self.assertEqual(out["validated_source_issues"], 1)
         self.assertEqual(len(out["rows"]), 3)
         self.assertEqual([r["recipient"] for r in out["rows"]],
@@ -169,6 +169,29 @@ class SearchListTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertFalse(out["can_authorize_execution"])
         self.assertNotIn("correlated read-only response", json.dumps(out))
+
+    def test_noncanonical_actor_scope_retains_independent_inbox_gate(self):
+        other = "another-user"
+        raw = pages([comment(11, root(), actor=other)])
+        with (patch.object(search_view, "read_mailbox",
+                           wraps=search_view.read_mailbox) as preflight,
+              patch.object(search_view, "verify_reply_chain",
+                           wraps=search_view.verify_reply_chain) as chain,
+              patch.object(agent_inbox, "read_mailbox",
+                           wraps=agent_inbox.read_mailbox) as fallback):
+            out = build_search_list(
+                [DEV], {DEV: searched(DEV, [576])},
+                fetch_original_issue=lambda *_: issue(),
+                fetch_comments=lambda *_: raw,
+                expected_actor=other, recipient="all",
+            )
+        preflight.assert_called_once()
+        chain.assert_called_once()
+        fallback.assert_called_once()
+        self.assertEqual(out["status"], "BOUNDED_SEARCH_READ")
+        self.assertEqual(out["rows"], [])
+        self.assertEqual(out["unmatched_candidates"], 1)
+        self.assertFalse(out["can_authorize_execution"])
 
     def test_real_576_unindexed_original_shape_is_found_from_search(self):
         r = root()
