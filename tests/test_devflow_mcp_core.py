@@ -560,8 +560,10 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
         pr = {**self._task_issue(7),
               "repository_url": "https://api.github.com/repos/kinoko34077/demo",
               "pull_request": {"url": "https://api.github.com/repos/kinoko34077/demo/pulls/7"}}
+        native = {**pr, "html_url": "https://github.com/kinoko34077/demo/pull/7"}
         wrong = {**pr, "html_url": "https://github.com/kinoko34077/other/pull/7"}
         for issue, expected in ((pr, "NOT_A_VERIFIED_OPEN_TASK"),
+                                (native, "NOT_A_VERIFIED_OPEN_TASK"),
                                 (wrong, "SOURCE_UNAVAILABLE")):
             with self.subTest(expected=expected):
                 reader = FakeReader([], issues_by_repository={
@@ -2416,6 +2418,22 @@ class ObservedIssueIdentityTests(unittest.TestCase):
         issue = self._issue(pull_request={"url": "x"})
         with self.assertRaisesRegex(devflow_mcp_core.DevflowMCPError, "pull request"):
             self._reader(issue).get_issue("kinoko34077/SynTrail-LM", 7)
+
+    def test_native_pr_identity_is_verified_only_to_reject_it(self):
+        url = "https://github.com/kinoko34077/SynTrail-LM/pull/7"
+        pr = self._issue(html_url=url, pull_request={},
+                         url="https://api.github.com/repos/kinoko34077/SynTrail-LM/issues/7")
+        cases = (
+            (pr, "PULL_REQUEST_NOT_TASK"),
+            ({**pr, "html_url": url.replace("/7", "/8")}, "DEVFLOW_READ_UNAVAILABLE"),
+            ({**pr, "html_url": url.replace("SynTrail-LM", "other")}, "DEVFLOW_READ_UNAVAILABLE"),
+            (self._issue(html_url=url), "DEVFLOW_READ_UNAVAILABLE"),
+        )
+        for source, expected in cases:
+            with self.subTest(expected=expected, url=source["html_url"]):
+                with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
+                    self._reader(source).get_issue("kinoko34077/SynTrail-LM", 7)
+                self.assertEqual(ctx.exception.reason_code, expected)
 
     def test_service_checks_identity_even_with_custom_reader(self):
         class Reader:
