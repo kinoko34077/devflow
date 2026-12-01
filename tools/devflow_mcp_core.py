@@ -1088,6 +1088,7 @@ class DevflowService:
                 "status": "SOURCE_UNAVAILABLE",
                 "verified_control_issue_numbers": None,
                 "role_review_issue_numbers": None,
+                "role_review_issue_titles": None,
             }
         unresolved = {
             record.number for record in projection.records
@@ -1136,10 +1137,20 @@ class DevflowService:
                 except (DevflowMCPError, TypeError, ValueError):
                     continue
                 verified.add(number)
+        role_review = unresolved - verified
+        # Reuse titles already parsed from the same Open listing. A repeated
+        # number may represent a changed row during pagination; never select
+        # one of those observations as the title of that locator.
+        titles: dict[str, str | None] = {}
+        for record in projection.records:
+            if record.number in role_review:
+                key = str(record.number)
+                titles[key] = None if key in titles else record.title
         return {
             "status": "AVAILABLE",
             "verified_control_issue_numbers": sorted(verified),
-            "role_review_issue_numbers": sorted(unresolved - verified),
+            "role_review_issue_numbers": sorted(role_review),
+            "role_review_issue_titles": titles,
         }
 
     def get_repository_projection(self, repository: str) -> dict[str, Any]:
