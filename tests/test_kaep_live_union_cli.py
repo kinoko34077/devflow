@@ -872,3 +872,174 @@ class LiveUnionTests(TestCase):
         self.assertEqual(data["reason_code"], "PUBLIC_INDEX_UNAVAILABLE")
         self.assertNotIn("Authorization", stream.getvalue())
         self.assertFalse(data["can_authorize_execution"])
+
+
+class OwnerPublicDiscoveryTests(TestCase):
+    EXTRA = "kinoko34077/example-public"
+    SECOND = "kinoko34077/example-second"
+    OMITTED = "kinoko34077/example-omitted"
+
+    @staticmethod
+    def item(repo, issue):
+        return {"html_url": f"https://github.com/{repo}/issues/{issue}",
+                "repository_url": f"https://api.github.com/repos/{repo}",
+                "state": "open"}
+
+    @staticmethod
+    def response(*items, total=None, incomplete=False):
+        return {"items": list(items),
+                "total_count": len(items) if total is None else total,
+                "incomplete_results": incomplete}
+
+    @staticmethod
+    def public(repo):
+        return {"full_name": repo, "private": False,
+                "owner": {"login": "kinoko34077", "id": 79015263}}
+
+    def test_discovery_without_repository_argument_revalidates_exact_original(self):
+        from tools.kaep_request_sender import make_request
+        msg, _ = make_request(json.dumps([[]]), repository=self.EXTRA,
+            issue=136, recipient="codex", intent="ANALYZE",
+            expected_head="a"*40, request_key="owner.search.test.136",
+            request_text="private prompt not for output",
+            expect_existing_actor="kinoko34077")
+        search = mock.Mock(return_value=self.response(self.item(self.EXTRA, 136)))
+        repo_read = mock.Mock(side_effect=self.public)
+        recent_read = mock.Mock(return_value=[])
+        def read_issue(repo, number):
+            self.assertEqual((repo, number), (self.EXTRA, 136))
+            result = issue_object(number)
+            result["html_url"] = f"https://github.com/{repo}/issues/{number}"
+            return result
+        def read_comments(repo, number):
+            self.assertEqual((repo, number), (self.EXTRA, 136))
+            return source_page((900, msg, "kinoko34077"))
+        out = union.read_union(index_with(), recipient="codex",
+            discover_public_repositories=True, owner_search_read=search,
+            public_repository_read=repo_read, recent_read=recent_read,
+            issue_read=read_issue, comments_read=read_comments)
+        search.assert_called_once_with()
+        repo_read.assert_called_once_with(self.EXTRA)
+        self.assertEqual(out["repositories_checked"], [REPO, self.EXTRA])
+        self.assertEqual(out["explicit_additional_repositories"], [])
+        self.assertEqual(out["discovered_additional_repositories"], [self.EXTRA])
+        self.assertEqual(out["owner_public_search_issue_count"], 1)
+        self.assertEqual(out["live_rows"][0]["message_id"], msg["message_id"])
+        self.assertEqual(out["live_rows"][0]["source_origin"], "OWNER_PUBLIC_SEARCH_SOURCE")
+        self.assertEqual(out["live_rows"][0]["source_validation"], "STRICT_COMPLETE_FOR_CANDIDATE")
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+        self.assertTrue(out["has_unknown_work"])
+        self.assertFalse(out["can_authorize_execution"])
+        self.assertFalse(out["recipient_pickup_proven"])
+        view = union.project_agent_view(out)
+        self.assertEqual(view["rows"][0]["message_id"], msg["message_id"])
+        self.assertNotIn("private prompt", json.dumps(view))
+
+    def test_selection_is_bounded_and_deduplicated(self):
+        reader = mock.Mock(side_effect=self.public)
+        extra, keys, warnings = union._discover_owner_recent_sources([REPO],
+            search_read=lambda: self.response(
+                self.item(self.EXTRA, 136), self.item(REPO, 1),
+                self.item(self.EXTRA, 136), self.item(self.SECOND, 9),
+                self.item(self.OMITTED, 3), total=12, incomplete=True),
+            repository_read=reader)
+        self.assertEqual(extra, [self.EXTRA, self.SECOND])
+        self.assertEqual(keys, [(self.EXTRA, 136), (REPO, 1), (self.SECOND, 9)])
+        self.assertEqual(reader.call_args_list,
+                         [mock.call(self.EXTRA), mock.call(self.SECOND)])
+        self.assertIn("OWNER_PUBLIC_SEARCH_SCOPE_PARTIAL",
+                      [x["reason_code"] for x in warnings])
+        self.assertIn("OWNER_PUBLIC_SEARCH_PAGE_PARTIAL",
+                      [x["reason_code"] for x in warnings])
+
+    def test_private_wrong_identity_and_redirected_repository_never_read_originals(self):
+        for invalid in (
+            {**self.public(self.EXTRA), "private": True},
+            {**self.public(self.EXTRA), "owner": {"login": "kinoko34077", "id": 1}},
+            self.public(self.SECOND),
+        ):
+            with self.subTest(invalid=invalid):
+                read = mock.Mock(return_value=invalid)
+                orig = mock.Mock()
+                recent = mock.Mock(return_value=[])
+                out = union.read_union(index_with(), recipient="codex",
+                    discover_public_repositories=True,
+                    owner_search_read=lambda: self.response(self.item(self.EXTRA, 136)),
+                    public_repository_read=read, recent_read=recent,
+                    issue_read=orig, comments_read=orig)
+                self.assertEqual(out["repositories_checked"], [REPO])
+                self.assertEqual(out["discovered_additional_repositories"], [])
+                orig.assert_not_called()
+                recent.assert_called_once_with(REPO, since=None)
+                self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+
+    def test_invalid_search_locator_preserves_known_scope_without_expansion(self):
+        for item in (self.item("someone/private", 1),
+                     {**self.item(self.EXTRA, 136), "pull_request": {}},
+                     {**self.item(self.EXTRA, 136), "repository_url": "https://evil.invalid"},
+                     {**self.item(self.EXTRA, 136), "state": "closed"}):
+            with self.subTest(item=item):
+                reader = mock.Mock()
+                extra, keys, warnings = union._discover_owner_recent_sources([REPO],
+                    search_read=lambda: self.response(item), repository_read=reader)
+                self.assertEqual((extra, keys), ([], []))
+                self.assertIn("OWNER_PUBLIC_SEARCH_UNAVAILABLE",
+                              [x["reason_code"] for x in warnings])
+                reader.assert_not_called()
+
+    def test_search_failure_retains_base_originals_and_unknown(self):
+        msg = root(recipient="codex")
+        out = union.read_union(index_with((576, 101, msg)), recipient="codex",
+            discover_public_repositories=True,
+            owner_search_read=mock.Mock(side_effect=InvalidMessage("GET_FAILED")),
+            public_repository_read=mock.Mock(),
+            recent_read=lambda repo, since=None: [],
+            issue_read=lambda repo, number: issue_object(number),
+            comments_read=lambda repo, number: source_page((101, msg, "kinoko34077")))
+        self.assertEqual(len(out["live_rows"]), 1)
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+
+    def test_owner_search_newest_locator_has_priority_under_source_cap(self):
+        # More candidates than the original-source budget; no fabricated stable cursor.
+        items = [self.item(self.EXTRA, 136)] + [
+            self.item(REPO, n) for n in range(1, 42)]
+        with mock.patch.object(union.strict, "build_search_list", return_value={
+            "status": "BOUNDED_SEARCH_READ", "observed_at": "2026-10-17T00:00:00Z",
+            "rows": [], "errors": [],
+        }) as strict_read:
+            out = union.read_union(index_with(), recipient="codex",
+                discover_public_repositories=True,
+                owner_search_read=lambda: self.response(*items),
+                public_repository_read=self.public,
+                recent_read=lambda repo, since=None: [])
+        self.assertEqual(out["source_issue_count"], 40)
+        self.assertEqual(out["source_candidates_not_checked"], 2)
+        self.assertIn((self.EXTRA, 136), {
+            (x["repository"], x["issue_number"]) for x in out["source_candidates"]})
+        self.assertEqual(strict_read.call_count, 1)
+        self.assertIsNone(out["source_next_offset"])
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+
+    def test_cli_conflict_fails_before_network(self):
+        for flags in (["--additional-repository", self.EXTRA],
+                      ["--scan-public-markers"], ["--previous-report", "old.json"],
+                      ["--source-offset", "0"], ["--offline-index", "old.json"]):
+            with self.subTest(flags=flags), mock.patch.object(
+                    union.cached, "fetch_public_json") as index, mock.patch(
+                    "sys.stdout", new_callable=io.StringIO) as output:
+                rc = union.main(["--recipient", "codex",
+                                 "--discover-public-repositories", *flags])
+                self.assertEqual(rc, 2)
+                self.assertEqual(json.loads(output.getvalue())["reason_code"],
+                                 "INVALID_OWNER_PUBLIC_DISCOVERY_SCOPE")
+                index.assert_not_called()
+
+    def test_old_scoped_and_explicit_entry_never_search_owner(self):
+        reader = mock.Mock()
+        for options in ({}, {"scoped_repository": REPO},
+                        {"additional_repositories": (self.EXTRA,)}):
+            out = union.read_union(index_with(), recipient="codex",
+                owner_search_read=reader, recent_read=lambda repo, since=None: [],
+                **options)
+            self.assertNotIn("owner_public_search_issue_count", out)
+        reader.assert_not_called()
