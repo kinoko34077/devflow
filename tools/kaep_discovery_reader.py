@@ -13,7 +13,7 @@ import json
 import sys
 from typing import Callable, Any
 
-from tools.agent_inbox import observe_request_cancellations
+from tools.agent_inbox import RequestCancellationObservation
 from tools.github_issue_trust import is_trusted_principal
 from tools.kaep_link_validation import ISSUE_URL as ISSUE_URL_PATTERN
 from tools.kaep_inbox_reader import InvalidMessage, fetch_gh_pages, parse_pages
@@ -85,28 +85,26 @@ def _source_context(
         fail("SOURCE_MESSAGE_NOT_UNIQUE")
     _, root = matches_found[0]
     actors = {comment["id"]: comment for comment in comments}
-    replies = sorted({
-        msg["kind"] for cid, msg in items
-        if msg["in_reply_to"] == message_id
-        and msg["exchange_id"] == root["exchange_id"]
-        and msg["recipient"] == "chatgpt"
-        and msg["intent"] == root["intent"]
-        and msg["scope"] == root["scope"]
-        and msg["kind"] in REPLY_KINDS
-        and _matching_actor(actors[cid], expected_actor)
-    })
-    trusted_actor_ids = {
-        cid for cid, actor in actors.items()
-        if _matching_actor(actor, expected_actor)
-        and is_trusted_principal({"user": {
+    replies = set()
+    cancellation_reader = RequestCancellationObservation()
+    for cid, msg in items:
+        actor = actors[cid]
+        if not _matching_actor(actor, expected_actor):
+            continue
+        if is_trusted_principal({"user": {
             "id": actor.get("actor_id"), "login": actor.get("actor_login"),
-        }})
-    }
-    cancellation = observe_request_cancellations(
-        items, trusted_actor_ids=trusted_actor_ids,
-    ).get(message_id)
+        }}):
+            cancellation_reader.observe(msg)
+        if (msg["in_reply_to"] == message_id
+                and msg["exchange_id"] == root["exchange_id"]
+                and msg["recipient"] == "chatgpt"
+                and msg["intent"] == root["intent"]
+                and msg["scope"] == root["scope"]
+                and msg["kind"] in REPLY_KINDS):
+            replies.add(msg["kind"])
+    cancellation = cancellation_reader.observations.get(message_id)
     return {"expected_head": root["scope"]["expected_head"],
-            "observed_reply_kinds": replies,
+            "observed_reply_kinds": sorted(replies),
             **({"cancellation_observation": cancellation} if cancellation else {})}
 
 
