@@ -564,7 +564,9 @@ TRUSTED_GITHUB_API_HOSTS = frozenset({"api.github.com"})
 TRUSTED_GITHUB_WEB_HOSTS = frozenset({"github.com", "www.github.com"})
 
 
-def _parse_issue_identity_url(value: Any, *, field: str) -> tuple[str, int | None] | None:
+def _parse_issue_identity_url(
+    value: Any, *, field: str, rejecting_pr: bool = False,
+) -> tuple[str, int | None] | None:
     if not isinstance(value, str) or not value.strip():
         return None
     try:
@@ -608,7 +610,7 @@ def _parse_issue_identity_url(value: Any, *, field: str) -> tuple[str, int | Non
             if (
                 host not in TRUSTED_GITHUB_WEB_HOSTS
                 or len(segments) != 4
-                or segments[2] != "issues"
+                or segments[2] not in (("issues", "pull") if rejecting_pr else ("issues",))
                 or not segments[3].isdigit()
             ):
                 return None
@@ -641,7 +643,11 @@ def verify_observed_issue_identity(issue: dict[str, Any], repository: str, issue
             if field == "repository_url":
                 raise _identity_mismatch(requested, "repository <missing>")
             continue
-        parsed = _parse_issue_identity_url(issue.get(field), field=field)
+        # Recognize the native PR URL only while verifying identity before
+        # the unconditional PR rejection below; never admit it as an Issue.
+        parsed = _parse_issue_identity_url(
+            issue.get(field), field=field, rejecting_pr="pull_request" in issue,
+        )
         if parsed is None:
             raise _identity_mismatch(requested, f"field {field!r} is invalid")
         observed_repository, observed_issue_number = parsed
@@ -1627,7 +1633,9 @@ class DevflowService:
                 return self.reader.get_issue(repo, number)
             except DevflowMCPError as exc:
                 raise kaep_live_delta_view.InvalidMessage(
-                    "SOURCE_READ_UNAVAILABLE"
+                    "PULL_REQUEST_NOT_TASK"
+                    if exc.reason_code == "PULL_REQUEST_NOT_TASK"
+                    else "SOURCE_READ_UNAVAILABLE"
                 ) from exc
 
         recent_window_unavailable = False

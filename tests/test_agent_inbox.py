@@ -1044,6 +1044,53 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertTrue(result["has_unknown_work"])
         self.assertFalse(result["can_authorize_execution"])
 
+    def test_workspace_native_pr_rejection_is_not_a_transport_failure(self):
+        pr_root, valid_root, unavailable_root = (message(issue=n) for n in (22, 23, 24))
+        pr = {**unclassified_issue(22), "state": "closed",
+              "repository_url": f"https://api.github.com/repos/{REPO}",
+              "url": f"https://api.github.com/repos/{REPO}/issues/22",
+              "html_url": f"https://github.com/{REPO}/pull/22", "pull_request": {}}
+        for indexed in (True, False):
+            with self.subTest(indexed=indexed):
+                self.index_mock.side_effect = None if indexed else InvalidMessage("PUBLIC_INDEX_READ_UNAVAILABLE")
+                self.index_mock.return_value = demo_index((22, 31, pr_root))
+                reader = fixture_reader(
+                    [unclassified_issue(23)],
+                    comments={(REPO, 23): [issue_comment(41, valid_root)]},
+                    recent_comments={REPO: [
+                        recent_marker(issue=n, cid=cid, msg=root)
+                        for n, cid, root in ((22, 31, pr_root), (23, 41, valid_root),
+                                             (24, 51, unavailable_root))
+                    ]},
+                )
+                original_get = reader.get_issue
+
+                def get_issue(repository, number):
+                    if repository == REPO and number == 22:
+                        reader.calls.append((repository, number))
+                        devflow_mcp_core.verify_observed_issue_identity(pr, repository, number)
+                        self.fail("PR must be rejected")
+                    if repository == REPO and number == 24:
+                        raise devflow_mcp_core.DevflowMCPError(
+                            "GitHub source unavailable", reason_code="GITHUB_HTTP_404",
+                        )
+                    return original_get(repository, number)
+
+                reader.get_issue = get_issue
+                result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+                    "demo", recipient="claude-code", include_recent_kaep=True,
+                )
+                messages = result["sections"]["messages"]
+                self.assertEqual([r["source_message_id"] for r in messages["entries"]],
+                                 [valid_root["message_id"]])
+                discovery = messages["recent_discovery"]
+                self.assertEqual(discovery["status"], "PARTIAL_UNKNOWN")
+                self.assertEqual({e["reason_code"] for e in discovery["errors"]},
+                                 {"PULL_REQUEST_NOT_TASK", "SOURCE_READ_UNAVAILABLE"})
+                self.assertNotIn((REPO, "comments", 22), reader.calls)
+                self.assertTrue(result["has_unknown_work"])
+                self.assertFalse(result["can_authorize_execution"])
+
     def test_workspace_stale_index_is_explicitly_partial_after_original_verification(self):
         from datetime import timedelta
         old = message(issue=22)
