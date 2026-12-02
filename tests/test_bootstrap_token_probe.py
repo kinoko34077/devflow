@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
+import os
+import subprocess
 from pathlib import Path
 import re
 import sys
@@ -203,6 +205,18 @@ class BootstrapTokenProbeTests(unittest.TestCase):
             target.server_close()
             origin_thread.join(timeout=2)
             target_thread.join(timeout=2)
+
+    def test_shared_opener_and_direct_script_missing_token(self):
+        from tools.github_http_boundary import open_no_redirect
+        self.assertIs(probe._safe_urlopen, open_no_redirect)
+        # Use a minimal environment, never inherit a real probe credential.
+        env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ}
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/bootstrap_token_probe.py")],
+            env=env, cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["result"], "INPUT_ERROR")
 
     def test_manual_workflow_is_main_actor_locked_and_read_only(self):
         workflow = (ROOT / ".github/workflows/repository-bootstrap-token-probe.yml").read_text(encoding="utf-8")

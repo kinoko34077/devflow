@@ -9,7 +9,12 @@ import re
 import sys
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
+
+try:
+    from .github_http_boundary import open_no_redirect
+except ImportError:  # direct script execution
+    from github_http_boundary import open_no_redirect
 
 
 USER_ENDPOINT = "https://api.github.com/user"
@@ -25,15 +30,7 @@ class ProbeInputError(ValueError):
     """The credential cannot safely be used by this probe."""
 
 
-class _RejectRedirects(HTTPRedirectHandler):
-    """Never replay the credential to a redirect target."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _safe_urlopen(request: Request, *, timeout: int):
-    return build_opener(_RejectRedirects).open(request, timeout=timeout)
+_safe_urlopen = open_no_redirect
 
 
 def _request_id(headers: Any) -> str | None:
