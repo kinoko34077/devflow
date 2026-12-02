@@ -13,12 +13,16 @@ from pathlib import Path
 from typing import Any
 
 from tools.kaep_inbox_reader import fetch_gh_pages, InvalidMessage, REPOSITORY
-from tools.kaep_mailbox_codec import fail, encode_comment, fingerprint, matches
+from tools.kaep_mailbox_codec import (
+    fail, encode_comment, fingerprint, matches, IMPLEMENTATION_RECIPIENTS,
+    is_exact_implementation_request,
+)
 from tools.kaep_mailbox_support import (
     ACTOR, mailbox_snapshot, matching_actor, post_and_verify, post_comment,
 )
 
 INTENTS = {"PING", "ANALYZE", "TEST", "REPORT"}
+PREVIEW_INTENTS = INTENTS | {"IMPLEMENT"}
 RECIPIENTS = {"claude-code", "chatgpt", "codex"}
 
 
@@ -30,7 +34,10 @@ def make_request(
 ) -> tuple[dict[str, Any], int | None]:
     if not REPOSITORY.fullmatch(repository) or type(issue) is not int or issue < 1:
         fail("INVALID_TARGET")
-    if recipient not in RECIPIENTS or intent not in INTENTS:
+    if recipient not in RECIPIENTS or intent not in PREVIEW_INTENTS:
+        fail("UNSUPPORTED_REQUEST")
+    implementation = intent == "IMPLEMENT"
+    if implementation and (recipient not in IMPLEMENTATION_RECIPIENTS or expected_head is None):
         fail("UNSUPPORTED_REQUEST")
     if type(request_text) is not str or not request_text.strip():
         fail("INVALID_REQUEST_TEXT")
@@ -38,6 +45,8 @@ def make_request(
         fail("INVALID_ACTOR")
     if expected_head is not None and not matches(r"[0-9a-f]{40}", expected_head):
         fail("INVALID_EXPECTED_HEAD")
+    if implementation and expect_existing_actor.casefold() != "kinoko34077":
+        fail("INVALID_ACTOR")
     # Codec owns exact syntax validation for request_key and bounded content.
     digest = hashlib.sha256((f"{repository}#{issue}\n" + request_key).encode("utf-8")).hexdigest()[:32] \
              if type(request_key) is str else ""
@@ -53,11 +62,13 @@ def make_request(
         "intent": intent,
         "idempotency_key": request_key,
         "scope": {"repository": repository, "expected_head": expected_head,
-                  "effect": "READ_ONLY"},
+                  "effect": "WRITE_INTENT" if implementation else "READ_ONLY"},
         "payload": {"text": request_text},
         "evidence_refs": [],
     }
     encode_comment(req)
+    if implementation and not is_exact_implementation_request(req):
+        fail("UNSUPPORTED_REQUEST")
     comments, items, all_items = mailbox_snapshot(
         text, repository=repository, issue=issue,
     )
@@ -91,6 +102,8 @@ def send_request(
 ) -> dict[str, Any]:
     if do_send and offline_pages is not None:
         fail("OFFLINE_POST_FORBIDDEN")
+    if intent == "IMPLEMENT" and do_send:
+        fail("IMPLEMENTATION_POST_NOT_ENABLED")
     source = offline_pages if offline_pages is not None else fetch_gh_pages(repository, issue)
     req, existing_id = make_request(
         source, repository=repository, issue=issue, recipient=recipient,
@@ -108,7 +121,9 @@ def send_request(
         "intent": intent,
         "expected_head": req["scope"]["expected_head"],
         "posted_comment_id": existing_id,
-        "read_only_request": True,
+        "read_only_request": req["scope"]["effect"] == "READ_ONLY",
+        **({"preview_only": True, "can_authorize_execution": False}
+           if intent == "IMPLEMENT" else {}),
         "agent_woken": False,
         "worker_identity_verified": False,
     }
@@ -129,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--issue", type=int, required=True)
     parser.add_argument("--recipient", required=True, choices=sorted(RECIPIENTS))
-    parser.add_argument("--intent", required=True, choices=sorted(INTENTS))
+    parser.add_argument("--intent", required=True, choices=sorted(PREVIEW_INTENTS))
     parser.add_argument("--request-key", required=True,
                         help="Stable unique key; reused keys must keep exactly the same message")
     parser.add_argument("--text-file", type=Path, required=True,
