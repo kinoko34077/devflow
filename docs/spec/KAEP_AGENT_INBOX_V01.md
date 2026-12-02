@@ -19,6 +19,12 @@ The canonical v0.2 codec has always accepted `REVIEW_REQUEST` and `REVIEW_FEEDBA
 
 This change does **not** expand the Agent Inbox's selected source universe. A valid review request on a non-TASK owning Issue (such as `github-history-archive#32`) can still be absent from the TASK-only Inbox, and B5 `INCOMPLETE`, #503/#789 candidate/fallback and user-managed discovery remain separate unresolved coverage work. Do not turn a REVIEW_REQUEST into an executable task/Claim or infer no unanswered requests from a filtered empty Inbox.
 
+## Exact implementation observation — draft preparation only (#885)
+
+The same shared mailbox projection can explicitly include the validated exact implementation subset for offline/internal preparation, via `include_implementation_preview=True`. The option is not exposed on the ordinary MCP, CLI, Workspace, discovery or other live routing surfaces; defaults are unchanged. The projector requires the existing numeric trusted actor, exact recipient, root IMPLEMENT/WRITE_INTENT and non-null full HEAD. It correlates only later ACK (canonical fixed receipt), BLOCKED and RESULT replies with exact parent/exchange/task/scope/intent and correct reply recipient. Simultaneous BLOCKED and RESULT produce a conflict observation, not a successful result. A wrong actor, wrong scope, wrong parent, wrong route or premature reply does not change the observation.
+
+The implementation-specific status values are `IMPLEMENTATION_REQUEST_OBSERVED`, `IMPLEMENTATION_ACK_OBSERVED`, `IMPLEMENTATION_BLOCKED_OBSERVED`, `IMPLEMENTATION_RESULT_OBSERVED`, and `IMPLEMENTATION_CONFLICT_OBSERVED`. All carry preview_only=true, can_authorize_execution=false and head_freshness=NOT_REVALIDATED; no request payload is copied. Neither root nor RESULT verifies permission, execution, actual HEAD, PR, CI or DONE. Live transport remains disabled; this draft is not a deployed Inbox contract or work assignment. The existing ordinary source set and coverage semantics do not change.
+
 ## Purpose
 Agent Inbox is a derived read model. It is NOT a second task database, not Project UI scraping, not a Claude wake event, and never authorizes execution, assignment, provider dispatch, Claim/Lease, Review or Merge.
 GitHub Issue/PR and v0.2 stored KAEP comments remain canonical. Existing `get_repository_work_view` provides the trusted M3 all-status TASK classification; the new consumer does not classify Issues itself. It only reads the comments of selected known TASK Issues, using the existing v0.2 codec.
