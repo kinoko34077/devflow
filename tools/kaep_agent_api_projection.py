@@ -13,7 +13,7 @@ from tools.kaep_mailbox_codec import (
     InvalidMessage, MESSAGE_ID, REASON_CODE, RECIPIENTS, fail,
 )
 from tools.kaep_link_validation import owner_comment_url, owner_issue_url
-from tools.kaep_repository_validation import REPOSITORY
+from tools.kaep_repository_validation import REPOSITORY, valid_owner_repository_offset
 
 SCHEMA = "kaep.agent-current-view.v0.1"
 UNION_SCHEMA = "kaep.live-union-check.v0.1"
@@ -84,6 +84,18 @@ def project_agent_view(union: dict[str, Any], *, now: datetime | None = None,
             or type(errors) is not list or len(errors) > MAX_ERRORS
             or type(warnings) is not list or len(warnings) > MAX_WARNINGS):
         fail("AGENT_API_INVALID_SCOPE")
+    skipped = union.get("owner_base_repositories_skipped", [])
+    if "owner_base_repositories_skipped" in union and (
+        type(skipped) is not list or not skipped
+        or len(repos) + len(skipped) > 3
+        or any(type(r) is not str or not REPOSITORY.fullmatch(r) for r in skipped)
+        or len(set(skipped)) != len(skipped) or set(skipped).intersection(repos)
+        or union["status"] != "PARTIAL_UNKNOWN"
+        or not valid_owner_repository_offset(union.get("owner_repository_offset"))
+        or union["owner_repository_offset"] == 0
+        or union.get("owner_repository_batch_snapshot_stable") is not False
+    ):
+        fail("AGENT_API_INVALID_SKIPPED_BASE_SCOPE")
     clock = now or datetime.now(timezone.utc)
     if clock.tzinfo is None:
         fail("AGENT_API_INVALID_CLOCK")
@@ -168,7 +180,7 @@ def project_agent_view(union: dict[str, Any], *, now: datetime | None = None,
         filtered_errors.append({"reason_code": e["reason_code"], "issue_url": url})
     filtered_warnings = []
     for w in warnings:
-        if (type(w) is not dict or w.get("repository") not in repos
+        if (type(w) is not dict or w.get("repository") not in repos + skipped
                 or type(w.get("reason_code")) is not str
                 or not _CODE.fullmatch(w["reason_code"])):
             fail("AGENT_API_INVALID_WARNING")
@@ -176,7 +188,23 @@ def project_agent_view(union: dict[str, Any], *, now: datetime | None = None,
             "repository": w["repository"], "reason_code": w["reason_code"]})
 
     source_status = union["status"]
+    continuation = {}
+    continuation_fields = ("owner_repository_offset", "owner_repository_next_offset",
+                           "owner_repository_batch_snapshot_stable")
+    if any(key in union for key in continuation_fields):
+        offset, next_offset, stable = (union.get(key) for key in continuation_fields)
+        if (not all(key in union for key in continuation_fields)
+                or source_status != "PARTIAL_UNKNOWN"
+                or not valid_owner_repository_offset(offset)
+                or stable is not False
+                or (next_offset is not None and (
+                    not valid_owner_repository_offset(next_offset)
+                    or next_offset <= offset))):
+            fail("AGENT_API_INVALID_OWNER_REPOSITORY_OFFSET")
+        continuation = dict(zip(continuation_fields, (offset, next_offset, stable)))
     return {
+        **continuation,
+        **({"owner_base_repositories_skipped": list(skipped)} if skipped else {}),
         "schema_version": SCHEMA,
         "kind": "SAME_RUN_STRICT_SOURCE_OBSERVATION_NOT_HOSTED",
         "status": source_status,

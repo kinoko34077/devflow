@@ -1,12 +1,19 @@
 """Offline, no-token contract for the Pages-published status snapshot."""
 from __future__ import annotations
 
+import contextlib
+import io
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import unittest
+import tempfile
+import urllib.error
+import urllib.request
+from unittest.mock import patch
 
 from tools import mobile_actions_snapshot as snap
+from tests.test_github_http_boundary import FixtureHTTPS
 
 NOW = datetime(2026, 10, 16, 2, 0, tzinfo=timezone.utc)
 
@@ -114,6 +121,68 @@ class MobileSnapshotTests(unittest.TestCase):
         self.assertNotIn("innerHTML", script)
         self.assertNotIn("/dispatches", script)
         self.assertNotIn('method: "POST"', script)
+
+
+    def test_redirect_is_not_followed_for_either_resource(self):
+        original_build = urllib.request.build_opener
+        for path in (snap.ISSUE_PATH, snap.RUNS_PATH):
+            for status in (301, 302, 303, 307, 308):
+                for target in ("https://api.github.com/next", "https://synthetic.invalid/next"):
+                    with self.subTest(path=path, status=status, target=target):
+                        fixture = FixtureHTTPS(status, target)
+
+                        def build(*handlers):
+                            return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+                        with patch("urllib.request.urlopen", side_effect=AssertionError("legacy opener")), \
+                                patch("urllib.request.build_opener", side_effect=build):
+                            with self.assertRaises(urllib.error.HTTPError) as raised:
+                                snap.github_get(path, "SYNTHETIC_ONLY")
+                        self.assertEqual(raised.exception.code, status)
+                        self.assertEqual(fixture.calls, [(snap.API_ROOT + path, "GET", None, "Bearer SYNTHETIC_ONLY")])
+
+    def test_unapproved_resource_and_origin_rejected_before_send(self):
+        with patch.object(snap, "open_no_redirect") as opener:
+            with self.assertRaises(ValueError):
+                snap.github_get("/issues/999", "SYNTHETIC_ONLY")
+            with patch.object(snap, "API_ROOT", "https://synthetic.invalid"):
+                with self.assertRaises(ValueError):
+                    snap.github_get(snap.ISSUE_PATH, "SYNTHETIC_ONLY")
+            opener.assert_not_called()
+
+    def test_get_preserves_headers_timeout_and_json(self):
+        expected = {"workflow_runs": []}
+        with patch.object(snap, "open_no_redirect", return_value=io.BytesIO(json.dumps(expected).encode("utf-8"))) as opener:
+            self.assertEqual(snap.github_get(snap.RUNS_PATH, "SYNTHETIC_ONLY"), expected)
+        request = opener.call_args.args[0]
+        self.assertEqual(request.full_url, snap.API_ROOT + snap.RUNS_PATH)
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.get_header("Authorization"), "Bearer SYNTHETIC_ONLY")
+        self.assertEqual(opener.call_args.kwargs, {"timeout": 12})
+
+    def test_failed_read_preserves_partial_snapshot_without_secret_or_target(self):
+        issue = {"number": 554, "state": "open", "comments": 0, "body": marker()}
+        for error, diagnostic in (
+            (urllib.error.HTTPError("https://synthetic.invalid/SECRET", 302, "SECRET", {}, None), "runs: HTTP 302"),
+            (TimeoutError("SECRET"), "runs: 通信失敗"),
+        ):
+            with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / "status.json"
+                output = io.StringIO()
+                with patch.dict(snap.os.environ, {"GH_TOKEN": "SYNTHETIC_ONLY"}, clear=True), \
+                        patch.object(snap, "open_no_redirect", side_effect=[io.BytesIO(json.dumps(issue).encode("utf-8")), error]), \
+                        patch("sys.argv", ["snapshot", "--out", str(out)]), contextlib.redirect_stdout(output):
+                    self.assertEqual(snap.main(), 0)
+                blob = out.read_text(encoding="utf-8")
+                report = json.loads(blob)
+                self.assertEqual(report["schema"], snap.SCHEMA)
+                self.assertEqual(report["issue"], {"number": 554, "state": "open", "comments": 0})
+                self.assertIsNone(report["runs"])
+                self.assertEqual(report["errors"], [diagnostic])
+                self.assertIn("PARTIAL_UNCONFIRMED", output.getvalue())
+                for forbidden in ("SECRET", "synthetic.invalid", "SYNTHETIC_ONLY", "PRIVATE_EXAMPLE_SESSION"):
+                    self.assertNotIn(forbidden, blob)
+                    self.assertNotIn(forbidden, output.getvalue())
 
 
 if __name__ == "__main__":

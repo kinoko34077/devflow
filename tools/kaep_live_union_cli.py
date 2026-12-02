@@ -21,7 +21,7 @@ from tools.kaep_link_validation import owner_comment_url, owner_issue_url
 from tools.kaep_mailbox_codec import (
     InvalidMessage, MARKER, MESSAGE_ID, RECIPIENTS, fail,
 )
-from tools.kaep_repository_validation import REPOSITORY
+from tools.kaep_repository_validation import REPOSITORY, valid_owner_repository_offset
 
 MAX_SOURCES = 40
 MAX_PUBLIC_MARKER_BYTES = 2_000_000
@@ -222,7 +222,8 @@ def _discover_owner_recent_sources(
     base_repositories: list[str], *,
     search_read: Callable[[], dict[str, Any]],
     repository_read: Callable[[str], dict[str, Any]],
-) -> tuple[list[str], list[tuple[str, int]], list[dict[str, str]]]:
+    repository_offset: int | None = None,
+) -> tuple[list[str], list[tuple[str, int]], list[dict[str, str]], int | None]:
     """Select bounded public-owner locators; never trust search as a mailbox.
 
     Existing scope is retained. At most the available repository slots are
@@ -257,14 +258,23 @@ def _discover_owner_recent_sources(
     except (InvalidMessage, OSError, ValueError, TypeError):
         warnings.append({"repository": base_repositories[0],
                          "reason_code": "OWNER_PUBLIC_SEARCH_UNAVAILABLE"})
-        return [], [], warnings
+        return [], [], warnings, None
 
     extra_candidates = list(dict.fromkeys(
         repo for repo, _ in ordered if repo not in base_repositories
     ))
     slots = delta.MAX_REPOSITORIES - len(base_repositories)
+    # The ordinary newest-first path is unchanged. Explicit continuation
+    # sorts only this finite search page; no unverified repo names leave it.
+    if repository_offset is None:
+        attempted = extra_candidates[:slots]
+        next_offset = None
+    else:
+        attempted = sorted(extra_candidates)[repository_offset:repository_offset + slots]
+        end = repository_offset + len(attempted)
+        next_offset = end if attempted and end < len(extra_candidates) else None
     selected = []
-    for repo in extra_candidates[:slots]:
+    for repo in attempted:
         try:
             verified = public_locator._validated_public_repository_page(
                 [repository_read(repo)])
@@ -279,7 +289,7 @@ def _discover_owner_recent_sources(
         warnings.append({"repository": base_repositories[0],
                          "reason_code": "OWNER_PUBLIC_SEARCH_SCOPE_PARTIAL"})
     allowed = set(base_repositories) | set(selected)
-    return selected, [key for key in ordered if key[0] in allowed], warnings
+    return selected, [key for key in ordered if key[0] in allowed], warnings, next_offset
 
 
 def _source_origin(
@@ -436,6 +446,8 @@ def read_union(
     scoped_repository: str | None = None,
     source_offset: int | None = None,
     discover_public_repositories: bool = False,
+    owner_repository_offset: int | None = None,
+    owner_continuation_only: bool = False,
     owner_search_read: Callable[[], dict[str, Any]] = _owner_recent_search,
     public_repository_read: Callable[[str], dict[str, Any]] = _owner_public_repository,
 ) -> dict[str, Any]:
@@ -454,6 +466,18 @@ def read_union(
         # Prior snapshots are not a page-stable cursor: never compare root
         # absence across independently selected source batches.
         fail("PAGED_PREVIOUS_REPORT_UNSUPPORTED")
+    if owner_repository_offset is not None and (
+        not discover_public_repositories
+        or not valid_owner_repository_offset(owner_repository_offset)
+    ):
+        fail("INVALID_OWNER_REPOSITORY_OFFSET")
+    if type(owner_continuation_only) is not bool or (
+        owner_continuation_only and (
+            not discover_public_repositories or owner_repository_offset is None
+            or owner_repository_offset == 0
+        )
+    ):
+        fail("INVALID_OWNER_CONTINUATION_ONLY")
     if type(discover_public_repositories) is not bool or (
         discover_public_repositories and (
             scoped_repository is not None or additional_repositories
@@ -509,14 +533,25 @@ def read_union(
     owner_ordered: list[tuple[str, int]] = []
     owner_warnings: list[dict[str, str]] = []
     discovered_repositories: list[str] = []
+    owner_next_offset = None
+    skipped_base_repositories: list[str] = []
     if discover_public_repositories:
-        discovered_repositories, owner_ordered, owner_warnings = (
+        discovered_repositories, owner_ordered, owner_warnings, owner_next_offset = (
             _discover_owner_recent_sources(
                 repos, search_read=owner_search_read,
                 repository_read=public_repository_read,
+                repository_offset=owner_repository_offset,
             )
         )
-        repos.extend(discovered_repositories)
+        if owner_continuation_only and discovered_repositories:
+            # Retain the base only as a discovery exclusion/slot anchor.
+            # No previous observations are reused or represented as fresh.
+            skipped_base_repositories = repos
+            repos = list(discovered_repositories)
+            owner_ordered = [key for key in owner_ordered if key[0] in repos]
+        else:
+            # Preserve useful known-scope observations on failed/empty discovery.
+            repos.extend(discovered_repositories)
     owner_search_sources = frozenset(owner_ordered)
     if public_marker_discovery is None:
         public_marker_keys: set[tuple[str, int]] = set()
@@ -657,6 +692,13 @@ def read_union(
             "owner_public_search_issue_count": len(owner_search_sources),
         } if discover_public_repositories else {}),
         "repository_scope_proven_complete": False,
+        **({"owner_base_repositories_skipped": skipped_base_repositories}
+           if skipped_base_repositories else {}),
+        **({
+            "owner_repository_offset": owner_repository_offset,
+            "owner_repository_next_offset": owner_next_offset,
+            "owner_repository_batch_snapshot_stable": False,
+        } if owner_repository_offset is not None else {}),
         **info,
         "recent_comments_observed": counts,
         "updated_comment_pages_read": updated_pages_read,
@@ -721,6 +763,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="Explicit owner-managed repository to read (max 3 total)")
     parser.add_argument("--discover-public-repositories", action="store_true",
                         help="Opt-in bounded recent public owner search; no repository names required")
+    parser.add_argument("--owner-repository-offset", type=int, default=None,
+                        help="Opt-in owner search repository batch (0 starts; reuse next offset); "
+                             "bounded, not snapshot-stable, requires owner discovery")
+    parser.add_argument("--owner-continuation-only", action="store_true",
+                        help="With positive owner offset, read only verified extra repos when "
+                             "available; report skipped base scope, never reuse previous observations")
     parser.add_argument("--offline-index", type=Path)
     marker_input = parser.add_mutually_exclusive_group()
     marker_input.add_argument("--public-marker-discovery", type=Path,
@@ -739,6 +787,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="Opt-in bounded updated-desc GitHub comment pages (default: 1)")
     args = parser.parse_args(argv)
     try:
+        if args.owner_repository_offset is not None and (
+            not args.discover_public_repositories
+            or not valid_owner_repository_offset(args.owner_repository_offset)
+        ):
+            fail("INVALID_OWNER_REPOSITORY_OFFSET")
+        if args.owner_continuation_only and (
+            not args.discover_public_repositories
+            or args.owner_repository_offset is None
+            or args.owner_repository_offset == 0
+        ):
+            fail("INVALID_OWNER_CONTINUATION_ONLY")
         if args.discover_public_repositories and (
             args.additional_repository or args.previous_report is not None
             or args.scan_public_markers or args.public_marker_discovery is not None
@@ -783,7 +842,9 @@ def main(argv: list[str] | None = None) -> int:
             additional_repositories=tuple(args.additional_repository),
             public_marker_discovery=public_markers,
             previous_report=prior, source_offset=args.source_offset,
-            discover_public_repositories=args.discover_public_repositories)
+            discover_public_repositories=args.discover_public_repositories,
+            owner_repository_offset=args.owner_repository_offset,
+            owner_continuation_only=args.owner_continuation_only)
         if args.response_format == "agent-api":
             result = project_agent_view(result)
     except (InvalidMessage, OSError, ValueError, UnicodeError, TypeError) as exc:

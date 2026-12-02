@@ -944,7 +944,7 @@ class OwnerPublicDiscoveryTests(TestCase):
 
     def test_selection_is_bounded_and_deduplicated(self):
         reader = mock.Mock(side_effect=self.public)
-        extra, keys, warnings = union._discover_owner_recent_sources([REPO],
+        extra, keys, warnings, next_offset = union._discover_owner_recent_sources([REPO],
             search_read=lambda: self.response(
                 self.item(self.EXTRA, 136), self.item(REPO, 1),
                 self.item(self.EXTRA, 136), self.item(self.SECOND, 9),
@@ -987,7 +987,7 @@ class OwnerPublicDiscoveryTests(TestCase):
                      {**self.item(self.EXTRA, 136), "state": "closed"}):
             with self.subTest(item=item):
                 reader = mock.Mock()
-                extra, keys, warnings = union._discover_owner_recent_sources([REPO],
+                extra, keys, warnings, next_offset = union._discover_owner_recent_sources([REPO],
                     search_read=lambda: self.response(item), repository_read=reader)
                 self.assertEqual((extra, keys), ([], []))
                 self.assertIn("OWNER_PUBLIC_SEARCH_UNAVAILABLE",
@@ -1164,3 +1164,162 @@ class BoundedDegradationTests(TestCase):
         self.assertEqual(len(out["live_rows"]), 1)
         self.assertEqual(out["source_issue_count"], 1)
         self.assertFalse(out["absence_of_work_proven"])
+
+
+class OwnerRepositoryContinuationTests(TestCase):
+    def test_extra_only_continuation_removes_base_reads_without_reusing_results(self):
+        f = OwnerPublicDiscoveryTests
+        names = sorted([f.EXTRA, f.SECOND, f.OMITTED])
+        snapshot = index_with()
+        items = [f.item(REPO, 576)] + [f.item(repo, 100+i)
+                 for i, repo in enumerate(names)]
+        def observe(extra_only):
+            def issue_read(repo, number):
+                result = issue_object(number)
+                result["html_url"] = f"https://github.com/{repo}/issues/{number}"
+                return result
+            recent = mock.Mock(return_value=[])
+            issue = mock.Mock(side_effect=issue_read)
+            comments = mock.Mock(return_value=source_page())
+            out = union.read_union(snapshot, recipient="codex",
+                discover_public_repositories=True, owner_repository_offset=2,
+                owner_continuation_only=extra_only,
+                owner_search_read=lambda: f.response(*items),
+                public_repository_read=f.public, recent_read=recent,
+                issue_read=issue, comments_read=comments)
+            return out, recent, issue, comments
+        before, old_recent, old_issue, old_comments = observe(False)
+        after, recent, issue, comments = observe(True)
+        self.assertEqual(before["repositories_checked"], [REPO, names[2]])
+        self.assertEqual(after["repositories_checked"], [names[2]])
+        self.assertEqual(after["owner_base_repositories_skipped"], [REPO])
+        self.assertEqual(after["source_candidates"],
+                         [c for c in before["source_candidates"] if c["repository"] != REPO])
+        self.assertEqual((old_recent.call_count, old_issue.call_count,
+                          old_comments.call_count), (2, 2, 2))
+        self.assertEqual((recent.call_count, issue.call_count,
+                          comments.call_count), (1, 1, 1))
+        self.assertEqual(after["status"], "PARTIAL_UNKNOWN")
+        self.assertTrue(after["has_unknown_work"])
+        self.assertFalse(after["can_authorize_execution"])
+        self.assertFalse(after["owner_repository_batch_snapshot_stable"])
+        view = union.project_agent_view(after)
+        self.assertEqual(view["repositories_checked"], [names[2]])
+        self.assertEqual(view["owner_base_repositories_skipped"], [REPO])
+        with self.assertRaises(InvalidMessage):
+            union.project_agent_view({**after, "owner_base_repositories_skipped": [names[2]]})
+
+    def test_extra_only_search_failure_retains_base_fallback(self):
+        out = union.read_union(index_with(), recipient="codex",
+            discover_public_repositories=True, owner_repository_offset=2,
+            owner_continuation_only=True,
+            owner_search_read=mock.Mock(side_effect=InvalidMessage("GET_FAILED")),
+            public_repository_read=mock.Mock(side_effect=AssertionError("unexpected")),
+            recent_read=lambda repo, since=None: [])
+        self.assertEqual(out["repositories_checked"], [REPO])
+        self.assertNotIn("owner_base_repositories_skipped", out)
+        self.assertIn("OWNER_PUBLIC_SEARCH_UNAVAILABLE",
+                      [w["reason_code"] for w in out["warnings"]])
+        self.assertTrue(out["has_unknown_work"])
+
+    def test_extra_only_requires_explicit_positive_offset_before_network(self):
+        for flags in (["--owner-continuation-only"],
+                      ["--discover-public-repositories", "--owner-continuation-only"],
+                      ["--discover-public-repositories", "--owner-repository-offset", "0",
+                       "--owner-continuation-only"]):
+            with self.subTest(flags=flags), mock.patch.object(union.cached, "fetch_public_json") as read, mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                rc = union.main(["--recipient", "codex", *flags])
+                self.assertEqual(rc, 2)
+                self.assertEqual(json.loads(out.getvalue())["status"], "BLOCKED")
+                read.assert_not_called()
+
+    def test_stable_candidates_advance_without_new_state_or_budget_increase(self):
+        f = OwnerPublicDiscoveryTests
+        extras = [f"kinoko34077/example-{n:02}" for n in range(16)]
+        # Native updated-order may reorder between calls. Keyset uses names.
+        items = [f.item(repo, 100+i) for i, repo in enumerate(extras)]
+        items.append(f.item(REPO, 576))
+        verified = []
+        offset = 0
+        batches = 0
+        def issue_read(repo, number):
+            result = issue_object(number)
+            result["html_url"] = f"https://github.com/{repo}/issues/{number}"
+            return result
+        while offset is not None:
+            batches += 1
+            self.assertLessEqual(batches, 8)
+            ordered = items if batches % 2 else list(reversed(items))
+            read = mock.Mock(side_effect=f.public)
+            out = union.read_union(index_with(), recipient="codex",
+                discover_public_repositories=True, owner_repository_offset=offset,
+                owner_search_read=lambda: f.response(*ordered),
+                public_repository_read=read, recent_read=lambda repo, since=None: [],
+                issue_read=issue_read, comments_read=lambda repo, number: source_page())
+            self.assertLessEqual(read.call_count, 2)
+            self.assertLessEqual(len(out["repositories_checked"]), 3)
+            self.assertLessEqual(out["source_issue_count"], 40)
+            self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+            self.assertFalse(out["complete_source_universe"])
+            self.assertFalse(out["can_authorize_execution"])
+            self.assertEqual(out["owner_repository_offset"], offset)
+            verified.extend(out["discovered_additional_repositories"])
+            machine = union.project_agent_view(out)
+            offset = machine["owner_repository_next_offset"]
+            self.assertEqual(offset, out["owner_repository_next_offset"])
+        self.assertEqual(batches, 8)
+        self.assertEqual(verified, extras)
+
+    def test_unverified_repo_is_never_read_but_does_not_pin_continuation(self):
+        f = OwnerPublicDiscoveryTests
+        names = sorted([f.EXTRA, f.SECOND, f.OMITTED])
+        def metadata(repo):
+            return {**f.public(repo), "private": True}
+        out = union.read_union(index_with(), recipient="codex",
+            discover_public_repositories=True, owner_repository_offset=0,
+            owner_search_read=lambda: f.response(*(f.item(repo, 1) for repo in names)),
+            public_repository_read=metadata, recent_read=lambda repo, since=None: [],
+            issue_read=mock.Mock(side_effect=AssertionError("unverified repo read")),
+            comments_read=mock.Mock(side_effect=AssertionError("unverified repo read")))
+        self.assertEqual(out["repositories_checked"], [REPO])
+        self.assertEqual(out["owner_repository_next_offset"], 2)
+        self.assertIn("OWNER_PUBLIC_REPOSITORY_UNVERIFIED",
+                      [w["reason_code"] for w in out["warnings"]])
+        self.assertTrue(out["has_unknown_work"])
+
+    def test_invalid_continuation_is_rejected_before_network(self):
+        for flags in (["--owner-repository-offset", "0"],
+                      ["--discover-public-repositories", "--owner-repository-offset", "-1"],
+                      ["--discover-public-repositories", "--owner-repository-offset", "101"]):
+            with self.subTest(flags=flags), mock.patch.object(union.cached, "fetch_public_json") as read, mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                rc = union.main(["--recipient", "codex", *flags])
+                self.assertEqual(rc, 2)
+                self.assertEqual(json.loads(out.getvalue())["status"], "BLOCKED")
+                read.assert_not_called()
+
+
+    def test_unavailable_search_does_not_claim_end_of_universe(self):
+        out = union.read_union(index_with(), recipient="codex",
+            discover_public_repositories=True, owner_repository_offset=2,
+            owner_search_read=mock.Mock(side_effect=InvalidMessage("GET_FAILED")),
+            public_repository_read=mock.Mock(side_effect=AssertionError("unexpected")),
+            recent_read=lambda repo, since=None: [])
+        self.assertIsNone(out["owner_repository_next_offset"])
+        self.assertEqual(out["repositories_checked"], [REPO])
+        self.assertIn("OWNER_PUBLIC_SEARCH_UNAVAILABLE",
+                      [w["reason_code"] for w in out["warnings"]])
+        self.assertTrue(out["has_unknown_work"])
+
+    def test_no_available_repository_slot_returns_unknown_without_extra_get(self):
+        f = OwnerPublicDiscoveryTests
+        snapshot = index_with()
+        snapshot["repositories"] = [REPO, f.EXTRA, f.SECOND]
+        read = mock.Mock(side_effect=AssertionError("extra metadata must not be fetched"))
+        out = union.read_union(snapshot, recipient="codex",
+            discover_public_repositories=True, owner_repository_offset=0,
+            owner_search_read=lambda: f.response(f.item(f.OMITTED, 1)),
+            public_repository_read=read, recent_read=lambda repo, since=None: [])
+        self.assertIsNone(out["owner_repository_next_offset"])
+        self.assertEqual(out["repositories_checked"], snapshot["repositories"])
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+        read.assert_not_called()
