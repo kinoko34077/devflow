@@ -164,6 +164,7 @@ def decode_comment(body: str, *, task_ref: str | None = None) -> dict[str, Any]:
         fail("MALFORMED_JSON")
     return validate(data, task_ref=task_ref)
 
+FIXED_ACK = "Received the referenced KAEP message. This acknowledges receipt only; no task execution, provider run, or authorization is asserted."
 IMPLEMENTATION_RECIPIENTS = frozenset({"claude-code", "codex"})
 IMPLEMENTATION_REPLY_KINDS = frozenset({"ACK", "BLOCKED", "RESULT"})
 
