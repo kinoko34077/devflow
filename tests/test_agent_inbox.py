@@ -1739,6 +1739,55 @@ class AgentInboxProjectionTests(unittest.TestCase):
         self.assertNotIn("audit complete", json.dumps(res))
         self.assertIn((REPO, "comments", 21), reader.calls)
 
+    def test_reverse_origin_chatgpt_consultation_reply_observation(self):
+        # M1-R: a Claude-origin consultation addressed to ChatGPT, with a
+        # correlated response to Claude. A stored route is not model identity.
+        root = dict(message(), recipient="chatgpt")
+
+        def reply(kind="ANSWER", recipient="claude-code", **changes):
+            result = dict(root, message_id="msg_reverse_inbox_reply21",
+                          in_reply_to=root["message_id"], kind=kind,
+                          recipient=recipient,
+                          idempotency_key="kaep.agentinbox.reverse.reply21",
+                          payload={"text": "bounded observation"})
+            result.update(changes)
+            return result
+
+        def observed(response=None, login=OWNER, recipient="chatgpt"):
+            comments = [issue_comment(11, root)]
+            if response is not None:
+                comments.append(issue_comment(12, response, login))
+            result = agent_inbox.build_agent_inbox(
+                fake_work_view([task()]), recipient=recipient,
+                comments_by_issue={21: comments})
+            self.assertFalse(result["can_authorize_execution"])
+            self.assertFalse(result["is_authoritative_assignment"])
+            return result["issues"][0]["requests"]
+
+        self.assertEqual(observed()[0]["status"], "PENDING_REPLY")
+        for kind, status in (("ANSWER", "ANSWER_OBSERVED"),
+                             ("ACK", "ACK_OBSERVED"),
+                             ("BLOCKED", "BLOCKED_OBSERVED")):
+            with self.subTest(kind=kind):
+                row = observed(reply(kind))[0]
+                self.assertEqual(row["status"], status)
+                self.assertEqual(row["reply_kinds_observed"], [kind])
+                self.assertEqual(row["expected_head"], "a" * 40)
+        self.assertEqual(observed(reply(), recipient="claude-code"), [])
+        for response, login in (
+            (reply(recipient="chatgpt"), OWNER),
+            (reply(recipient="codex"), OWNER),
+            (reply(recipient="coordinator"), OWNER),
+            (reply(scope=dict(root["scope"], expected_head="b" * 40)), OWNER),
+            (reply(intent="REPORT"), OWNER),
+            (reply(), "outsider"),
+        ):
+            with self.subTest(response=response["recipient"], login=login,
+                              intent=response["intent"], scope=response["scope"]):
+                row = observed(response, login)[0]
+                self.assertEqual(row["status"], "PENDING_REPLY")
+                self.assertEqual(row["reply_kinds_observed"], [])
+
     def test_cooperative_cancel_request_and_receipt_are_not_task_completion(self):
         root = message()
         cancel = cancellation(root)

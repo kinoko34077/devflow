@@ -139,8 +139,13 @@ class SearchListTests(unittest.TestCase):
             "kind": "ANSWER",
             "payload": {"text": "correlated read-only response"},
         })
+        reverse = dict(three, message_id="msg_search_reverse_answer",
+                       idempotency_key="search.reverse.answer.001",
+                       in_reply_to=three["message_id"], recipient="claude-code",
+                       kind="ANSWER", payload={"text": "reverse response"})
         comments = [comment(201, one), comment(202, two),
-                    comment(203, three), comment(204, reply)]
+                    comment(203, three), comment(204, reply),
+                    comment(205, reverse)]
         with (patch.object(search_view, "read_mailbox",
                            wraps=search_view.read_mailbox) as preflight,
               patch.object(search_view, "verify_reply_chain",
@@ -164,7 +169,7 @@ class SearchListTests(unittest.TestCase):
             [(r["recipient"], r["reply_observation"]) for r in out["rows"]],
             [("claude-code", "PENDING_REPLY"),
              ("codex", "ANSWER_OBSERVED"),
-             ("chatgpt", "PENDING_REPLY")],
+             ("chatgpt", "ANSWER_OBSERVED")],
         )
         self.assertEqual(len(seen), 2)
         self.assertFalse(out["can_authorize_execution"])
