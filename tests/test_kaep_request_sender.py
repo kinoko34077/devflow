@@ -254,6 +254,40 @@ class RequestSenderTests(unittest.TestCase):
                 expect_existing_actor="kinoko34077"
             )
 
+    def test_exact_implementation_preview_reuses_identity_and_never_posts(self):
+        args = dict(repository=REPO, issue=503, recipient="codex", intent="IMPLEMENT",
+                    request_key=KEY, request_text="Implement exact task", expected_head=HEAD,
+                    expect_existing_actor="kinoko34077")
+        msg, existing = make_request(pages([]), **args)
+        self.assertIsNone(existing)
+        self.assertEqual("WRITE_INTENT", msg["scope"]["effect"])
+        self.assertEqual(HEAD, msg["scope"]["expected_head"])
+        self.assertEqual((msg, 11), make_request(pages([comment(11, msg)]), **args))
+        for changes, code in (
+            ({"expected_head": OTHER_HEAD}, "REQUEST_KEY_COLLISION"),
+            ({"expected_head": None}, "UNSUPPORTED_REQUEST"),
+            ({"recipient": "chatgpt"}, "UNSUPPORTED_REQUEST"),
+            ({"expect_existing_actor": "other"}, "INVALID_ACTOR"),
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(InvalidMessage, code):
+                    make_request(pages([comment(11, msg)]), **dict(args, **changes))
+        wrong = comment(11, msg)
+        wrong["user"]["id"] = 999
+        with self.assertRaisesRegex(InvalidMessage, "EXISTING_ACTOR_MISMATCH"):
+            make_request(pages([wrong]), **args)
+        with patch("tools.kaep_request_sender.fetch_gh_pages") as fetch, \
+                patch("tools.kaep_request_sender.post_comment") as post:
+            preview = send_request(offline_pages=pages([]), **args)
+            self.assertEqual("PREPARED", preview["status"])
+            self.assertFalse(preview["read_only_request"])
+            self.assertTrue(preview["preview_only"])
+            self.assertFalse(preview["can_authorize_execution"])
+            with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_POST_NOT_ENABLED"):
+                send_request(do_send=True, **args)
+            fetch.assert_not_called()
+            post.assert_not_called()
+
     def test_empty_text(self):
         with self.assertRaisesRegex(InvalidMessage,"INVALID_REQUEST_TEXT"):
             make_request(

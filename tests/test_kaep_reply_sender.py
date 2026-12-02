@@ -191,6 +191,57 @@ class ReplyContractTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidMessage, "UNSUPPORTED_EFFECT"):
             build(src)
 
+    def test_exact_implementation_preview_ack_blocked_result(self):
+        root = parent(effect="WRITE_INTENT", intent="IMPLEMENT", recipient="codex")
+        root["scope"]["expected_head"] = "a" * 40
+        source = pages([comment(11, root)])
+        args = dict(repository=REPO, issue=503, parent_message_id=PARENT,
+                    expect_actor="kinoko34077", parent_recipient="codex",
+                    reply_recipient="chatgpt")
+        for kind, body in (("ACK", FIXED_ACK), ("BLOCKED", "Not eligible"), ("RESULT", "Reported evidence only")):
+            with self.subTest(kind=kind):
+                reply, existing = make_reply(source, kind=kind, response_text=body, **args)
+                self.assertIsNone(existing)
+                self.assertEqual(root["scope"], reply["scope"])
+                self.assertEqual(root["exchange_id"], reply["exchange_id"])
+                self.assertEqual(PARENT, reply["in_reply_to"])
+                self.assertEqual((reply, 12), make_reply(
+                    pages([comment(11, root), comment(12, reply)]),
+                    kind=kind, response_text=body, **args))
+                with self.assertRaisesRegex(InvalidMessage, "REPLY_COLLISION"):
+                    if kind == "ACK":
+                        # Change an existing reserved envelope rather than the fixed receipt.
+                        altered = dict(reply, payload={"text": "not a canonical receipt"})
+                        make_reply(pages([comment(11, root), comment(12, altered)]),
+                                   kind=kind, response_text=body, **args)
+                    else:
+                        make_reply(pages([comment(11, root), comment(12, reply)]),
+                                   kind=kind, response_text=body+" changed", **args)
+                with patch("tools.kaep_reply_sender.fetch_gh_pages", return_value=source), \
+                        patch("tools.kaep_reply_sender.post_comment") as post:
+                    preview = send_reply(offline_pages=source, kind=kind, response_text=body, **args)
+                    self.assertEqual("PREPARED", preview["status"])
+                    self.assertTrue(preview["preview_only"])
+                    self.assertFalse(preview["can_authorize_execution"])
+                    with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_POST_NOT_ENABLED"):
+                        send_reply(do_send=True, kind=kind, response_text=body, **args)
+                    post.assert_not_called()
+        for changes, code in (
+            ({"kind": "ANSWER"}, "INVALID_REPLY_KIND"),
+            ({"reply_recipient": "claude-code"}, "INVALID_REPLY_ROUTE"),
+            ({"reply_actor": "other"}, "INVALID_REPLY_ACTOR"),
+            ({"parent_recipient": "claude-code"}, "INVALID_PARENT_INTENT"),
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(InvalidMessage, code):
+                    make_reply(source, **dict(dict(args, kind="ACK", response_text=FIXED_ACK), **changes))
+        wrong = comment(11, root)
+        wrong["user"]["id"] = 999
+        with self.assertRaisesRegex(InvalidMessage, "PARENT_ACTOR_MISMATCH"):
+            make_reply(pages([wrong]), kind="ACK", response_text=FIXED_ACK, **args)
+        with self.assertRaisesRegex(InvalidMessage, "INVALID_REPLY_TEXT"):
+            make_reply(source, kind="ACK", response_text="claim granted", **args)
+
     def test_ack_to_question_rejected(self):
         src = pages([comment(11, parent(kind="QUESTION"))])
         with self.assertRaisesRegex(InvalidMessage, "INVALID_REPLY_KIND"):

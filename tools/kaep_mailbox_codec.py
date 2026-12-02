@@ -164,6 +164,23 @@ def decode_comment(body: str, *, task_ref: str | None = None) -> dict[str, Any]:
         fail("MALFORMED_JSON")
     return validate(data, task_ref=task_ref)
 
+FIXED_ACK = "Received the referenced KAEP message. This acknowledges receipt only; no task execution, provider run, or authorization is asserted."
+IMPLEMENTATION_RECIPIENTS = frozenset({"claude-code", "codex"})
+IMPLEMENTATION_REPLY_KINDS = frozenset({"ACK", "BLOCKED", "RESULT"})
+
+
+def is_exact_implementation_request(message: Mapping[str, Any]) -> bool:
+    """Semantic subset of a validated envelope; neither trust nor authority."""
+    return (
+        message["kind"] == "REQUEST"
+        and message["in_reply_to"] is None
+        and message["intent"] == "IMPLEMENT"
+        and message["recipient"] in IMPLEMENTATION_RECIPIENTS
+        and message["scope"]["effect"] == "WRITE_INTENT"
+        and matches(r"[0-9a-f]{40}", message["scope"]["expected_head"])
+    )
+
+
 def fingerprint(data: dict[str, Any]) -> str:
     validate(data)
     blob = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)

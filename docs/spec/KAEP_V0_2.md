@@ -46,6 +46,14 @@ A Claude, Codex or ChatGPT worker may perform a native GitHub Formal Review unde
 
 No new wire schema, public discovery index entries, agent auto-wake, private-data publication, or extra credential is authorized by this correction.
 
+### Exact implementation message preparation (owner #885; preview only)
+
+The existing envelope can express a root `REQUEST / IMPLEMENT / WRITE_INTENT` with a non-null full lowercase expected HEAD and exact owning Issue task_ref. The initial preview recipient subset is Codex or Claude Code; `dev_agent` is not added to the wire. Reuse the canonical request composer, complete-mailbox identity reservation and numeric owner actor verification for existing roots. The shared semantic predicate operates on an already validated envelope and is not authentication.
+
+Only `ACK` (fixed receipt text), `BLOCKED` and `RESULT` may be prepared for that exact parent, to `chatgpt`, preserving the original correlation, scope, expected HEAD and intent. Existing actor/collision checks apply, with numeric owner identity for the original and existing reply. An ACK is not a Claim; a RESULT is not execution, verified CI, Review or completion. An expected HEAD is an assertion, not a live HEAD read.
+
+These are preparation-only utilities: `send_request` and `send_reply` reject implementation POST with `IMPLEMENTATION_POST_NOT_ENABLED`. Preview results explicitly state `preview_only: true` and `can_authorize_execution: false`. Legacy consultation/review behavior remains unchanged. Do not paste preview wire into a live mailbox as a substitute for the disabled sender. No automatic Inbox routing, live implementation delivery, provider launch, authority, Claim or execution is enabled. Enabling actual transport requires the separately reviewed original/recipient/authority and exact TASK/HEAD/Claim boundary, including failure and recovery. No new wire schema or store is introduced.
+
 ### Delivery and recovery
 
 - Before sending, read the owning Issue's complete mailbox for the stable idempotency key. On an ambiguous write result, **read before retry** to prevent duplicate posts. Identical replay is deduplicated; conflicting reuse is rejected.
