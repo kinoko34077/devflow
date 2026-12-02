@@ -118,7 +118,8 @@ class RequestCancellationObservation:
     No task, execution or model-identity authority is inferred.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, include_implementation_preview: bool = False) -> None:
+        self._include_implementation_preview = include_implementation_preview
         self._roots: dict[str, dict[str, Any]] = {}
         self._cancels: dict[str, tuple[str, dict[str, Any]]] = {}
         self.observations: dict[str, str] = {}
@@ -130,7 +131,9 @@ class RequestCancellationObservation:
         if (parent is None and kind == "REQUEST"
                 and msg["scope"]["effect"] == "READ_ONLY"
                 and msg["intent"] in ("PING", "ANALYZE", "TEST", "REPORT")
-                and msg["recipient"] != "chatgpt"):
+                and msg["recipient"] != "chatgpt") or (
+                self._include_implementation_preview is True
+                and is_exact_implementation_request(msg)):
             self._roots[msg["message_id"]] = msg
             return
         if msg["intent"] != "CANCEL":
@@ -217,7 +220,8 @@ def _project_parsed_messages_for_recipients(
     include_implementation_preview: bool = False,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Pure projection of caller-validated mailbox rows; never grants authority."""
-    cancellation_reader = RequestCancellationObservation()
+    cancellation_reader = RequestCancellationObservation(
+        include_implementation_preview=include_implementation_preview)
     cancellations = cancellation_reader.observations
     roots_by_recipient: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {
         target: {} for target in recipients
@@ -304,6 +308,8 @@ def _project_parsed_messages_for_recipients(
                 "status": (
                     "IMPLEMENTATION_CONFLICT_OBSERVED"
                     if "BLOCKED" in reply_kinds and "RESULT" in reply_kinds else
+                    "IMPLEMENTATION_" + cancellations[message_id]
+                    if message_id in cancellations else
                     "IMPLEMENTATION_RESULT_OBSERVED" if "RESULT" in reply_kinds else
                     "IMPLEMENTATION_BLOCKED_OBSERVED" if "BLOCKED" in reply_kinds else
                     "IMPLEMENTATION_ACK_OBSERVED" if "ACK" in reply_kinds else
@@ -374,6 +380,10 @@ def observe_exact_implementation_source(
     if (row["expected_head"] != expected_head
             or row["source_fingerprint"] != source_fingerprint):
         raise InvalidMessage("IMPLEMENTATION_ORIGINAL_CHANGED")
+    if "cancellation_observation" in row:
+        raise InvalidMessage("IMPLEMENTATION_CANCELLATION_OBSERVED")
+    if row["status"] == "IMPLEMENTATION_CONFLICT_OBSERVED":
+        raise InvalidMessage("IMPLEMENTATION_REPLY_CONFLICT")
     observed_head = reader.get_branch_head(repository, "main")
     if observed_head != expected_head:
         raise InvalidMessage("IMPLEMENTATION_HEAD_CHANGED")
