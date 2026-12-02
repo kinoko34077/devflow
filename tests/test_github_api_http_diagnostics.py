@@ -141,7 +141,7 @@ class GitHubErrorDiagnosticsTest(unittest.TestCase):
             "https://api.github.com/repos/kinoko34077/fixture/contents/x",
             403, "error", Message(), buffer,
         )
-        with mock.patch("tools.repository_bootstrap.urllib.request.urlopen", side_effect=exception):
+        with mock.patch("tools.repository_bootstrap.open_no_redirect", side_effect=exception):
             with self.assertRaises(bootstrap.GitHubApiError) as caught:
                 bootstrap.GitHubApi("dummy-token").get_repository("kinoko34077/fixture")
         self.assertEqual(buffer.read_sizes, [diagnostics.MAX_ERROR_BODY_BYTES + 1])
@@ -164,7 +164,7 @@ class GitHubErrorDiagnosticsTest(unittest.TestCase):
             buffer,
         )
 
-        with mock.patch("tools.repository_bootstrap.urllib.request.urlopen", side_effect=exception):
+        with mock.patch("tools.repository_bootstrap.open_no_redirect", side_effect=exception):
             with self.assertRaises(bootstrap.GitHubApiError) as caught:
                 bootstrap.GitHubApi("dummy-token").get_repository("kinoko34077/fixture")
 
@@ -211,7 +211,7 @@ class GitHubErrorDiagnosticsTest(unittest.TestCase):
             json.dumps({"message": f"some unexpected text {secret}"}).encode("utf-8"),
             headers,
         )
-        with mock.patch("tools.repository_bootstrap.urllib.request.urlopen", side_effect=exception):
+        with mock.patch("tools.repository_bootstrap.open_no_redirect", side_effect=exception):
             with self.assertRaises(bootstrap.GitHubApiError) as caught:
                 bootstrap.GitHubApi("dummy-token").create_file(
                     "kinoko34077/fixture", ".github/workflows/receiver.yml",
@@ -230,7 +230,7 @@ class GitHubErrorDiagnosticsTest(unittest.TestCase):
 
     def test_allow_404_keeps_existing_contract(self):
         exception = make_http_error(404, b'{"message":"Not Found"}')
-        with mock.patch("tools.repository_bootstrap.urllib.request.urlopen", side_effect=exception):
+        with mock.patch("tools.repository_bootstrap.open_no_redirect", side_effect=exception):
             result = bootstrap.GitHubApi("dummy-token").get_repository("kinoko34077/missing")
         self.assertIsNone(result)
 

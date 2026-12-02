@@ -2,11 +2,15 @@
 import base64
 import copy
 import hashlib
+import io
 import unittest
+import urllib.request
+from unittest.mock import Mock, patch
 
-from tools.generated_artifact_writer import WritebackRejected, verified_writeback
+from tools.generated_artifact_writer import GitHubWriteApi, WritebackRejected, verified_writeback
 from tools.generated_artifact_contract import ArtifactRejected
 from tests.test_generated_artifact_contract import fixture, zip_bytes
+from tests.test_github_http_boundary import FixtureHTTPS
 
 HEAD = "b" * 40
 DIST = "d" * 40
@@ -250,6 +254,64 @@ class GeneratedArtifactWriterTests(unittest.TestCase):
         self.api.extra_diff = True
         with self.assertRaises(WritebackRejected):
             self.invoke(dry_run=False)
+
+
+class GitHubWriteTransportTests(unittest.TestCase):
+    def test_default_transport_never_follows_redirects(self):
+        original_build = urllib.request.build_opener
+        start = "https://api.github.com/repos/kinoko34077/example/git/refs"
+        for method in ("GET", "POST", "PATCH"):
+            payload = None if method == "GET" else {"fixture": True}
+            data = None if payload is None else b'{"fixture":true}'
+            for status in (301, 302, 303, 307, 308):
+                for target in ("https://api.github.com/next", "https://synthetic.invalid/next"):
+                    with self.subTest(method=method, status=status, target=target):
+                        handler = FixtureHTTPS(status, target)
+
+                        def build(*handlers):
+                            return original_build(urllib.request.ProxyHandler({}), handler, *handlers)
+
+                        with patch("urllib.request.urlopen", side_effect=AssertionError("legacy opener")), \
+                                patch("urllib.request.build_opener", side_effect=build):
+                            api = GitHubWriteApi("kinoko34077/example", "SYNTHETIC_ONLY")
+                            with self.assertRaisesRegex(
+                                WritebackRejected, f"^GitHub API {method} refused with HTTP {status}$"
+                            ):
+                                api._request(method, "/git/refs", payload)
+                        self.assertEqual(handler.calls, [(start, method, data, "Bearer SYNTHETIC_ONLY")])
+
+    def test_rejects_noncanonical_base_and_final_url_before_send(self):
+        opener = Mock()
+        for base in (
+            None, "http://api.github.com", "https://synthetic.invalid",
+            "https://api.github.com:444", "https://fixture@api.github.com",
+            "https://api.github.com/api", "https://api.github.com?",
+            "https://api.github.com/#fragment", "https://api.github.com/\n",
+        ):
+            with self.subTest(base=base):
+                with self.assertRaisesRegex(WritebackRejected, "^GitHub API destination rejected$"):
+                    GitHubWriteApi("kinoko34077/example", "SYNTHETIC_ONLY", api_base=base, opener=opener)
+        api = GitHubWriteApi("kinoko34077/example", "SYNTHETIC_ONLY", opener=opener)
+        for path in ("/git/refs#fragment", "/git/refs\n", "/git/refs\t", "/git/refs\\other"):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(WritebackRejected, "^GitHub API destination rejected$"):
+                    api.get(path)
+        opener.assert_not_called()
+
+    def test_preserves_injected_opener_response_method_and_timeout(self):
+        opener = Mock(return_value=io.BytesIO(b'{"ok":true}'))
+        api = GitHubWriteApi("kinoko34077/example", "SYNTHETIC_ONLY",
+                             api_base="https://api.github.com:443/", opener=opener)
+        self.assertEqual(api.patch("/git/refs/heads/fixture", {"force": False}), {"ok": True})
+        request = opener.call_args.args[0]
+        self.assertEqual(opener.call_args.kwargs, {"timeout": 30})
+        self.assertEqual(request.full_url, "https://api.github.com:443/repos/kinoko34077/example/git/refs/heads/fixture")
+        self.assertEqual(request.get_method(), "PATCH")
+        self.assertEqual(request.data, b'{"force":false}')
+        self.assertEqual(request.get_header("Authorization"), "Bearer SYNTHETIC_ONLY")
+        opener.side_effect = TimeoutError("synthetic")
+        with self.assertRaisesRegex(WritebackRejected, r"^GitHub API GET failed \(TimeoutError\)$"):
+            api.get("")
 
 
 if __name__ == "__main__":

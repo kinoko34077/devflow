@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 try:
+    from .github_http_boundary import open_no_redirect, require_github_api_url
+except ImportError:  # direct module execution
+    from github_http_boundary import open_no_redirect, require_github_api_url
+
+try:
     from .github_issue_trust import is_trusted_issue_author
 except ImportError:  # direct module execution
     from github_issue_trust import is_trusted_issue_author
@@ -1469,8 +1474,15 @@ class GitHubApi:
     ) -> None:
         if not token:
             raise BootstrapError("GitHub token must not be empty")
+        base = api_url.rstrip("/") if isinstance(api_url, str) else api_url
+        try:
+            base = require_github_api_url(base)
+            if urllib.parse.urlsplit(base).path or "?" in base:
+                raise ValueError("GitHub API destination rejected")
+        except ValueError:
+            raise BootstrapError("GitHub API destination rejected") from None
         self._token = token
-        self._api_url = api_url.rstrip("/")
+        self._api_url = base
         self._api_version = api_version
         self._timeout = timeout
 
@@ -1483,7 +1495,12 @@ class GitHubApi:
         allow_404: bool = False,
         authenticate: bool = True,
     ) -> Any:
-        url = f"{self._api_url}{path}"
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise GitHubApiError("GitHub API destination rejected")
+        try:
+            url = require_github_api_url(f"{self._api_url}{path}")
+        except ValueError:
+            raise GitHubApiError("GitHub API destination rejected") from None
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {
             "Accept": "application/vnd.github+json",
@@ -1500,7 +1517,7 @@ class GitHubApi:
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+            with open_no_redirect(request, timeout=self._timeout) as response:
                 body = response.read()
         except urllib.error.HTTPError as exc:
             code = exc.code

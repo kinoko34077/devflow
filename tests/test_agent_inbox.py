@@ -15,6 +15,7 @@ from execution_coordinator.github_state import IssueBodyRead
 from execution_coordinator.query import StateReadResult
 from execution_coordinator.snapshot import render_issue_body
 from tools import agent_inbox, devflow_mcp_core, maintenance_supply, maintenance_sync_check, repository_projection
+from tools import kaep_live_candidate_cli
 from tools.kaep_inbox_reader import InvalidMessage
 from tools.kaep_mailbox_codec import encode_comment
 from tools.kaep_request_sender import make_request
@@ -176,7 +177,7 @@ def demo_index(*entries, other_repo=None):
 class AgentWorkspaceProjectionTests(unittest.TestCase):
     def setUp(self):
         self.index_patcher = patch.object(
-            devflow_mcp_core.kaep_live_candidate_cli,
+            kaep_live_candidate_cli,
             "fetch_public_json", return_value=demo_index(),
         )
         self.index_mock = self.index_patcher.start()

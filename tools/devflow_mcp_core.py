@@ -28,7 +28,6 @@ try:
         human_portfolio,
         agent_inbox,
         kaep_live_delta_view,
-        kaep_live_candidate_cli,
         kaep_live_union_cli,
         kaep_route_notice,
         issue_goal_context,
@@ -61,7 +60,6 @@ except ImportError:  # direct script execution
     import human_portfolio
     import agent_inbox
     import kaep_live_delta_view
-    import kaep_live_candidate_cli
     import kaep_live_union_cli
     import kaep_route_notice
     import issue_goal_context
@@ -1656,61 +1654,34 @@ class DevflowService:
                     else "SOURCE_READ_UNAVAILABLE"
                 ) from exc
 
-        recent_window_unavailable = False
-
         def recent_reader(repo: str, since: str | None = None) -> list[dict[str, Any]]:
-            nonlocal recent_window_unavailable
             try:
                 return self.reader.list_recent_repository_comments(repo)
-            except DevflowMCPError:
-                # The recent source is independent of the public index.
-                # Missing hints are NOT proof of an empty recent window.
-                recent_window_unavailable = True
-                return []
+            except DevflowMCPError as exc:
+                raise kaep_live_delta_view.InvalidMessage(
+                    "LIVE_GITHUB_READ_FAILED"
+                ) from exc
 
-        def recent_warning() -> list[dict[str, str]]:
-            return (
-                [{"repository": repository, "reason_code": "RECENT_WINDOW_SOURCE_UNAVAILABLE"}]
-                if recent_window_unavailable else []
-            )
-
-        try:
-            public_index = kaep_live_candidate_cli.fetch_public_json()
-            union = kaep_live_union_cli.read_union(
-                public_index, recipient=recipient,
-                scoped_repository=repository,
-                recent_read=recent_reader, issue_read=original_issue,
-                comments_read=original_comments,
-            )
-        except kaep_live_delta_view.InvalidMessage:
-            # The public index is an optional untrusted locator, not a source
-            # of truth. Preserve actual recent original-source observation.
-            recent = kaep_live_delta_view.read_live_candidates(
-                [repository], recipient=recipient, expected_actor=DEFAULT_OWNER,
-                recent_read=recent_reader, issue_read=original_issue,
-                comments_read=original_comments,
-                include_expected_head=True,
-            )
-            recent["status"] = "PARTIAL_UNKNOWN"
-            recent["index_status"] = "UNAVAILABLE"
-            recent["indexed_source_issues"] = None
-            recent["warnings"] = list(recent["warnings"]) + [
-                {"repository": repository, "reason_code": "PUBLIC_INDEX_UNAVAILABLE"}
-            ] + recent_warning()
-            for row in recent["rows"]:
-                row["source_origin"] = "LATEST_COMMENT_SOURCE"
-            return recent
+        union = kaep_live_union_cli.read_union(
+            kaep_live_union_cli.fetch_optional_index(), recipient=recipient,
+            optional_index=True, scoped_repository=repository,
+            recent_read=recent_reader, issue_read=original_issue,
+            comments_read=original_comments,
+        )
         rows = union["live_rows"]
         index_stale = union["snapshot_stale"]
         return {
             "status": (
                 "PARTIAL_UNKNOWN"
-                if index_stale or recent_window_unavailable
+                if index_stale
                 else union["status"]
             ),
             "rows": rows,
-            "source_coverage": union["source_coverage"],
-            "observation_basis": "PUBLIC_INDEX_AND_LIVE_ORIGINAL_UNION",
+            "source_coverage": (union["source_coverage"] if union["index_status"] == "AVAILABLE"
+                                else "RECENT_COMMENT_WINDOW_NOT_COMPLETE"),
+            "observation_basis": ("PUBLIC_INDEX_AND_LIVE_ORIGINAL_UNION"
+                                  if union["index_status"] == "AVAILABLE"
+                                  else "GITHUB_REPOSITORY_ISSUE_COMMENTS_UPDATED_DESC"),
             "searched_candidates": union["source_issue_count"],
             "source_candidate_total_count": union["source_candidate_total_count"],
             "source_candidates_not_checked": union["source_candidates_not_checked"],
@@ -1722,11 +1693,12 @@ class DevflowService:
             "warnings": list(union["warnings"]) + (
                 [{"repository": repository, "reason_code": "PUBLIC_INDEX_STALE"}]
                 if index_stale else []
-            ) + recent_warning(),
-            "index_status": "AVAILABLE",
+            ),
+            "index_status": union["index_status"],
             "index_snapshot_stale": index_stale,
             "index_snapshot_age_seconds": union["snapshot_age_seconds"],
-            "indexed_source_issues": union["indexed_issue_count"],
+            "indexed_source_issues": (union["indexed_issue_count"]
+                                      if union["index_status"] == "AVAILABLE" else None),
         }
 
     def _workspace_published_supply(

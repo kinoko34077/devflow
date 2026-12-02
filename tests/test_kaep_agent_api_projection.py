@@ -127,6 +127,25 @@ class AgentProjectionTests(unittest.TestCase):
         self.assertFalse(data["http_endpoint_deployed"])
         self.assertTrue(data["requires_original_source_recheck_before_action"])
 
+    def test_owner_repository_continuation_projection_is_numeric_only(self):
+        s = sample()
+        s.update(owner_repository_offset=0, owner_repository_next_offset=2,
+                 owner_repository_batch_snapshot_stable=False,
+                 unverified_repository="kinoko34077/private")
+        out = api.project_agent_view(s, now=NOW)
+        self.assertEqual(out["owner_repository_next_offset"], 2)
+        self.assertFalse(out["owner_repository_batch_snapshot_stable"])
+        self.assertNotIn("private", json.dumps(out))
+        for changes in ({"owner_repository_next_offset": "kinoko34077/private"},
+                        {"owner_repository_next_offset": 0},
+                        {"owner_repository_offset": True},
+                        {"owner_repository_next_offset": 101},
+                        {"owner_repository_batch_snapshot_stable": True},
+                        {"status": "BOUNDED_UNION_READ"}):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(InvalidMessage, "AGENT_API_INVALID_OWNER_REPOSITORY_OFFSET"):
+                    api.project_agent_view({**s, **changes}, now=NOW)
+
     def test_old_observation_is_stale_without_claiming_no_work(self):
         out = api.project_agent_view(sample(), now=NOW + timedelta(minutes=4))
         self.assertFalse(out["observation_within_target_age"])
@@ -242,7 +261,7 @@ class AgentProjectionTests(unittest.TestCase):
         with (mock.patch.object(union.cached, "fetch_public_json",
                                 side_effect=InvalidMessage("PUBLIC_INDEX_UNAVAILABLE")),
               mock.patch("sys.stdout", new_callable=io.StringIO) as stream):
-            rc = union.main(["--recipient", "chatgpt",
+            rc = union.main(["--recipient", "chatgpt", "--since", "invalid",
                              "--response-format", "agent-api"])
         self.assertEqual(rc, 2)
         out = json.loads(stream.getvalue())
