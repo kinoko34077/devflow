@@ -20,7 +20,7 @@ class CodexIncompleteInboxFallbackDocsTests(unittest.TestCase):
         )[1].split("### KAEP Agent Inbox on an already-active Claude check-in", 1)[0]
         self.assertIn("has_unknown_work=true", section)
         self.assertIn("machine TASKs", section)
-        self.assertIn(UNION_COMMAND, section)
+        self.assertIn(UNION_COMMAND.replace("python -m", "python -B -m", 1), section)
         self.assertIn("#503 pointer fallback", section)
         self.assertIn("PARTIAL_UNKNOWN", section)
         self.assertIn("Do not start a model", section)
