@@ -242,7 +242,7 @@ class AgentProjectionTests(unittest.TestCase):
         with (mock.patch.object(union.cached, "fetch_public_json",
                                 side_effect=InvalidMessage("PUBLIC_INDEX_UNAVAILABLE")),
               mock.patch("sys.stdout", new_callable=io.StringIO) as stream):
-            rc = union.main(["--recipient", "chatgpt",
+            rc = union.main(["--recipient", "chatgpt", "--since", "invalid",
                              "--response-format", "agent-api"])
         self.assertEqual(rc, 2)
         out = json.loads(stream.getvalue())

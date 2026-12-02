@@ -827,11 +827,12 @@ class LiveUnionTests(TestCase):
         with (mock.patch.object(locator, "discover") as scan,
               mock.patch.object(union.cached, "fetch_public_json",
                                 side_effect=InvalidMessage("PUBLIC_INDEX_UNAVAILABLE")),
+              mock.patch.object(union.delta, "read_repository_recent", return_value=[]),
               mock.patch("sys.stdout", new_callable=io.StringIO) as out):
             rc = union.main(["--recipient", "claude-code"])
         self.assertEqual(rc, 2)
         scan.assert_not_called()
-        self.assertEqual(json.loads(out.getvalue())["status"], "BLOCKED")
+        self.assertEqual(json.loads(out.getvalue())["status"], "PARTIAL_UNKNOWN")
         with (mock.patch.object(locator, "discover") as scan,
               mock.patch.object(union.cached, "fetch_public_json") as index,
               mock.patch("sys.stderr", new_callable=io.StringIO)):
@@ -862,14 +863,20 @@ class LiveUnionTests(TestCase):
         reader.assert_not_called()
 
     def test_blocked_cli_never_emits_source_body_or_secrets(self):
-        with (mock.patch.object(union.cached, "fetch_public_json",
-                                side_effect=InvalidMessage("PUBLIC_INDEX_UNAVAILABLE")),
-              mock.patch("sys.stdout", new_callable=io.StringIO) as stream):
-            rc = union.main(["--recipient", "codex"])
+        # Explicit invalid offline input remains rejected, never silently bypassed.
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as directory:
+            bad = Path(directory) / "invalid.json"
+            bad.write_text("null", encoding="utf-8")
+            with (mock.patch.object(union.delta, "read_repository_recent") as read,
+                  mock.patch("sys.stdout", new_callable=io.StringIO) as stream):
+                rc = union.main(["--recipient", "codex", "--offline-index", str(bad)])
         data = json.loads(stream.getvalue())
         self.assertEqual(rc, 2)
         self.assertEqual(data["status"], "BLOCKED")
-        self.assertEqual(data["reason_code"], "PUBLIC_INDEX_UNAVAILABLE")
+        self.assertEqual(data["reason_code"], "INVALID_PUBLIC_INDEX_SCHEMA")
+        read.assert_not_called()
         self.assertNotIn("Authorization", stream.getvalue())
         self.assertFalse(data["can_authorize_execution"])
 
@@ -1043,3 +1050,117 @@ class OwnerPublicDiscoveryTests(TestCase):
                 **options)
             self.assertNotIn("owner_public_search_issue_count", out)
         reader.assert_not_called()
+
+
+class BoundedDegradationTests(TestCase):
+    def test_index_unavailable_live_cli_still_verifies_known_scope(self):
+        msg = root(recipient="chatgpt")
+        real_union = union.read_union
+        with (mock.patch.object(union.cached, "fetch_public_json",
+                                side_effect=InvalidMessage("PUBLIC_INDEX_READ_UNAVAILABLE")),
+              mock.patch.object(union.delta, "read_repository_recent",
+                                return_value=[recent(576, cid=101)]),
+              mock.patch.object(union, "read_union", side_effect=lambda *a, **kw: real_union(*a, **kw,
+                  issue_read=lambda repo, n: issue_object(n),
+                  comments_read=lambda repo, n: source_page((101, msg, "kinoko34077")))),
+              mock.patch("sys.stdout", new_callable=io.StringIO) as stream):
+            rc = union.main(["--recipient", "chatgpt", "--response-format", "agent-api"])
+        data = json.loads(stream.getvalue())
+        self.assertEqual(rc, 2)
+        self.assertEqual(data["status"], "PARTIAL_UNKNOWN")
+        self.assertEqual(len(data["rows"]), 1)
+        self.assertEqual(data["rows"][0]["source_validation"], "STRICT_COMPLETE_FOR_CANDIDATE")
+        self.assertIn("PUBLIC_INDEX_UNAVAILABLE", [w["reason_code"] for w in data["warnings"]])
+        self.assertFalse(data["can_authorize_execution"])
+
+    def test_failed_peer_window_keeps_known_original(self):
+        msg = root(recipient="chatgpt")
+        extra = OwnerPublicDiscoveryTests.EXTRA
+        out = union.read_union(index_with((576, 101, msg)), recipient="chatgpt",
+            additional_repositories=(extra,),
+            recent_read=mock.Mock(side_effect=[[], InvalidMessage("LIVE_GITHUB_READ_FAILED")]),
+            issue_read=mock.Mock(return_value=issue_object(576)),
+            comments_read=mock.Mock(return_value=source_page((101, msg, "kinoko34077"))))
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+        self.assertEqual(len(out["live_rows"]), 1)
+        self.assertEqual(out["recent_comments_observed"], {REPO: 0})
+        self.assertIn({"repository": extra, "reason_code": "RECENT_WINDOW_SOURCE_UNAVAILABLE"},
+                      out["warnings"])
+        self.assertFalse(out["absence_of_work_proven"])
+
+
+    def test_invalid_optional_index_discards_entire_untrusted_scope(self):
+        snapshot = index_with()
+        snapshot["repositories"] = [OwnerPublicDiscoveryTests.EXTRA]
+        snapshot["can_authorize_execution"] = True
+        recent_read = mock.Mock(return_value=[])
+        out = union.read_union(snapshot, recipient="chatgpt", optional_index=True,
+                               recent_read=recent_read)
+        recent_read.assert_called_once_with(REPO, since=None)
+        self.assertEqual(out["repositories_checked"], [REPO])
+        self.assertEqual(out["index_status"], "UNAVAILABLE")
+        self.assertIsNone(out["snapshot_observed_at"])
+        self.assertIsNone(out["snapshot_age_seconds"])
+        self.assertIsNone(out["candidate_row_count"])
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+
+    def test_both_lanes_unavailable_do_not_claim_observed_empty_window(self):
+        out = union.read_union(None, recipient="chatgpt", optional_index=True,
+            recent_read=mock.Mock(side_effect=InvalidMessage("LIVE_GITHUB_UNAVAILABLE")))
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+        self.assertEqual(out["recent_comments_observed"], {})
+        self.assertEqual(out["updated_comment_pages_read"], {})
+        self.assertEqual(out["live_rows"], [])
+        self.assertEqual([w["reason_code"] for w in out["warnings"]],
+            ["PUBLIC_INDEX_UNAVAILABLE", "RECENT_WINDOW_SOURCE_UNAVAILABLE"])
+        self.assertFalse(out["absence_of_work_proven"])
+
+    def test_missing_index_never_waives_invalid_explicit_scope_or_since(self):
+        read = mock.Mock()
+        with self.assertRaisesRegex(InvalidMessage, "INVALID_ADDITIONAL_REPOSITORY_SET"):
+            union.read_union(None, optional_index=True, recipient="chatgpt",
+                             additional_repositories=("other/repository",), recent_read=read)
+        read.assert_not_called()
+        with self.assertRaisesRegex(InvalidMessage, "INVALID_SINCE"):
+            union.read_union(None, optional_index=True, recipient="chatgpt",
+                             since="invalid")
+
+
+    def test_owner_discovery_with_missing_index_retains_verified_public_scope(self):
+        fixture = OwnerPublicDiscoveryTests
+        extra = fixture.EXTRA
+        # A separate owner-verified repository contributes its own locator.
+        recent_read = mock.Mock(side_effect=[[], []])
+        def read_issue(repo, number):
+            data = issue_object(number)
+            data["html_url"] = f"https://github.com/{repo}/issues/{number}"
+            return data
+        out = union.read_union(None, optional_index=True, recipient="chatgpt",
+            discover_public_repositories=True,
+            owner_search_read=lambda: fixture.response(fixture.item(extra, 576)),
+            public_repository_read=mock.Mock(side_effect=fixture.public),
+            recent_read=recent_read, issue_read=read_issue,
+            comments_read=lambda repo, number: source_page())
+        self.assertEqual(out["repositories_checked"], [REPO, extra])
+        self.assertEqual(out["source_issue_count"], 1)
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+        self.assertEqual(recent_read.call_count, 2)
+        self.assertFalse(out["can_authorize_execution"])
+
+    def test_failed_second_page_discards_prefix_but_retains_known_original(self):
+        msg = root(recipient="chatgpt")
+        first = [recent(999, cid=i+1) for i in range(100)]
+        def read_recent(repo, since=None):
+            return union.delta.read_repository_updated_pages(repo, since=since, max_pages=2)
+        issue_read = mock.Mock(return_value=issue_object(576))
+        with mock.patch.object(union.delta, "read_repository_recent",
+                side_effect=[first, InvalidMessage("LIVE_GITHUB_READ_FAILED")]):
+            out = union.read_union(index_with((576, 101, msg)), recipient="chatgpt",
+                recent_read=read_recent, issue_read=issue_read,
+                comments_read=lambda repo, number: source_page((101, msg, "kinoko34077")))
+        issue_read.assert_called_once_with(REPO, 576)
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+        self.assertEqual(out["recent_comments_observed"], {})
+        self.assertEqual(len(out["live_rows"]), 1)
+        self.assertEqual(out["source_issue_count"], 1)
+        self.assertFalse(out["absence_of_work_proven"])
