@@ -12,15 +12,19 @@ import re
 try:
     from .kaep_mailbox_codec import (
         InvalidMessage, MARKER, RECIPIENTS, has_kaep_marker, read_mailbox,
-        FIXED_ACK, IMPLEMENTATION_REPLY_KINDS, is_exact_implementation_request,
+        FIXED_ACK, IMPLEMENTATION_RECIPIENTS, IMPLEMENTATION_REPLY_KINDS,
+        is_exact_implementation_request, fingerprint, verify_reply_chain, MESSAGE_ID,
     )
     from .github_issue_trust import is_trusted_principal
+    from .kaep_repository_validation import REPOSITORY
 except ImportError:  # direct stdio script from the tools directory
     from kaep_mailbox_codec import (
         InvalidMessage, MARKER, RECIPIENTS, has_kaep_marker, read_mailbox,
-        FIXED_ACK, IMPLEMENTATION_REPLY_KINDS, is_exact_implementation_request,
+        FIXED_ACK, IMPLEMENTATION_RECIPIENTS, IMPLEMENTATION_REPLY_KINDS,
+        is_exact_implementation_request, fingerprint, verify_reply_chain, MESSAGE_ID,
     )
     from github_issue_trust import is_trusted_principal
+    from kaep_repository_validation import REPOSITORY
 
 MAX_INBOX_TASKS = 20
 MAX_ISSUE_COMMENTS = 500
@@ -158,6 +162,7 @@ def _issue_messages_for_recipients(
     comments: Sequence[Mapping[str, Any]], *, repository: str,
     issue_number: int, recipients: Sequence[str], expected_actor: str,
     include_implementation_preview: bool = False,
+    strict_source: bool = False,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Validate one full Issue mailbox and project exact recipient views.
 
@@ -190,6 +195,13 @@ def _issue_messages_for_recipients(
             trusted_actor_ids.add(cid)
         trusted_comments.append(comment)
     parsed = read_mailbox(trusted_comments, task_ref=task_ref)
+    if strict_source:
+        # Exact-source revalidation must not accept a display-only quarantine
+        # or inconsistent original comment identities as an admission input.
+        ids = [comment["id"] for comment in comments]
+        if warnings or len(set(ids)) != len(ids):
+            raise InvalidMessage("IMPLEMENTATION_SOURCE_UNCERTAIN")
+        verify_reply_chain([msg for _, msg in parsed])
     return _project_parsed_messages_for_recipients(
         parsed, repository=repository, issue_number=issue_number,
         recipients=recipients, trusted_actor_ids=trusted_actor_ids,
@@ -306,13 +318,73 @@ def _project_parsed_messages_for_recipients(
                 "source_url": f"https://github.com/{repository}/issues/{issue_number}#issuecomment-{cid}",
                 "actor_login_verified_only": True,
                 **({"preview_only": True, "can_authorize_execution": False,
-                    "head_freshness": "NOT_REVALIDATED"} if implementation else {}),
+                    "head_freshness": "NOT_REVALIDATED",
+                    "source_fingerprint": fingerprint(root)} if implementation else {}),
                 **({"cancellation_observation": cancellations[message_id]}
                    if message_id in cancellations else {}),
             })
         out.sort(key=lambda row: row["source_comment_id"])
         out_by_recipient[target] = out
     return out_by_recipient, warnings
+
+
+def observe_exact_implementation_source(
+    reader: Any, *, repository: str, issue_number: int, recipient: str,
+    source_comment_id: int, source_message_id: str, source_fingerprint: str,
+    expected_head: str,
+) -> dict[str, Any]:
+    """Re-read one exact original with the existing GET-only GitHubReader.
+
+    Internal preparation only. No caller/worker authentication, TASK eligibility,
+    Claim, atomic HEAD fence or execution authorization is inferred.
+    """
+    if (
+        type(repository) is not str or not REPOSITORY.fullmatch(repository)
+        or type(issue_number) is not int or issue_number < 1
+        or type(source_comment_id) is not int or source_comment_id < 1
+        or type(recipient) is not str or recipient not in IMPLEMENTATION_RECIPIENTS
+        or type(source_message_id) is not str or not MESSAGE_ID.fullmatch(source_message_id)
+        or type(source_fingerprint) is not str
+        or not re.fullmatch(r"[0-9a-f]{64}", source_fingerprint)
+        or type(expected_head) is not str or not re.fullmatch(r"[0-9a-f]{40}", expected_head)
+    ):
+        raise InvalidMessage("IMPLEMENTATION_BINDING_INVALID")
+    issue = reader.get_issue(repository, issue_number)
+    if (type(issue) is not dict or type(issue.get("number")) is not int
+            or issue["number"] != issue_number or "pull_request" in issue
+            or issue.get("html_url") != f"https://github.com/{repository}/issues/{issue_number}"
+            or issue.get("state") != "open"):
+        raise InvalidMessage("IMPLEMENTATION_ISSUE_NOT_OPEN_OR_MISMATCH")
+    comments = reader.list_issue_comments(
+        repository, issue_number, max_comments=MAX_ISSUE_COMMENTS)
+    grouped, _ = _issue_messages_for_recipients(
+        comments, repository=repository, issue_number=issue_number,
+        recipients=(recipient,), expected_actor="kinoko34077",
+        include_implementation_preview=True, strict_source=True,
+    )
+    rows = [
+        row for row in grouped[recipient]
+        if row.get("preview_only") is True
+        and row["source_comment_id"] == source_comment_id
+        and row["source_message_id"] == source_message_id
+    ]
+    if len(rows) != 1:
+        raise InvalidMessage("IMPLEMENTATION_ORIGINAL_NOT_FOUND")
+    row = rows[0]
+    if (row["expected_head"] != expected_head
+            or row["source_fingerprint"] != source_fingerprint):
+        raise InvalidMessage("IMPLEMENTATION_ORIGINAL_CHANGED")
+    observed_head = reader.get_branch_head(repository, "main")
+    if observed_head != expected_head:
+        raise InvalidMessage("IMPLEMENTATION_HEAD_CHANGED")
+    return {
+        **row,
+        "task_ref": f"{repository}#{issue_number}",
+        "head_freshness": "MATCHED_AT_READ",
+        "observed_head": observed_head,
+        "read_only": True,
+        "is_authoritative_assignment": False,
+    }
 
 
 def _issue_messages(
