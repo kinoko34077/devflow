@@ -89,6 +89,48 @@ class MaintenanceGitHubTests(unittest.TestCase):
             [1, 2],
         )
 
+    def test_pagination_rejects_external_next_before_sending(self):
+        for keyed in (False, True):
+            for target in (
+                "https://synthetic.invalid/next",
+                "https://api.github.com.synthetic.invalid/next",
+                "https://api.github.com@synthetic.invalid/next",
+                "https://api.github.com:444/next",
+                "http://api.github.com/next",
+                "//synthetic.invalid/next",
+            ):
+                with self.subTest(keyed=keyed, target=target):
+                    calls = []
+
+                    def opener(request, timeout=0):
+                        calls.append(request.full_url)
+                        rows = [{"id": 1}]
+                        return FakeResponse(
+                            {"rows": rows} if keyed else rows,
+                            {"Link": f'<{target}>; rel="next"'},
+                        )
+
+                    transport = mg.GitHubReadTransport("fixture-token", opener=opener)
+                    with self.assertRaisesRegex(mg.GitHubReadError, "^GitHub API destination rejected$"):
+                        if keyed:
+                            transport.get_paginated_key("/items", "rows")
+                        else:
+                            transport.get_paginated("/items")
+                    self.assertEqual(calls, ["https://api.github.com/items"])
+
+    def test_initial_destination_rejected_before_injected_transport(self):
+        calls = []
+        transport = mg.GitHubReadTransport("fixture-token", opener=lambda *a, **kw: calls.append(a))
+        with self.assertRaises(mg.GitHubReadError):
+            transport.get_json("https://synthetic.invalid/fixture")
+        with self.assertRaises(mg.GitHubReadError):
+            mg.GitHubReadTransport("fixture-token", api_base="https://synthetic.invalid")
+        self.assertEqual(calls, [])
+
+    def test_default_transport_uses_shared_no_follow(self):
+        from tools.github_http_boundary import open_no_redirect
+        self.assertIs(mg.GitHubReadTransport("fixture-token")._opener, open_no_redirect)
+
     def test_http_failure_redacts_token(self):
         def opener(request, timeout=0):
             raise HTTPError(
