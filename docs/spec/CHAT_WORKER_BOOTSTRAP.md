@@ -56,7 +56,7 @@ Publication and consumption remain separated by decision 3C. If attempt A publis
 
 ## 2. Request envelope (`chat-worker-bootstrap-request.v1`)
 
-The original v1 fields remain required. Additive optional fields are `accepted_work_classes` (#215) `review_provenance` (#211), and `target_task_ref` (#885, pure classification slice). Unknown fields are rejected.
+The original v1 fields remain required. Additive optional fields are `accepted_work_classes` (#215), `review_provenance` (#211), and `target_task_ref` (#885, pure classification slice). Unknown fields are rejected.
 
 | Field | Type | Rule |
 | --- | --- | --- |
