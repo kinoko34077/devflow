@@ -170,9 +170,27 @@ def normalize_repository(repository: str) -> str:
     return value
 
 
+class _RejectGitHubRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The identity check after a request cannot protect credentials that
+        # have already been forwarded. Refuse before a second request.
+        return None
+
+
 def _default_transport(url: str, headers: dict[str, str]) -> Any:
     request = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(request, timeout=30) as response:
+    opener = urllib.request.build_opener(_RejectGitHubRedirect())
+    try:
+        response = opener.open(request, timeout=30)
+    except urllib.error.HTTPError as exc:
+        if exc.code in {301, 302, 303, 307, 308}:
+            exc.close()
+            raise DevflowMCPError(
+                "GitHub read was redirected; refusing to follow the redirect.",
+                reason_code="GITHUB_REDIRECTED_READ",
+            ) from None
+        raise
+    with response:
         final_url = response.geturl()
         if final_url != url:
             # A redirect means the observed object may not be the requested
