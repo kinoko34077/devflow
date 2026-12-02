@@ -20,13 +20,17 @@ from typing import Any
 from tools.kaep_inbox_reader import (
     InvalidMessage, fetch_gh_pages, REPOSITORY,
 )
-from tools.kaep_mailbox_codec import RECIPIENTS, fail, encode_comment, fingerprint
+from tools.kaep_mailbox_codec import (
+    RECIPIENTS, fail, encode_comment, fingerprint,
+    IMPLEMENTATION_REPLY_KINDS, is_exact_implementation_request,
+)
 from tools.kaep_mailbox_support import (
     ACTOR, mailbox, mailbox_snapshot, matching_actor, post_and_verify,
     post_comment as _shared_post_comment,
 )
 
 KINDS = {"ACK", "ANSWER", "BLOCKED", "REVIEW_FEEDBACK"}
+PREVIEW_KINDS = KINDS | IMPLEMENTATION_REPLY_KINDS
 ROLES = RECIPIENTS
 FIXED_ACK = "Received the referenced KAEP message. This acknowledges receipt only; no task execution, provider run, or authorization is asserted."
 
@@ -64,6 +68,14 @@ def _eligible_reply_parent(
         fail("PARENT_ACTOR_MISMATCH")
     if parent["recipient"] != parent_recipient:
         fail("INVALID_PARENT_INTENT")
+    if is_exact_implementation_request(parent):
+        if expect_actor.casefold() != "kinoko34077":
+            fail("PARENT_ACTOR_MISMATCH")
+        if kind not in IMPLEMENTATION_REPLY_KINDS:
+            fail("INVALID_REPLY_KIND")
+        return parent
+    if kind not in KINDS:
+        fail("INVALID_REPLY_OPTIONS")
     if parent["kind"] == "REVIEW_REQUEST" and parent["in_reply_to"] is None:
         # A native PR review can be performed by Claude, Codex or another
         # authorized reviewer. This only permits a correlated message about it.
@@ -129,7 +141,7 @@ def make_reply(
     """
     if not REPOSITORY.fullmatch(repository) or type(issue) is not int or issue < 1:
         fail("INVALID_TARGET")
-    if kind not in KINDS or type(expect_actor) is not str or not ACTOR.fullmatch(expect_actor):
+    if kind not in PREVIEW_KINDS or type(expect_actor) is not str or not ACTOR.fullmatch(expect_actor):
         fail("INVALID_REPLY_OPTIONS")
     if type(response_text) is not str or not response_text.strip():
         fail("INVALID_REPLY_TEXT")
@@ -148,6 +160,13 @@ def make_reply(
         expect_actor=expect_actor, parent_recipient=parent_recipient,
         kind=kind,
     )
+    if is_exact_implementation_request(parent):
+        if reply_recipient != "chatgpt":
+            fail("INVALID_REPLY_ROUTE")
+        if effective_reply_actor.casefold() != "kinoko34077":
+            fail("INVALID_REPLY_ACTOR")
+        if kind == "ACK" and response_text != FIXED_ACK:
+            fail("INVALID_REPLY_TEXT")
     digest = hashlib.sha256(
         (parent["task_ref"] + "\n" + parent_message_id + "\n" + kind).encode("utf-8")
     ).hexdigest()[:32]
@@ -191,6 +210,9 @@ def send_reply(
         parent_recipient=parent_recipient, reply_recipient=reply_recipient,
         reply_actor=reply_actor,
     )
+    implementation = reply["intent"] == "IMPLEMENT"
+    if implementation and do_send:
+        fail("IMPLEMENTATION_POST_NOT_ENABLED")
     result = {
         "status": "ALREADY_SENT" if existing_id is not None else
                   ("PREPARED" if not do_send else "POST_PENDING"),
@@ -201,6 +223,8 @@ def send_reply(
         "posted_comment_id": existing_id,
         "genuine_claude_identity_verified": False,
         "effect": "ISSUE_COMMENT_ONLY" if do_send else "NONE",
+        **({"preview_only": True, "can_authorize_execution": False}
+           if implementation else {}),
     }
     if not do_send or existing_id is not None:
         return result
@@ -221,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--issue", type=int, required=True)
     parser.add_argument("--parent-message-id", required=True)
-    parser.add_argument("--kind", choices=sorted(KINDS), required=True)
+    parser.add_argument("--kind", choices=sorted(PREVIEW_KINDS), required=True)
     parser.add_argument("--expect-actor", required=True,
                         help="Existing parent GitHub login, not a model identity")
     parser.add_argument("--parent-recipient", choices=sorted(ROLES), default="claude-code",
