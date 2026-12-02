@@ -284,3 +284,7 @@ GitHubの公開owner・open Issue・KAEPマーカー検索を更新順で1ペー
 通常の新着優先は維持する。一定の候補集合で同じrepoだけを反復選択しないため、既存CLIに `--owner-repository-offset 0` を明示指定できる。公開owner検索の追加候補repoを名前順に並べ、基準repoを保持したまま既存の3repo枠の残りだけを試行する。次回は出力の `owner_repository_next_offset` を同じ引数へ渡す。nullは当該観測で次の位置がないことのみを示す。
 
 repoの位置と原典Issueの位置（`--source-offset`）は別物。取得失敗した追加repoは従来通り原典を読まず警告する。位置は試行した候補数で進め、未検証repo名を継続情報へ出さない。検索失敗・枠不足・候補超過・原典不明は全網羅を意味しない。検索結果の所属repo集合が変わる場合は位置がずれ得るため、`owner_repository_batch_snapshot_stable=false` とし、必要時は0から再確認する。同じ候補集合なら検索の更新順が変化しても選択順は一定。全Issueの網羅、未返信ゼロ、現在HEAD、実行権限は保証しない。既存の検索1ページ・3repo・40原典上限・厳格原典検証、既定経路、別宛先やprivate境界、手動fallbackは維持する。専用state-file・予約・常駐処理は追加しない。継続呼出の起動は呼出元の責務。
+
+### 明示的な追加repo限定の継続取得（F4）
+
+`--discover-public-repositories --owner-repository-offset N --owner-continuation-only`（N > 0）では、基準repoを従来の探索除外・枠計算にのみ使い、検証済みの追加repoが存在する場合は追加repoの原典だけを取得する。`repositories_checked` は今回の実取得対象、`owner_base_repositories_skipped` は今回原典を読まなかった基準repo。agent-api出力でも両者を区別する。過去の結果をfresh扱いせず、基準repoの新着・変更は本呼出では未観測。初回・通常check-inは従来通り基準repoを含める。追加repoが一つも検証できない場合は従来の基準repo読取へ縮退する。位置・候補の変動、部分失敗、未取得範囲を隠さず、PARTIAL_UNKNOWN・全件未知・原典/実行権限の独立再検証を維持する。永続cache・新取得器・予算拡大なし。通常のoffset呼出の挙動は変更しない。
