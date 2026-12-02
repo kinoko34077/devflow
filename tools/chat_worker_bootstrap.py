@@ -248,7 +248,7 @@ REQUEST_FIELDS = frozenset(
         "observed_at",
     }
 )
-REQUEST_OPTIONAL_FIELDS = frozenset({"accepted_work_classes", "review_provenance"})
+REQUEST_OPTIONAL_FIELDS = frozenset({"accepted_work_classes", "review_provenance", "target_task_ref"})
 
 
 def normalize_request(request: object) -> dict[str, Any]:
@@ -268,6 +268,14 @@ def normalize_request(request: object) -> dict[str, Any]:
         "REQUEST_INVALID",
         "target_repository must be owner/name or null",
     )
+    exact_target = request.get("target_task_ref")
+    if "target_task_ref" in request:
+        _require(
+            isinstance(exact_target, str) and _TASK_REF.fullmatch(exact_target) is not None
+            and target is not None and exact_target.rsplit("#", 1)[0] == target,
+            "REQUEST_INVALID",
+            "target_task_ref requires an exact matching non-null target_repository",
+        )
     intent = request.get("work_intent")
     _require(
         intent is None or (isinstance(intent, str) and len(intent) <= 500),
@@ -307,6 +315,7 @@ def normalize_request(request: object) -> dict[str, Any]:
     return {
         "schema_version": REQUEST_SCHEMA,
         "target_repository": target,
+        **({"target_task_ref": exact_target} if exact_target is not None else {}),
         # Intent is recorded for audit only. It never selects or ranks work;
         # callers must provide the structured field above when constraining it.
         "work_intent": intent,
@@ -585,6 +594,20 @@ def _classify(request: dict[str, Any], evidence: object) -> dict[str, Any]:
         "EVIDENCE_INVALID",
         "frontier has duplicate (task, role) candidates",
     )
+    exact_target = request.get("target_task_ref")
+    if exact_target is not None:
+        # Restrict selection only after validating the complete frontier and
+        # duplicate identities. Never substitute another task or work role.
+        candidates = [
+            item for item in candidates
+            if item["task_ref"] == exact_target
+            and item["role"] == "implementer" and item["action"] == "IMPLEMENT"
+        ]
+        if not candidates:
+            return _result(
+                request, "NO_ELIGIBLE_WORK", "NO_CANDIDATES_PUBLISHED",
+                source_refs=refs, detail="exact implementation target not published",
+            )
     if not candidates:
         return _result(request, "NO_ELIGIBLE_WORK", "NO_CANDIDATES_PUBLISHED", source_refs=refs)
 
