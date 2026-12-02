@@ -13,14 +13,12 @@ from tools.generated_artifact_contract import ArtifactRejected
 from tools.generated_artifact_rollout import fixed_policy, select_fixed_recipe
 from tools import generated_artifact_rollout_scoped_write as shared
 from tools import generated_artifact_rollout_testapp_write as testapp
-from tools import generated_artifact_rollout_bootstrap_e2e_write as bootstrap
 
 
 class FixedWriterCliRegressionTests(unittest.TestCase):
     def entries(self):
         return (
             (testapp, "execute_testapp_scoped_write"),
-            (bootstrap, "execute_bootstrap_e2e_scoped_write"),
         )
 
     def test_success_forwards_exact_inputs_and_does_not_print_token(self):

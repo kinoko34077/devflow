@@ -129,7 +129,7 @@ class TrustedCallerAndApiAdmissionTests(unittest.TestCase):
         self.assertIn("artifact/writeback-[A-Za-z0-9]", workflow)
         self.assertIn("inputs.mode == 'write'", workflow)
         self.assertIn("github.repository == 'kinoko34077/testapp' && inputs.recipe_id == 'testapp-public-fixture-v1'", workflow)
-        self.assertIn("github.repository == 'kinoko34077/devflow-writeback-bootstrap-e2e-20261118' && inputs.recipe_id == 'bootstrap-writeback-e2e-v1'", workflow)
+        self.assertNotIn("bootstrap-writeback-e2e-v1", workflow)
 
     def test_ids_reviewed_template_is_dryrun_only_without_write_grant(self):
         self.assertIn("options: [dry-run]", TEMPLATE)
