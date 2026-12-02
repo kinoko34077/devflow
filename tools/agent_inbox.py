@@ -10,10 +10,16 @@ from typing import Any, Mapping, Sequence
 import re
 
 try:
-    from .kaep_mailbox_codec import InvalidMessage, MARKER, RECIPIENTS, has_kaep_marker, read_mailbox
+    from .kaep_mailbox_codec import (
+        InvalidMessage, MARKER, RECIPIENTS, has_kaep_marker, read_mailbox,
+        FIXED_ACK, IMPLEMENTATION_REPLY_KINDS, is_exact_implementation_request,
+    )
     from .github_issue_trust import is_trusted_principal
 except ImportError:  # direct stdio script from the tools directory
-    from kaep_mailbox_codec import InvalidMessage, MARKER, RECIPIENTS, has_kaep_marker, read_mailbox
+    from kaep_mailbox_codec import (
+        InvalidMessage, MARKER, RECIPIENTS, has_kaep_marker, read_mailbox,
+        FIXED_ACK, IMPLEMENTATION_REPLY_KINDS, is_exact_implementation_request,
+    )
     from github_issue_trust import is_trusted_principal
 
 MAX_INBOX_TASKS = 20
@@ -151,6 +157,7 @@ def _trusted_comment_actor(comment: Mapping[str, Any], expected_actor: str) -> b
 def _issue_messages_for_recipients(
     comments: Sequence[Mapping[str, Any]], *, repository: str,
     issue_number: int, recipients: Sequence[str], expected_actor: str,
+    include_implementation_preview: bool = False,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Validate one full Issue mailbox and project exact recipient views.
 
@@ -187,6 +194,7 @@ def _issue_messages_for_recipients(
         parsed, repository=repository, issue_number=issue_number,
         recipients=recipients, trusted_actor_ids=trusted_actor_ids,
         warnings=warnings,
+        include_implementation_preview=include_implementation_preview,
     )
 
 
@@ -194,6 +202,7 @@ def _project_parsed_messages_for_recipients(
     parsed: Sequence[tuple[int, dict[str, Any]]], *, repository: str,
     issue_number: int, recipients: Sequence[str],
     trusted_actor_ids: set[int], warnings: list[dict[str, Any]],
+    include_implementation_preview: bool = False,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Pure projection of caller-validated mailbox rows; never grants authority."""
     cancellation_reader = RequestCancellationObservation()
@@ -204,7 +213,7 @@ def _project_parsed_messages_for_recipients(
     # Build the correlation lookup during the same validated mailbox pass.
     # A reply names a single parent, so repeated full-mailbox scans for each
     # root are unnecessary. Trusted actor, kind and recipient gates remain.
-    replies_by_parent: dict[str, list[dict[str, Any]]] = {}
+    replies_by_parent: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     for cid, msg in parsed:
         if cid in trusted_actor_ids:
             cancellation_reader.observe(msg)
@@ -212,7 +221,7 @@ def _project_parsed_messages_for_recipients(
         if (parent_id is not None and msg["kind"] in KNOWN_REPLY_KINDS
                 and msg["recipient"] in ("chatgpt", "claude-code")
                 and cid in trusted_actor_ids):
-            replies_by_parent.setdefault(parent_id, []).append(msg)
+            replies_by_parent.setdefault(parent_id, []).append((cid, msg))
         if msg["in_reply_to"] is not None:
             continue
         is_consultation = (
@@ -225,7 +234,11 @@ def _project_parsed_messages_for_recipients(
             and msg["scope"]["effect"] == "WRITE_INTENT"
             and msg["scope"]["expected_head"] is not None
         )
-        if not (is_consultation or is_review_request):
+        is_implementation_preview = (
+            include_implementation_preview is True
+            and is_exact_implementation_request(msg)
+        )
+        if not (is_consultation or is_review_request or is_implementation_preview):
             continue
         recipient_roots = roots_by_recipient.get(msg["recipient"])
         if recipient_roots is None:
@@ -248,10 +261,15 @@ def _project_parsed_messages_for_recipients(
                 and root["scope"]["effect"] == "READ_ONLY"
                 and root["intent"] in ("PING", "ANALYZE", "TEST", "REPORT")
             )
+            implementation = is_exact_implementation_request(root)
             reply_recipient = "claude-code" if reverse else "chatgpt"
             reply_kinds = sorted({
-                msg["kind"] for msg in replies_by_parent.get(message_id, ())
+                msg["kind"] for reply_cid, msg in replies_by_parent.get(message_id, ())
                 if msg["recipient"] == reply_recipient
+                and (not implementation or (
+                    reply_cid > cid and msg["kind"] in IMPLEMENTATION_REPLY_KINDS
+                    and (msg["kind"] != "ACK" or msg["payload"]["text"] == FIXED_ACK)
+                ))
                 and (not reverse or (
                     reverse_consultation
                     and msg["kind"] in ("ACK", "ANSWER", "BLOCKED")
@@ -271,7 +289,14 @@ def _project_parsed_messages_for_recipients(
                 "intent": root["intent"],
                 "expected_head": root["scope"]["expected_head"],
                 "reply_kinds_observed": reply_kinds,
-                "status": "REVIEW_FEEDBACK_OBSERVED" if (
+                "status": (
+                    "IMPLEMENTATION_CONFLICT_OBSERVED"
+                    if "BLOCKED" in reply_kinds and "RESULT" in reply_kinds else
+                    "IMPLEMENTATION_RESULT_OBSERVED" if "RESULT" in reply_kinds else
+                    "IMPLEMENTATION_BLOCKED_OBSERVED" if "BLOCKED" in reply_kinds else
+                    "IMPLEMENTATION_ACK_OBSERVED" if "ACK" in reply_kinds else
+                    "IMPLEMENTATION_REQUEST_OBSERVED"
+                ) if implementation else "REVIEW_FEEDBACK_OBSERVED" if (
                     root["kind"] == "REVIEW_REQUEST"
                     and "REVIEW_FEEDBACK" in reply_kinds
                 ) else "ANSWER_OBSERVED" if "ANSWER" in reply_kinds else
@@ -280,6 +305,8 @@ def _project_parsed_messages_for_recipients(
                           "ACK_OBSERVED" if "ACK" in reply_kinds else "PENDING_REPLY",
                 "source_url": f"https://github.com/{repository}/issues/{issue_number}#issuecomment-{cid}",
                 "actor_login_verified_only": True,
+                **({"preview_only": True, "can_authorize_execution": False,
+                    "head_freshness": "NOT_REVALIDATED"} if implementation else {}),
                 **({"cancellation_observation": cancellations[message_id]}
                    if message_id in cancellations else {}),
             })
