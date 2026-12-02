@@ -18,6 +18,11 @@ from typing import Any
 import urllib.parse
 import urllib.request
 
+try:
+    from .github_http_boundary import open_no_redirect, require_github_api_url
+except ImportError:  # direct script execution
+    from github_http_boundary import open_no_redirect, require_github_api_url
+
 
 _STATE_TO_DECISION = {
     "COMMENTED": "COMMENT",
@@ -289,10 +294,12 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     use_existing_gh = not bool(token)
     api = os.environ.get("GH_API_URL", "https://api.github.com").rstrip("/")
-    parsed = urllib.parse.urlparse(api)
-    if (parsed.scheme != "https" or parsed.hostname != "api.github.com"
-            or parsed.path or parsed.query or parsed.fragment):
-        raise ValueError("GH_API_URL must be https://api.github.com")
+    try:
+        api = require_github_api_url(api)
+        if urllib.parse.urlsplit(api).path or "?" in api:
+            raise ValueError("GitHub API destination rejected")
+    except ValueError:
+        raise ValueError("GH_API_URL must be https://api.github.com") from None
     parts = repository.split("/")
     base = f"{api}/repos/{urllib.parse.quote(parts[0])}/{urllib.parse.quote(parts[1])}"
     headers = {
@@ -303,6 +310,7 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
         headers["Authorization"] = f"Bearer {token}"
 
     def get_json(url: str) -> Any:
+        url = require_github_api_url(url)
         if use_existing_gh:
             endpoint = urllib.parse.urlparse(url)
             relative = endpoint.path + ("?" + endpoint.query if endpoint.query else "")
@@ -313,7 +321,7 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
             )
             return json.loads(response.stdout)
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with open_no_redirect(request, timeout=20) as response:
             return json.load(response)
 
     def trusted_bot_edit_history(comment: dict[str, Any]) -> bool:
@@ -351,11 +359,11 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
                 packet = json.loads(response.stdout)
             else:
                 request = urllib.request.Request(
-                    f"{api}/graphql", data=data,
+                    require_github_api_url(f"{api}/graphql"), data=data,
                     headers={**headers, "Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(request, timeout=20) as response:
+                with open_no_redirect(request, timeout=20) as response:
                     packet = json.load(response)
         except (OSError, ValueError, subprocess.SubprocessError):
             return False
