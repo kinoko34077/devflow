@@ -2,9 +2,12 @@ import contextlib
 import io
 import json
 import unittest
+import urllib.request
 from unittest.mock import patch
 
+from tools import projection_schedule_probe as probe
 from tools.projection_schedule_probe import classify_run, classify_projection_job, main
+from tests.test_github_http_boundary import FixtureHTTPS
 
 
 SLOT = "2026-10-25T02:00:00Z"
@@ -71,7 +74,7 @@ class ProjectionScheduleProbeTests(unittest.TestCase):
                 source = [io.BytesIO(json.dumps(payload).encode("utf-8"))
                           for payload in (runs, jobs)]
                 output = io.StringIO()
-                with patch("tools.projection_schedule_probe.urllib.request.urlopen",
+                with patch("tools.projection_schedule_probe.open_no_redirect",
                            side_effect=source) as get, contextlib.redirect_stdout(output):
                     code = main(["--expected-utc", SLOT])
                 response = json.loads(output.getvalue())
@@ -85,7 +88,7 @@ class ProjectionScheduleProbeTests(unittest.TestCase):
     def test_main_missing_scheduled_run_is_unknown_without_job_request(self):
         output = io.StringIO()
         source = io.BytesIO(json.dumps({"workflow_runs": []}).encode("utf-8"))
-        with patch("tools.projection_schedule_probe.urllib.request.urlopen",
+        with patch("tools.projection_schedule_probe.open_no_redirect",
                    return_value=source) as get, contextlib.redirect_stdout(output):
             code = main(["--expected-utc", SLOT])
         self.assertEqual(code, 1)
@@ -105,7 +108,7 @@ class ProjectionScheduleProbeTests(unittest.TestCase):
         output = io.StringIO()
         source = [io.BytesIO(json.dumps(payload).encode("utf-8"))
                   for payload in (late, jobs)]
-        with patch("tools.projection_schedule_probe.urllib.request.urlopen",
+        with patch("tools.projection_schedule_probe.open_no_redirect",
                    side_effect=source), contextlib.redirect_stdout(output):
             code = main(["--expected-utc", SLOT])
         result = json.loads(output.getvalue())
@@ -116,6 +119,50 @@ class ProjectionScheduleProbeTests(unittest.TestCase):
 
     def test_malformed_payload_unknown(self):
         self.assertEqual(classify_run({}, expected_utc=SLOT)["status"], "UNKNOWN")
+
+
+    def test_runs_and_jobs_redirects_are_unknown_without_following(self):
+        original_build = urllib.request.build_opener
+        runs_url = probe.API + "?per_page=50&event=schedule"
+        jobs_url = "https://api.github.com/repos/kinoko34077/devflow/actions/runs/123/jobs?per_page=100"
+        real_open = probe.open_no_redirect
+        for status in (301, 302, 303, 307, 308):
+            for target in ("https://api.github.com/next", "https://synthetic.invalid/next"):
+                for jobs in (False, True):
+                    for token in ("", "SYNTHETIC_ONLY"):
+                        with self.subTest(status=status, target=target, jobs=jobs, authenticated=bool(token)):
+                            fixture = FixtureHTTPS(status, target)
+                            output = io.StringIO()
+
+                            def build(*handlers):
+                                return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+                            def open_fixture(request, *, timeout):
+                                self.assertEqual(timeout, 15)
+                                if jobs and request.full_url == runs_url:
+                                    return io.BytesIO(json.dumps(data()).encode("utf-8"))
+                                return real_open(request, timeout=timeout)
+
+                            with patch.dict(probe.os.environ, {"FIXTURE_TOKEN": token}, clear=True), \
+                                    patch("urllib.request.urlopen", side_effect=AssertionError("legacy opener")), \
+                                    patch("urllib.request.build_opener", side_effect=build), \
+                                    patch.object(probe, "open_no_redirect", side_effect=open_fixture), \
+                                    contextlib.redirect_stdout(output):
+                                code = main(["--expected-utc", SLOT, "--token-env", "FIXTURE_TOKEN"])
+                            self.assertEqual(code, 1)
+                            self.assertEqual(json.loads(output.getvalue()), {"status": "UNKNOWN", "reason": "HTTPError"})
+                            self.assertEqual(fixture.calls, [(jobs_url if jobs else runs_url, "GET", None,
+                                                             "Bearer " + token if token else None)])
+                            self.assertNotIn("SYNTHETIC_ONLY", output.getvalue())
+                            self.assertNotIn(target, output.getvalue())
+
+    def test_invalid_runs_origin_rejected_before_send(self):
+        output = io.StringIO()
+        with patch.object(probe, "API", "https://synthetic.invalid/runs"), \
+                patch.object(probe, "open_no_redirect") as opener, contextlib.redirect_stdout(output):
+            self.assertEqual(main(["--expected-utc", SLOT]), 1)
+        opener.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), {"status": "UNKNOWN", "reason": "ValueError"})
 
 
 if __name__ == "__main__":
