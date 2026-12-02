@@ -2459,7 +2459,8 @@ class ObservedIssueIdentityTests(unittest.TestCase):
             def read(self):
                 raise AssertionError("body must not be consumed after a redirect")
 
-        with mock.patch("urllib.request.urlopen", return_value=Response()):
+        with mock.patch("urllib.request.build_opener") as build:
+            build.return_value.open.return_value = Response()
             with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
                 devflow_mcp_core._default_transport(
                     "https://api.github.com/repos/kinoko34077/devflow/issues/7",
@@ -2469,6 +2470,58 @@ class ObservedIssueIdentityTests(unittest.TestCase):
         self.assertIn("redirected", message)
         self.assertNotIn("leak", message)
         self.assertNotIn("secret", message)
+
+
+    def test_default_transport_rejects_before_following_any_redirect(self):
+        import email.message
+        import io
+        import urllib.request
+        import urllib.response
+
+        start = "https://api.github.com/fixture"
+        headers = {"Authorization": "Bearer SYNTHETIC_ONLY"}
+        original_build = urllib.request.build_opener
+
+        class FixtureHTTPS(urllib.request.HTTPSHandler):
+            def __init__(self, status, target):
+                super().__init__()
+                self.status = status
+                self.target = target
+                self.calls = []
+
+            def https_open(self, request):
+                self.calls.append((request.full_url, request.get_header("Authorization")))
+                first = len(self.calls) == 1
+                fields = email.message.Message()
+                status = self.status if first else 200
+                if status != 200:
+                    fields["Location"] = self.target
+                response = urllib.response.addinfourl(
+                    io.BytesIO(b'{"fixture": true}'), fields, request.full_url, status
+                )
+                response.msg = "fixture"
+                return response
+
+        for status in (200, 301, 302, 303, 307, 308):
+            for target in ("https://api.github.com/next", "https://synthetic.invalid/next?marker=NOT_FOR_LOGS"):
+                with self.subTest(status=status, target=target):
+                    fixture = FixtureHTTPS(status, target)
+
+                    def build(*handlers):
+                        # No socket is opened: use the actual opener and
+                        # redirect machinery with synthetic HTTPS responses.
+                        return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+                    with patch("urllib.request.build_opener", side_effect=build):
+                        if status == 200:
+                            self.assertEqual(devflow_mcp_core._default_transport(start, headers), {"fixture": True})
+                        else:
+                            with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
+                                devflow_mcp_core._default_transport(start, headers)
+                            self.assertEqual(ctx.exception.reason_code, "GITHUB_REDIRECTED_READ")
+                            self.assertNotIn("NOT_FOR_LOGS", str(ctx.exception))
+                            self.assertNotIn("SYNTHETIC_ONLY", str(ctx.exception))
+                    self.assertEqual(fixture.calls, [(start, "Bearer SYNTHETIC_ONLY")])
 
 
 class SyncHealthTrustTests(unittest.TestCase):

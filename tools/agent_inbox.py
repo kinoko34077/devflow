@@ -210,7 +210,7 @@ def _project_parsed_messages_for_recipients(
             cancellation_reader.observe(msg)
         parent_id = msg["in_reply_to"]
         if (parent_id is not None and msg["kind"] in KNOWN_REPLY_KINDS
-                and msg["recipient"] == "chatgpt"
+                and msg["recipient"] in ("chatgpt", "claude-code")
                 and cid in trusted_actor_ids):
             replies_by_parent.setdefault(parent_id, []).append(msg)
         if msg["in_reply_to"] is not None:
@@ -238,9 +238,25 @@ def _project_parsed_messages_for_recipients(
     for target, roots in roots_by_recipient.items():
         out: list[dict[str, Any]] = []
         for message_id, (cid, root) in roots.items():
+            # Forward requests retain the existing GPT-destination convention.
+            # M1-R adds only the accepted Claude -> ChatGPT consultation route.
+            # The wire has no authenticated origin role; this observes a stored
+            # route, never the identity or delivery of a reply to its origin.
+            reverse = target == "chatgpt"
+            reverse_consultation = (
+                root["kind"] == "REQUEST"
+                and root["scope"]["effect"] == "READ_ONLY"
+                and root["intent"] in ("PING", "ANALYZE", "TEST", "REPORT")
+            )
+            reply_recipient = "claude-code" if reverse else "chatgpt"
             reply_kinds = sorted({
                 msg["kind"] for msg in replies_by_parent.get(message_id, ())
-                if msg["exchange_id"] == root["exchange_id"]
+                if msg["recipient"] == reply_recipient
+                and (not reverse or (
+                    reverse_consultation
+                    and msg["kind"] in ("ACK", "ANSWER", "BLOCKED")
+                ))
+                and msg["exchange_id"] == root["exchange_id"]
                 and msg["task_ref"] == root["task_ref"]
                 and msg["scope"] == root["scope"]
                 and msg["intent"] == root["intent"]
