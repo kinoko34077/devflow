@@ -1167,6 +1167,72 @@ class BoundedDegradationTests(TestCase):
 
 
 class OwnerRepositoryContinuationTests(TestCase):
+    def test_extra_only_continuation_removes_base_reads_without_reusing_results(self):
+        f = OwnerPublicDiscoveryTests
+        names = sorted([f.EXTRA, f.SECOND, f.OMITTED])
+        snapshot = index_with()
+        items = [f.item(REPO, 576)] + [f.item(repo, 100+i)
+                 for i, repo in enumerate(names)]
+        def observe(extra_only):
+            def issue_read(repo, number):
+                result = issue_object(number)
+                result["html_url"] = f"https://github.com/{repo}/issues/{number}"
+                return result
+            recent = mock.Mock(return_value=[])
+            issue = mock.Mock(side_effect=issue_read)
+            comments = mock.Mock(return_value=source_page())
+            out = union.read_union(snapshot, recipient="codex",
+                discover_public_repositories=True, owner_repository_offset=2,
+                owner_continuation_only=extra_only,
+                owner_search_read=lambda: f.response(*items),
+                public_repository_read=f.public, recent_read=recent,
+                issue_read=issue, comments_read=comments)
+            return out, recent, issue, comments
+        before, old_recent, old_issue, old_comments = observe(False)
+        after, recent, issue, comments = observe(True)
+        self.assertEqual(before["repositories_checked"], [REPO, names[2]])
+        self.assertEqual(after["repositories_checked"], [names[2]])
+        self.assertEqual(after["owner_base_repositories_skipped"], [REPO])
+        self.assertEqual(after["source_candidates"],
+                         [c for c in before["source_candidates"] if c["repository"] != REPO])
+        self.assertEqual((old_recent.call_count, old_issue.call_count,
+                          old_comments.call_count), (2, 2, 2))
+        self.assertEqual((recent.call_count, issue.call_count,
+                          comments.call_count), (1, 1, 1))
+        self.assertEqual(after["status"], "PARTIAL_UNKNOWN")
+        self.assertTrue(after["has_unknown_work"])
+        self.assertFalse(after["can_authorize_execution"])
+        self.assertFalse(after["owner_repository_batch_snapshot_stable"])
+        view = union.project_agent_view(after)
+        self.assertEqual(view["repositories_checked"], [names[2]])
+        self.assertEqual(view["owner_base_repositories_skipped"], [REPO])
+        with self.assertRaises(InvalidMessage):
+            union.project_agent_view({**after, "owner_base_repositories_skipped": [names[2]]})
+
+    def test_extra_only_search_failure_retains_base_fallback(self):
+        out = union.read_union(index_with(), recipient="codex",
+            discover_public_repositories=True, owner_repository_offset=2,
+            owner_continuation_only=True,
+            owner_search_read=mock.Mock(side_effect=InvalidMessage("GET_FAILED")),
+            public_repository_read=mock.Mock(side_effect=AssertionError("unexpected")),
+            recent_read=lambda repo, since=None: [])
+        self.assertEqual(out["repositories_checked"], [REPO])
+        self.assertNotIn("owner_base_repositories_skipped", out)
+        self.assertIn("OWNER_PUBLIC_SEARCH_UNAVAILABLE",
+                      [w["reason_code"] for w in out["warnings"]])
+        self.assertTrue(out["has_unknown_work"])
+
+    def test_extra_only_requires_explicit_positive_offset_before_network(self):
+        for flags in (["--owner-continuation-only"],
+                      ["--discover-public-repositories", "--owner-continuation-only"],
+                      ["--discover-public-repositories", "--owner-repository-offset", "0",
+                       "--owner-continuation-only"]):
+            with self.subTest(flags=flags), mock.patch.object(union.cached, "fetch_public_json") as read, mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                rc = union.main(["--recipient", "codex", *flags])
+                self.assertEqual(rc, 2)
+                self.assertEqual(json.loads(out.getvalue())["status"], "BLOCKED")
+                read.assert_not_called()
+
     def test_stable_candidates_advance_without_new_state_or_budget_increase(self):
         f = OwnerPublicDiscoveryTests
         extras = [f"kinoko34077/example-{n:02}" for n in range(16)]
