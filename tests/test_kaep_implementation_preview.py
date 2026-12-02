@@ -5,7 +5,7 @@ import json
 import unittest
 
 from tools import agent_inbox, devflow_mcp_core
-from tools.kaep_mailbox_codec import FIXED_ACK, InvalidMessage, encode_comment, fingerprint
+from tools.kaep_mailbox_codec import FIXED_ACK, InvalidMessage, encode_comment, fingerprint, is_exact_implementation_request
 from tools.kaep_request_sender import make_request
 from tools.kaep_reply_sender import make_reply
 
@@ -230,3 +230,87 @@ class ExactSourceBindingTests(unittest.TestCase):
         self.head = None
         with self.assertRaises(devflow_mcp_core.DevflowMCPError):
             self.run_binding()
+
+
+def cancellation(original, *, ack=False, cancel=None):
+    parent = cancel if ack else original
+    return dict(original, kind="CANCEL_ACK" if ack else "CANCEL_REQUEST",
+                intent="CANCEL", recipient="chatgpt" if ack else original["recipient"],
+                message_id="msg_cancel_ack" if ack else "msg_cancel_request",
+                idempotency_key="kaep.cancel.ack" if ack else "kaep.cancel.request",
+                in_reply_to=parent["message_id"], payload={"text": "Cancellation only"})
+
+
+class CancellationSafetyTests(unittest.TestCase):
+    def test_cancel_and_ack_are_visible_in_preview_with_terminal_replies(self):
+        original = root()
+        cancel = cancellation(original)
+        cancel_ack = cancellation(original, ack=True, cancel=cancel)
+        for tail, status, observation in (
+            ([], "IMPLEMENTATION_CANCEL_REQUEST_OBSERVED", "CANCEL_REQUEST_OBSERVED"),
+            ([comment(13, cancel_ack)], "IMPLEMENTATION_CANCEL_ACK_OBSERVED", "CANCEL_ACK_OBSERVED"),
+            ([comment(13, reply(original, "RESULT"))], "IMPLEMENTATION_CANCEL_REQUEST_OBSERVED", "CANCEL_REQUEST_OBSERVED"),
+            ([comment(13, reply(original, "BLOCKED")), comment(14, reply(original, "RESULT"))],
+             "IMPLEMENTATION_CONFLICT_OBSERVED", "CANCEL_REQUEST_OBSERVED"),
+        ):
+            comments = [comment(11, original), comment(12, cancel)] + tail
+            row, = observe(comments)[0]["codex"]
+            self.assertEqual(status, row["status"])
+            self.assertEqual(observation, row["cancellation_observation"])
+            self.assertFalse(row["can_authorize_execution"])
+            self.assertFalse(any(observe(comments, preview=False)[0].values()))
+
+    def test_mismatched_cancel_and_ack_are_not_accepted(self):
+        original = root()
+        cancel = cancellation(original)
+        for altered in (dict(cancel, recipient="claude-code"),
+                        dict(cancel, scope=dict(cancel["scope"], expected_head="b"*40)),
+                        dict(cancel, exchange_id="ex_wrong")):
+            row, = observe([comment(11, original), comment(12, altered)])[0]["codex"]
+            self.assertNotIn("cancellation_observation", row)
+        wrong_ack = dict(cancellation(original, ack=True, cancel=cancel), recipient="codex")
+        row, = observe([comment(11, original), comment(12, cancel), comment(13, wrong_ack)])[0]["codex"]
+        self.assertEqual("CANCEL_REQUEST_OBSERVED", row["cancellation_observation"])
+
+    def test_exact_source_cancellation_and_conflict_stop_before_head(self):
+        original = root()
+        cancel = cancellation(original)
+        cancel_ack = cancellation(original, ack=True, cancel=cancel)
+        for comments, code in (
+            ([comment(11, original), comment(12, cancel)], "IMPLEMENTATION_CANCELLATION_OBSERVED"),
+            ([comment(11, original), comment(12, cancel), comment(13, cancel_ack)], "IMPLEMENTATION_CANCELLATION_OBSERVED"),
+            ([comment(11, original), comment(12, cancel), comment(13, reply(original, "RESULT"))], "IMPLEMENTATION_CANCELLATION_OBSERVED"),
+            ([comment(11, original), comment(12, reply(original, "BLOCKED")), comment(13, reply(original, "RESULT"))], "IMPLEMENTATION_REPLY_CONFLICT"),
+            ([comment(11, original), comment(12, cancel), comment(13, reply(original, "BLOCKED")), comment(14, reply(original, "RESULT"))], "IMPLEMENTATION_CANCELLATION_OBSERVED"),
+        ):
+            with self.subTest(code=code, count=len(comments)):
+                fixture = ExactSourceBindingTests()
+                fixture.setUp()
+                fixture.comments = comments
+                with self.assertRaisesRegex(InvalidMessage, code):
+                    fixture.run_binding()
+                self.assertEqual(2, len(fixture.calls))
+
+    def test_nonowner_parent_cannot_be_accepted_by_choosing_nonowner_login(self):
+        original = root()
+        outsider = comment(11, original, 999)
+        outsider["user"]["login"] = "mallory"
+        with self.assertRaisesRegex(InvalidMessage, "PARENT_ACTOR_MISMATCH"):
+            make_reply(json.dumps([[outsider]]), repository=REPO, issue=ISSUE,
+                       parent_message_id=original["message_id"], kind="BLOCKED",
+                       response_text="Report only", expect_actor="mallory",
+                       parent_recipient="codex", reply_actor=OWNER)
+
+    def test_exact_predicate_each_condition_independent(self):
+        original = root()
+        self.assertTrue(is_exact_implementation_request(original))
+        for changed in (
+            dict(original, kind="QUESTION"),
+            dict(original, in_reply_to="msg_other"),
+            dict(original, recipient="chatgpt"),
+            dict(original, recipient="dev_agent"),
+            dict(original, intent="ANALYZE"),
+            dict(original, scope=dict(original["scope"], effect="READ_ONLY")),
+            dict(original, scope=dict(original["scope"], expected_head=None)),
+        ):
+            self.assertFalse(is_exact_implementation_request(changed))
