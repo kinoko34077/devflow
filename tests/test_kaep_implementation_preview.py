@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 import unittest
 
-from tools import agent_inbox
-from tools.kaep_mailbox_codec import FIXED_ACK, encode_comment
+from tools import agent_inbox, devflow_mcp_core
+from tools.kaep_mailbox_codec import FIXED_ACK, InvalidMessage, encode_comment, fingerprint
 from tools.kaep_request_sender import make_request
 from tools.kaep_reply_sender import make_reply
 
@@ -119,3 +119,114 @@ class ImplementationPreviewTests(unittest.TestCase):
         rows, _ = observe([comment(11, original), comment(12, blocked), comment(13, result)])
         self.assertEqual("IMPLEMENTATION_CONFLICT_OBSERVED", rows["codex"][0]["status"])
         self.assertFalse(rows["codex"][0]["can_authorize_execution"])
+
+
+class ExactSourceBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.original = root()
+        self.issue = {
+            "number": ISSUE, "state": "open",
+            "repository_url": "https://api.github.com/repos/" + REPO,
+            "html_url": f"https://github.com/{REPO}/issues/{ISSUE}",
+        }
+        self.comments = [comment(11, self.original)]
+        self.head = HEAD
+        self.calls = []
+        self.reader = devflow_mcp_core.GitHubReader(transport=self.transport)
+        self.binding = dict(repository=REPO, issue_number=ISSUE, recipient="codex",
+                            source_comment_id=11, source_message_id=self.original["message_id"],
+                            source_fingerprint=fingerprint(self.original), expected_head=HEAD)
+
+    def transport(self, url, headers):
+        self.calls.append(url)
+        base = "https://api.github.com/repos/" + REPO
+        if url == f"{base}/issues/{ISSUE}":
+            return self.issue
+        if url.startswith(f"{base}/issues/{ISSUE}/comments?"):
+            # Match the existing paginated reader, including its 501-comment bound.
+            from urllib.parse import parse_qs, urlsplit
+            query = parse_qs(urlsplit(url).query)
+            page, size = int(query["page"][0]), int(query["per_page"][0])
+            return self.comments[(page-1)*size:page*size]
+        if url == f"{base}/branches/main":
+            return {"name": "main", "commit": {"sha": self.head}}
+        raise AssertionError("unexpected read")
+
+    def run_binding(self, **changes):
+        return agent_inbox.observe_exact_implementation_source(
+            self.reader, **dict(self.binding, **changes))
+
+    def test_exact_source_reuses_real_reader_and_no_authority(self):
+        row = self.run_binding()
+        self.assertEqual(3, len(self.calls))
+        self.assertEqual(f"{REPO}#{ISSUE}", row["task_ref"])
+        self.assertEqual(HEAD, row["observed_head"])
+        self.assertEqual("MATCHED_AT_READ", row["head_freshness"])
+        self.assertEqual(fingerprint(self.original), row["source_fingerprint"])
+        self.assertTrue(row["read_only"])
+        self.assertFalse(row["can_authorize_execution"])
+        self.assertFalse(row["is_authoritative_assignment"])
+        self.assertNotIn("Offline fixture only", json.dumps(row))
+
+    def test_invalid_binding_before_any_read(self):
+        for changes in ({"repository": "other/repo"}, {"issue_number": True},
+                        {"recipient": "chatgpt"}, {"source_comment_id": 0},
+                        {"source_message_id": "bad"}, {"source_fingerprint": "x"},
+                        {"expected_head": None}):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_BINDING_INVALID"):
+                    self.run_binding(**changes)
+        self.assertEqual([], self.calls)
+
+    def test_closed_or_mismatched_issue_stops_before_comments(self):
+        self.issue["state"] = "closed"
+        with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_ISSUE_NOT_OPEN_OR_MISMATCH"):
+            self.run_binding()
+        self.assertEqual(1, len(self.calls))
+        self.issue["state"] = "open"
+        self.issue["repository_url"] = "https://api.github.com/repos/other/repo"
+        with self.assertRaises(devflow_mcp_core.DevflowMCPError):
+            self.run_binding()
+        self.assertEqual(2, len(self.calls))
+
+    def test_changed_original_or_wrong_locator_stops_before_head(self):
+        for changes, code in (
+            ({"source_comment_id": 12}, "IMPLEMENTATION_ORIGINAL_NOT_FOUND"),
+            ({"source_message_id": "msg_other"}, "IMPLEMENTATION_ORIGINAL_NOT_FOUND"),
+            ({"recipient": "claude-code"}, "IMPLEMENTATION_ORIGINAL_NOT_FOUND"),
+            ({"source_fingerprint": "b"*64}, "IMPLEMENTATION_ORIGINAL_CHANGED"),
+            ({"expected_head": "b"*40}, "IMPLEMENTATION_ORIGINAL_CHANGED"),
+        ):
+            with self.subTest(changes=changes):
+                self.calls.clear()
+                with self.assertRaisesRegex(InvalidMessage, code):
+                    self.run_binding(**changes)
+                self.assertEqual(2, len(self.calls))
+        self.comments = [comment(11, dict(self.original, payload={"text": "edited"}))]
+        with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_ORIGINAL_CHANGED"):
+            self.run_binding()
+
+    def test_untrusted_duplicate_truncated_or_broken_chain_refused(self):
+        ack = reply(self.original, "ACK")
+        for comments, code in (
+            ([comment(11, self.original, 999)], "IMPLEMENTATION_SOURCE_UNCERTAIN"),
+            ([comment(11, self.original), comment(11, self.original)], "IMPLEMENTATION_SOURCE_UNCERTAIN"),
+            ([comment(11, self.original), comment(12, dict(ack, in_reply_to="msg_missing"))],
+             "UNKNOWN_PARENT"),
+            ([{"id": n, "body": "ordinary", "user": {"login": OWNER, "id": 79015263}}
+              for n in range(1, 502)], "ISSUE_COMMENTS_LIMIT"),
+        ):
+            with self.subTest(code=code):
+                self.comments = comments
+                self.calls.clear()
+                with self.assertRaisesRegex(InvalidMessage, code):
+                    self.run_binding()
+                self.assertFalse(any(url.endswith("/branches/main") for url in self.calls))
+
+    def test_head_mismatch_and_unavailable_rejected(self):
+        self.head = "b"*40
+        with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_HEAD_CHANGED"):
+            self.run_binding()
+        self.head = None
+        with self.assertRaises(devflow_mcp_core.DevflowMCPError):
+            self.run_binding()
