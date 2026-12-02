@@ -1,10 +1,13 @@
+import io
 import json
+import urllib.request
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from scripts import project_sync
+from tests.test_github_http_boundary import FixtureHTTPS
 
 
 class ParseTests(unittest.TestCase):
@@ -1424,6 +1427,79 @@ class RetiredProjectProjectionTests(unittest.TestCase):
             core.GitHubReader(transport=forbidden).repository_identity_unavailable(self.repo,9876)
         with self.assertRaises(core.DevflowMCPError):
             reader.repository_identity_unavailable(self.repo,True)
+
+
+
+class ProjectSyncHTTPBoundaryTests(unittest.TestCase):
+    def test_native_redirects_are_not_followed_for_rest_or_graphql(self):
+        original_build = urllib.request.build_opener
+        headers = {"Authorization": "Bearer SYNTHETIC_ONLY"}
+        url = "https://api.github.com/graphql"
+        payload = {"query": "query { viewer { login } }"}
+        for kind, method in (("GraphQL", "POST"), ("REST", "GET"), ("REST", "POST"),
+                             ("REST", "PATCH"), ("REST", "DELETE")):
+            for status in (301, 302, 303, 307, 308):
+                for target in ("https://api.github.com/other", "https://synthetic.invalid/other"):
+                    with self.subTest(kind=kind, method=method, status=status, target=target):
+                        fixture = FixtureHTTPS(status, target)
+
+                        def build(*handlers):
+                            return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+                        body = payload if method in ("POST", "PATCH") else None
+                        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("legacy opener")), \
+                                mock.patch("urllib.request.build_opener", side_effect=build):
+                            with self.assertRaises(project_sync.APIError) as raised:
+                                if kind == "GraphQL":
+                                    project_sync._default_graphql_transport(url, headers, body)
+                                else:
+                                    project_sync._default_rest_transport(method, url, headers, body)
+                        self.assertNotIsInstance(raised.exception, project_sync.TransientAPIError)
+                        self.assertEqual(str(raised.exception), f"GitHub {kind} HTTP {status}: redirect rejected")
+                        encoded = None if body is None else json.dumps(body).encode("utf-8")
+                        self.assertEqual(fixture.calls, [(url, method, encoded, "Bearer SYNTHETIC_ONLY")])
+
+    def test_invalid_origin_rejected_before_send(self):
+        headers = {"Authorization": "Bearer SYNTHETIC_ONLY"}
+        for url in ("http://api.github.com/graphql", "https://synthetic.invalid/graphql",
+                    "https://api.github.com@synthetic.invalid/graphql",
+                    "https://api.github.com:444/graphql", "https://api.github.com/graphql#fragment"):
+            with self.subTest(url=url), mock.patch.object(project_sync, "open_no_redirect") as opener:
+                with self.assertRaisesRegex(project_sync.APIError, "^GitHub API destination rejected$"):
+                    project_sync._default_graphql_transport(url, headers, {})
+                with self.assertRaisesRegex(project_sync.APIError, "^GitHub API destination rejected$"):
+                    project_sync._default_rest_transport("GET", url, headers, None)
+                opener.assert_not_called()
+
+    def test_normal_json_headers_and_timeout_preserved(self):
+        url = "https://api.github.com/graphql"
+        headers = {"Authorization": "Bearer SYNTHETIC_ONLY"}
+        for kind in ("GraphQL", "REST"):
+            with self.subTest(kind=kind), mock.patch.object(
+                project_sync, "open_no_redirect", return_value=io.BytesIO(b'{"data":{}}')
+            ) as opener:
+                if kind == "GraphQL":
+                    result = project_sync._default_graphql_transport(url, headers, {"query": "query {}"})
+                else:
+                    result = project_sync._default_rest_transport("GET", url, headers, None)
+                self.assertEqual(result, {"data": {}})
+                request = opener.call_args.args[0]
+                self.assertEqual(request.full_url, url)
+                self.assertEqual(request.get_method(), "POST" if kind == "GraphQL" else "GET")
+                self.assertEqual(request.get_header("Authorization"), "Bearer SYNTHETIC_ONLY")
+                self.assertEqual(opener.call_args.kwargs, {"timeout": 30})
+
+    def test_graphql_transient_http_status_remains_distinct(self):
+        original_build = urllib.request.build_opener
+        fixture = FixtureHTTPS(503, "https://synthetic.invalid/other")
+
+        def build(*handlers):
+            return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+        with mock.patch("urllib.request.build_opener", side_effect=build):
+            with self.assertRaisesRegex(project_sync.TransientAPIError, "GitHub GraphQL HTTP 503"):
+                project_sync._default_graphql_transport("https://api.github.com/graphql", {}, {})
+        self.assertEqual(len(fixture.calls), 1)
 
 
 if __name__ == "__main__":
