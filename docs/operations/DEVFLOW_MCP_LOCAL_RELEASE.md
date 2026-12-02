@@ -51,6 +51,12 @@ A local read-only state file determines which *newly started* server is selected
 The marker contains no token. Corrupt or missing installed releases fail closed.
 When no marker exists, the original configured immutable script is launched.
 
+## Direct CLI and release integrity
+
+通常の実利用観測は登録済みMCPを使用し、CLIによる代替読取・実装・テストは既存の開発checkoutで行う。配布物ディレクトリを作業用checkoutとして使用しない。選択版固有のCLI挙動を証明する必要がある場合に限り、既存managerの完全性確認後、既存Pythonを `-B` 付きで起動して読み取り専用CLIを実行し、同じ版の完全性を再確認する。`-B` はPython起動時にbytecode生成を抑止する。通常のMCP launcherとmanagerは既に抑止済みであり、追加wrapper・環境設定・定期処理は不要。
+
+`__pycache__` や `.pyc` を完全性計算から除外しない。追加ファイルも配布物の変化であり、未知の差分を自動削除・再署名しない。既存managerが完全性不一致を拒否した場合は、正規の同SHAアーカイブと照合し、原因と差分が確定した場合だけ正規の復旧手順を選ぶ。保護された配布物の隔離・変更は対象限定の承認と競合防止を要し、既存marker・安全ゲートを維持する。復旧後は既存managerの検証と通常自動更新を利用する。
+
 ## Updater execution
 
 The standalone `tools/devflow_mcp_release_manager.py` is copied once beside

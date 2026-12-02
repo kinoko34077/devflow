@@ -65,7 +65,8 @@ class V2ActiveRecipientDocsTests(unittest.TestCase):
         )[1].split(
             "### Machine-first KAEP source discovery for any already-active agent (B6)", 1
         )[0]
-        for required in (CMD, "#503", "#789", "PARTIAL_UNKNOWN",
+        for required in (CMD.replace("python -m", "python -B -m", 1),
+                         "#503", "#789", "PARTIAL_UNKNOWN",
                          "exit code 2", "source_verified_roots",
                          "index_diagnostics", "current HEAD",
                          "not proof", "timer", "ACK/ANSWER"):

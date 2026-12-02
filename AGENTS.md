@@ -59,6 +59,8 @@ Apply the mandatory development order in Drive `03_Development_Specification_Pri
 
 ## 4. Work and KAEP retrieval: choose one route
 
+**Local release boundary.** Prefer the registered MCP for ordinary live observations and the existing development checkout for direct CLI fallback. Do not use the protected selected release as a working checkout. Only when a selected-version CLI observation is necessary, run the existing command with `python -B -m tools.…` from process startup, as specified in the [local release manual](docs/operations/DEVFLOW_MCP_LOCAL_RELEASE.md#direct-cli-and-release-integrity); do not add cache exclusions, rewrite the marker or weaken integrity checks.
+
 **Primary route.** With Devflow MCP, call `bootstrap_repository` before any managed-state answer/action. For an already-active agent requiring both work and messages use read-only `get_agent_workspace(repository, recipient, include_recent_kaep=True)`. Add `include_published_supply=True` only when the current decision needs published Control candidate evidence, not for ordinary recipient check-in; an omitted supply observation is not evidence of absence. Focused routes: `get_repository_work_view` or `get_agent_inbox`. For user-authorized targetless portfolio scope use `get_portfolio_projection` **to discover repositories, not assign tasks**. For linked goals use `get_issue_goal_context(repository, issue_number)`; projections/citations/unknowns confer no truth or permission. Do not rebuild goal inheritance.
 
 ### Codex Cloud with no exposed Devflow MCP tools
@@ -66,15 +68,15 @@ Apply the mandatory development order in Drive `03_Development_Specification_Pri
 For an incomplete result, `has_unknown_work=true` and the machine TASKs view remain observations. `PARTIAL_UNKNOWN` is not absence. Use the existing #503 pointer fallback. Do not start a model or infer absence of work.
 
 ```sh
-python -m tools.kaep_live_union_cli --recipient codex --response-format agent-api
+python -B -m tools.kaep_live_union_cli --recipient codex --response-format agent-api
 ```
 
 With existing devflow checkout and GitHub GET:
 ```sh
-python -m tools.devflow_read_cli bootstrap --repository kinoko34077/<repo>
-python -m tools.devflow_read_cli workspace --repository kinoko34077/<repo> --recipient codex --include-recent-kaep
+python -B -m tools.devflow_read_cli bootstrap --repository kinoko34077/<repo>
+python -B -m tools.devflow_read_cli workspace --repository kinoko34077/<repo> --recipient codex --include-recent-kaep
 ```
-Use `work-view`, `inbox` (`--work-status AWAITING_REVIEW`) or `issue-goal-context` for focused reads. Add `--include-published-supply` when published Control candidate evidence is needed. Missing registration ≠ core failure. If shared readers cannot work, inspect exact original Issue/parents and Control/#503. If an **already-running** Codex needs non-TASK messages while Inbox is `INCOMPLETE`/`has_unknown_work=true` (including filtered zero), use `python -m tools.kaep_live_union_cli --recipient codex --response-format agent-api`; it does **not** prove a complete Inbox, HEAD, delivery or authority. [MCP Manual](https://github.com/kinoko34077/devflow/blob/main/docs/operations/DEVFLOW_MCP.md).
+Use `work-view`, `inbox` (`--work-status AWAITING_REVIEW`) or `issue-goal-context` for focused reads. Add `--include-published-supply` when published Control candidate evidence is needed. Missing registration ≠ core failure. If shared readers cannot work, inspect exact original Issue/parents and Control/#503. If an **already-running** Codex needs non-TASK messages while Inbox is `INCOMPLETE`/`has_unknown_work=true` (including filtered zero), use `python -B -m tools.kaep_live_union_cli --recipient codex --response-format agent-api`; it does **not** prove a complete Inbox, HEAD, delivery or authority. [MCP Manual](https://github.com/kinoko34077/devflow/blob/main/docs/operations/DEVFLOW_MCP.md).
 
 ### KAEP Agent Inbox on an already-active Claude check-in
 
@@ -82,11 +84,11 @@ Use `work-view`, `inbox` (`--work-status AWAITING_REVIEW`) or `issue-goal-contex
 
 If that registered Workspace is unavailable, keep the already-accepted `get_agent_inbox` path and the existing checkout CLI, without creating credentials or installing/reconfiguring MCP:
 ```sh
-python -m tools.kaep_agent_inbox_cli --repository kinoko34077/devflow --recipient claude-code --work-status AWAITING_REVIEW --pending-only
+python -B -m tools.kaep_agent_inbox_cli --repository kinoko34077/devflow --recipient claude-code --work-status AWAITING_REVIEW --pending-only
 ```
 For an existing authenticated Devflow checkout exposing the shared Workspace CLI, the equivalent **optional** combined read is:
 ```sh
-python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient claude-code --include-recent-kaep
+python -B -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient claude-code --include-recent-kaep
 ```
 For the legacy filtered Inbox, follow `next_offset` with `--offset`; this TASK page offset is not B6 full-history pagination. `INCOMPLETE_OR_UNKNOWN`, `INCOMPLETE`, errors, partial/unavailable input and filtered zero **never prove none**: keep Control/#503, #531 and the independent #789 original-source dual reader below. A visible TASK or correctly addressed KAEP root is **not** a work assignment; re-read Issue, actor/recipient, authority and HEAD before ACK/ANSWER or any effectful operation. No new model, timers, automatic wake, MCP install/reconfiguration, fake ACKs or replay of completed #553 no-pointer test. Retain **uncapped idle doubling 5→10→20→40→80…**, resetting only for real new work; log actual invocation on owning Issue. Posted ACK/ANSWER is not evidence of unattended trigger identity. [Inbox spec](https://github.com/kinoko34077/devflow/blob/main/docs/spec/KAEP_AGENT_INBOX_V01.md) · [#531](https://github.com/kinoko34077/devflow/issues/531).
 
@@ -96,7 +98,7 @@ For this existing-recipient route, the result is not proof of live work, current
 
 The approved public successor [#789](https://github.com/kinoko34077/devflow/issues/789) coexists with malformed historical #503. Inbox misses some genuine non-TASK requests; default B6 union does **not** directly read #789 pointers. An **already-running `claude-code`** seeking those requests must use [MCP Manual's](https://github.com/kinoko34077/devflow/blob/main/docs/operations/DEVFLOW_MCP.md) original-Issue dual reader:
 ```sh
-python -m tools.kaep_discovery_reader --dual-shadow --expect-notice-actor kinoko34077 --expect-source-actor kinoko34077
+python -B -m tools.kaep_discovery_reader --dual-shadow --expect-notice-actor kinoko34077 --expect-source-actor kinoko34077
 ```
 It GETs #503 + #789 and strictly verifies KAEP v0.2 original sources. `PARTIAL_UNKNOWN` returns exit code 2 (the exact exit code 2 can still contain `source_verified_roots`); inspect `index_diagnostics`/`index_status`. Duplicate pointers require source verification before collapse. RC2, empty #789 or `BOUNDED_DUAL_INDEX_READ` **never proves absence/completeness**. Recheck original Issue, actor, addressed recipient, HEAD and owning Control before any authorized answer. No historical #726 replay, synthetic ACK/ANSWER, Claude wake or unsupported claim that Claude invoked #789. Owners [#771](https://github.com/kinoko34077/devflow/issues/771), [#680](https://github.com/kinoko34077/devflow/issues/680).
 
@@ -108,7 +110,7 @@ It GETs #503 + #789 and strictly verifies KAEP v0.2 original sources. `PARTIAL_U
 |---|---|
 | New request-time replies when MCP/CLI lacks coverage | `kaep_live_delta_view --repository kinoko34077/devflow --recipient <your-recipient> --expect-source-actor kinoko34077` (last 100 updated comments). `LIVE_WINDOW_READ` success only for bounded window; `PARTIAL_UNKNOWN` uncertain, `BLOCKED` failed; `has_unknown_work=true`, `absence_of_work_proven=false` always. |
 | Indexed old roots + recent original Issues/replies | `kaep_live_union_cli --recipient <recipient>`; pinned public index + updated comments, deduplication and strict original-source validation. `BOUNDED_UNION_READ` proves neither full pending work, HEAD, recipient pickup nor permission. |
-| New cross-repository requests when the source repository is unknown | For an already-active agent with user-authorized public-owner scope: `python -m tools.kaep_live_union_cli --recipient <recipient> --response-format agent-api --discover-public-repositories`. Recent public Search locators + verified owner/public repository identity + existing strict originals. Max 3 repos/40 Issues, always partial/unknown, no authority or model wake; scoped and explicit-repo routes unchanged. |
+| New cross-repository requests when the source repository is unknown | For an already-active agent with user-authorized public-owner scope: `python -B -m tools.kaep_live_union_cli --recipient <recipient> --response-format agent-api --discover-public-repositories`. Recent public Search locators + verified owner/public repository identity + existing strict originals. Max 3 repos/40 Issues, always partial/unknown, no authority or model wake; scoped and explicit-repo routes unchanged. |
 
 For specialized operations (public incremental markers and local cursor persistence, `--public-marker-discovery`, widening truncated windows with `--updated-pages`, same-run `--response-format agent-api` projection, or B5/B6 parity), read the corresponding RT5 / P2 / P3-A / B5 sections of the [canonical KAEP candidate/API spec](docs/spec/KAEP_AGENT_FIRST_API_V1.md) **before use**. Do not run them as additional routine check-in steps. Their bounds, failure conditions and non-authority remain binding.
 

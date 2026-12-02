@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -81,6 +82,33 @@ class StableLauncherTests(unittest.TestCase):
             p = launch.parameters
             self.assertEqual(subprocess.run([p.command, *p.args], env=p.env,
                                             capture_output=True, timeout=10).returncode, 0)
+
+        manager.require_integrity(
+            self.root, SHA_A, manager.read_marker(self.root)["tree_sha256"]
+        )
+
+    def test_direct_cli_bytecode_suppression_and_extra_cache_rejection(self):
+        candidate = self._release(SHA_A)
+        candidate.with_name("__init__.py").write_text("", encoding="utf-8")
+        candidate.with_name("marker.py").write_text("VALUE = 1\n", encoding="utf-8")
+        self._marker(SHA_A)
+        digest = manager.read_marker(self.root)["tree_sha256"]
+        # Ignore inherited Python environment in this isolated fixture so the
+        # contrast depends on -B, not the caller's bytecode settings.
+        root = candidate.parent.parent
+        for flags in (["-E", "-B"], ["-E"]):
+            p = subprocess.run(
+                [sys.executable, *flags, "-m", "tools.marker"],
+                cwd=root, capture_output=True, timeout=10,
+            )
+            self.assertEqual(p.returncode, 0)
+            if "-B" in flags:
+                manager.require_integrity(self.root, SHA_A, digest)
+        self.assertTrue(list(root.rglob("*.pyc")))
+        with self.assertRaisesRegex(manager.ReleaseError, "differ"):
+            manager.require_integrity(self.root, SHA_A, digest)
+        with self.assertRaisesRegex(ValueError, "contents changed"):
+            launcher.selected_script(str(self.legacy), root=self.root)
 
     def test_invalid_release_never_requests_token(self):
         self._release(SHA_A)
