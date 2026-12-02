@@ -35,10 +35,10 @@ from tools.kaep_mailbox_codec import (
     verify_reply_chain,
 )
 from tools.kaep_mailbox_support import matching_actor
+from tools.kaep_repository_validation import SEARCH_PAGE_SIZE
 
 MAX_REPOSITORIES = 3
 MAX_CANDIDATES = 40
-SEARCH_PAGE_SIZE = 100
 RECIPIENTS = RECIPIENT_ORDER
 URL = ISSUE_URL_PATTERN
 
