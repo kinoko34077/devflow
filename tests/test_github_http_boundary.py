@@ -17,7 +17,7 @@ class FixtureHTTPS(urllib.request.HTTPSHandler):
         self.calls = []
 
     def https_open(self, request):
-        self.calls.append((request.full_url, request.get_method(), request.data))
+        self.calls.append((request.full_url, request.get_method(), request.data, request.get_header("Authorization")))
         fields = email.message.Message()
         status = self.status if len(self.calls) == 1 else 200
         if 300 <= status < 400:
@@ -70,7 +70,8 @@ class GitHubHTTPBoundaryTests(unittest.TestCase):
                         def build(*handlers):
                             return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
 
-                        request = urllib.request.Request(start, data=data, method=method)
+                        request = urllib.request.Request(start, data=data, method=method,
+                                                         headers={"Authorization": "Bearer SYNTHETIC_ONLY"})
                         with patch("urllib.request.build_opener", side_effect=build):
                             if status == 200:
                                 with open_no_redirect(request, timeout=7) as response:
@@ -80,7 +81,7 @@ class GitHubHTTPBoundaryTests(unittest.TestCase):
                                     open_no_redirect(request, timeout=7)
                                 self.assertEqual(ctx.exception.code, status)
                                 ctx.exception.close()
-                        self.assertEqual(fixture.calls, [(start, method, data)])
+                        self.assertEqual(fixture.calls, [(start, method, data, "Bearer SYNTHETIC_ONLY")])
 
     def test_timeout_preserved(self):
         request = urllib.request.Request("https://api.github.com/fixture")
