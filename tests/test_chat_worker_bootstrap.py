@@ -165,6 +165,20 @@ class ContractPropertyTests(unittest.TestCase):
         self.assertEqual("EVIDENCE_INVALID", result["reason_code"])
         self.assertFalse(result["claim_required"])
 
+    def test_exact_target_does_not_substitute_role_or_action(self):
+        data = example("02-two-fresh-candidates-rank-order")
+        request = dict(data["request"], target_task_ref="kinoko34077/execution-coordinator#81")
+        for role, action in (("reviewer", "REVIEW"), ("recovery", "RECOVER"),
+                             ("implementer", "OTHER")):
+            with self.subTest(role=role, action=action):
+                evidence = copy.deepcopy(data["evidence"])
+                evidence["frontier"]["candidates"][0].update(role=role, action=action)
+                result = cwb.classify(request, evidence)
+                cwb.validate_result(result)
+                self.assertEqual("NO_CANDIDATES_PUBLISHED", result["reason_code"])
+                self.assertFalse(result["claim_required"])
+                self.assertIsNone(result["task_ref"])
+
     def test_exact_target_preserves_control_and_frontier_gates(self):
         data = example("02-two-fresh-candidates-rank-order")
         request = dict(data["request"], target_task_ref="kinoko34077/execution-coordinator#81")
@@ -444,6 +458,7 @@ class SchemaConsistencyTests(unittest.TestCase):
         schema = self.schema("request")
         self.assertEqual(sorted(cwb.REQUEST_FIELDS), sorted(schema["required"]))
         self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["properties"]) - set(schema["required"]), cwb.REQUEST_OPTIONAL_FIELDS)
         self.assertEqual(cwb.REQUEST_SCHEMA, schema["properties"]["schema_version"]["const"])
         self.assertEqual(list(cwb.WORKER_SYSTEMS), schema["properties"]["worker_system"]["enum"])
 
