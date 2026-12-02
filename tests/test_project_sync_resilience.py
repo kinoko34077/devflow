@@ -10,6 +10,11 @@ from scripts import project_sync
 
 
 class TransientRetryTests(unittest.TestCase):
+    def setUp(self):
+        legacy = mock.patch.object(project_sync.urllib.request, "urlopen", side_effect=AssertionError("legacy opener must not be used"))
+        legacy.start()
+        self.addCleanup(legacy.stop)
+
     def test_http_504_retries_read_and_then_succeeds(self):
         failure = urllib.error.HTTPError(
             "https://api.github.com/graphql", 504, "Gateway Timeout", {},
@@ -17,10 +22,10 @@ class TransientRetryTests(unittest.TestCase):
         )
         success = io.BytesIO(b'{"data":{"ok":true}}')
         with mock.patch.object(
-            project_sync.urllib.request, "urlopen", side_effect=[failure, success]
-        ) as urlopen, mock.patch.object(project_sync.time, "sleep") as sleep:
+            project_sync, "open_no_redirect", side_effect=[failure, success]
+        ) as opener, mock.patch.object(project_sync.time, "sleep") as sleep:
             self.assertEqual(project_sync.GitHubGraphQL("secret").query("query { viewer { login } }"), {"ok": True})
-        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(opener.call_count, 2)
         sleep.assert_called_once_with(project_sync.GRAPHQL_TRANSIENT_BACKOFF_SECONDS)
 
     def test_transient_fails_after_exactly_three_attempts(self):
@@ -56,10 +61,10 @@ class TransientRetryTests(unittest.TestCase):
             "https://api.github.com/graphql", 422, "Unprocessable", {},
             io.BytesIO(b"invalid text value"),
         )
-        with mock.patch.object(project_sync.urllib.request, "urlopen", side_effect=err) as urlopen:
+        with mock.patch.object(project_sync, "open_no_redirect", side_effect=err) as opener:
             with self.assertRaisesRegex(project_sync.APIError, "422"):
                 project_sync.GitHubGraphQL("secret").query("query { viewer { login } }")
-        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(opener.call_count, 1)
 
         calls = []
         def gql_errors(url, headers, payload):

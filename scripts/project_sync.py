@@ -20,6 +20,7 @@ try:
     from tools import devflow_mcp_core, github_issue_trust, workflow_contract, marker_json, project_sync_event_admission
     from tools.markdown_scalar import strip_scalar as _strip_scalar
     from tools.markdown_sections import iter_h2_sections
+    from tools.github_http_boundary import open_no_redirect, require_github_api_url
 except ImportError:  # direct script execution
     _TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
     if str(_TOOLS_DIR) not in sys.path:
@@ -31,6 +32,7 @@ except ImportError:  # direct script execution
     import project_sync_event_admission
     from markdown_scalar import strip_scalar as _strip_scalar
     from markdown_sections import iter_h2_sections
+    from github_http_boundary import open_no_redirect, require_github_api_url
 
 WORKFLOW_CONTRACT = workflow_contract.WORKFLOW_CONTRACT
 
@@ -807,13 +809,23 @@ def _graphql_retry_safe(document: str) -> bool:
     )
 
 
+def _validated_api_url(url: str) -> str:
+    try:
+        return require_github_api_url(url)
+    except ValueError:
+        raise APIError("GitHub API destination rejected") from None
+
+
 def _default_graphql_transport(url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    req = urllib.request.Request(_validated_api_url(url), data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_no_redirect(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            raise APIError(f"GitHub GraphQL HTTP {exc.code}: redirect rejected") from None
         body = exc.read().decode("utf-8", errors="replace")
         error_type = TransientAPIError if exc.code in {502, 503, 504} else APIError
         raise error_type(f"GitHub GraphQL HTTP {exc.code}: {body[:500]}") from None
@@ -826,12 +838,15 @@ def _default_graphql_transport(url: str, headers: dict[str, str], payload: dict[
 
 def _default_rest_transport(method: str, url: str, headers: dict[str, str], payload: dict[str, Any] | None) -> Any:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req = urllib.request.Request(_validated_api_url(url), data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_no_redirect(req, timeout=30) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            raise APIError(f"GitHub REST HTTP {exc.code}: redirect rejected") from None
         body = exc.read().decode("utf-8", errors="replace")
         raise APIError(f"GitHub REST HTTP {exc.code}: {body[:500]}") from None
     except urllib.error.URLError as exc:
