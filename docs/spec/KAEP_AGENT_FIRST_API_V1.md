@@ -74,10 +74,16 @@ python -m tools.kaep_live_union_cli --recipient chatgpt
 受入範囲の区別:
 - `BOUNDED_UNION_READ`: 今回和集合に含めた原典Issueでの検証が成立。**現在の全件網羅や未処理ゼロではない**。終了0。
 - `PARTIAL_UNKNOWN`: もとの索引がPARTIAL、コメント窓上限・原典不正/取得失敗・索引原典未照合等。終了2。
-- `BLOCKED`: index/REST自体または入力が読めない。終了2、機密情報は表示しない。
+- `BLOCKED`: invalid explicit input or a validation error that cannot be safely isolated; see the shared bounded degradation contract below. Exit 2.
 - `has_unknown_work=true`、`complete_source_universe=false`、`absence_of_work_proven=false`、`recipient_pickup_proven=false`、`can_authorize_execution=false` は常に維持。
 
 **残余:** キャッシュにも直近更新窓にもない正当な原典や他の管理対象リポジトリ、GitHub側のAPIレート制限、厳密な秒単位通知SLA、ブラウザ実機でのライブ動作、完全なHTTP Agent API、実際に新規REQUEST→ACK→ANSWERが発生した陽性実測、無人モデル起床はいずれも未達。#531 B5、#503と手動Control、F10 #681を維持。新たなHost、cron、公開権限、認証、費用を増やさない。
+
+## RT4/P2 - shared bounded degradation (2026-12-02)
+
+The remote Pages index is an optional locator input for the live union CLI and scoped Workspace. If unavailable or rejected, discard its entire scope and rows; use the existing trusted default devflow repository plus explicit scope, or the exact scoped Workspace repository, and the existing opt-in verified public-owner discovery. Do not manufacture an index timestamp or use untrusted rejected locators. Emit PARTIAL_UNKNOWN (exit 2), PUBLIC_INDEX_UNAVAILABLE, index_status=UNAVAILABLE and null snapshot metadata; the same-run agent view retains the warning. Explicit offline input remains strict.
+
+A repository recent-window transport failure (LIVE_GITHUB_READ_FAILED or LIVE_GITHUB_UNAVAILABLE) discards the entire failed window including any earlier page prefix. Its observation/page counts are absent, not zero. RECENT_WINDOW_SOURCE_UNAVAILABLE identifies that repository. Other windows and known locators still undergo the same strict original verification once. Invalid explicit inputs, invalid time/filter, malformed window or locator validation remain rejected; no invalid source is accepted. The standalone delta reader's strict failure contract is unchanged. This replaces the earlier whole-union BLOCKED behavior for these optional input failures only. All bounds, original-source verification, unknown coverage, permission and HEAD gates remain unchanged; no automatic execution or new cache/scheduler.
 
 ## RT4 追跡可能な候補Issue診断（限定公開メタデータ）
 
