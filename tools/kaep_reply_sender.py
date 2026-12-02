@@ -22,7 +22,7 @@ from tools.kaep_inbox_reader import (
 )
 from tools.kaep_mailbox_codec import (
     RECIPIENTS, fail, encode_comment, fingerprint,
-    IMPLEMENTATION_REPLY_KINDS, is_exact_implementation_request,
+    FIXED_ACK, IMPLEMENTATION_REPLY_KINDS, is_exact_implementation_request,
 )
 from tools.kaep_mailbox_support import (
     ACTOR, mailbox, mailbox_snapshot, matching_actor, post_and_verify,
@@ -32,7 +32,6 @@ from tools.kaep_mailbox_support import (
 KINDS = {"ACK", "ANSWER", "BLOCKED", "REVIEW_FEEDBACK"}
 PREVIEW_KINDS = KINDS | IMPLEMENTATION_REPLY_KINDS
 ROLES = RECIPIENTS
-FIXED_ACK = "Received the referenced KAEP message. This acknowledges receipt only; no task execution, provider run, or authorization is asserted."
 
 
 
