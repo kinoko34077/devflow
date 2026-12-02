@@ -1303,8 +1303,17 @@ class RetiredProjectProjectionTests(unittest.TestCase):
         self.assertEqual(project_sync.select_canonical_issues(
             [self.issue], {"retired-node": object()}, control_trust_service=self.service), [self.issue])
 
+    def test_unrelated_closed_nonterminal_bot_remains_outside_retirement_scope(self):
+        self.issue["body"] = self.issue["body"].replace("DEPRECATED", "ACTIVE").replace("\nDONE\n", "\nWORK_ORDER_READY\n")
+        self.assertFalse(self.trusted())
+        self.assertEqual(project_sync.select_canonical_issues(
+            [self.issue], {"retired-node": object()}, control_trust_service=self.service), [])
+        rest = mock.Mock()
+        rest.get_issue.return_value = self.issue
+        self.assertEqual(project_sync.select_target_issue(rest,314,self.service), [])
+        self.reader.list_issue_comments.assert_not_called()
+
     def test_retirement_receipt_denials(self):
-        import copy
         scenarios = (
             ("wrong_closer", lambda: self.issue.update(closed_by={"id": 123, "login": "intruder"})),
             ("wrong_reason", lambda: self.issue.update(state_reason="not_planned")),

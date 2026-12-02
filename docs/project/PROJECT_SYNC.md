@@ -174,8 +174,9 @@ If the canonical display changes, a new owner-authenticated receipt after
 re-verification is required. Older nonmatching receipts cannot authorize the
 new snapshot; duplicate matching receipts reject. Untrusted comments are not
 receipts. Targeted verification and full verification of already tracked
-closed bot Controls report missing/invalid evidence explicitly; untracked
-closed Controls are never added. Normal active provenance,
+terminal DONE / DEPRECATED closed bot Controls report missing/invalid
+evidence explicitly; unrelated closed nonterminal bot Controls retain their
+prior exclusion, and untracked retired Controls are never added. Normal active provenance,
 ordinary owner Issues, actor admission and Project field/label writer
 permissions are unchanged.
 

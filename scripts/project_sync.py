@@ -427,6 +427,13 @@ def _closed_bot_control(issue: dict[str, Any]) -> bool:
     )
 
 
+def _retired_control_candidate(issue: dict[str, Any]) -> bool:
+    if not _closed_bot_control(issue):
+        return False
+    sections = parse_sections(str(issue.get("body") or ""))
+    return sections.get("Work Status") == "DONE" and sections.get("Repository State") == "DEPRECATED"
+
+
 def retired_projection_receipt(issue: dict[str, Any], repository_id: int) -> dict[str, Any]:
     """Exact display-only attestation payload; producing it grants no authority."""
     number = issue.get("number")
@@ -567,7 +574,7 @@ def is_trusted_sync_issue(
     if repository is None or control_trust_service is None:
         return False
     if _closed_bot_control(issue):
-        return _trusted_retired_projection(issue, control_trust_service)
+        return _retired_control_candidate(issue) and _trusted_retired_projection(issue, control_trust_service)
     try:
         canonical = control_trust_service.get_repository_control(repository)
         candidate_number = int(issue.get("number") or 0)
@@ -596,7 +603,7 @@ def select_target_issue(
     if is_health_issue(issue):
         return []
     if not is_trusted_sync_issue(issue, control_trust_service=control_trust_service):
-        if _closed_bot_control(issue):
+        if _retired_control_candidate(issue):
             raise ConfigError("Retired Control projection evidence is not verified")
         return []
     return [issue]
@@ -1254,7 +1261,7 @@ def select_canonical_issues(
             issue,
             control_trust_service=control_trust_service,
         ):
-            if _closed_bot_control(issue):
+            if _retired_control_candidate(issue):
                 raise ConfigError(
                     f"Tracked closed bot Control #{issue.get('number')} has no verified retirement projection"
                 )
@@ -1284,7 +1291,7 @@ def sync_one_issue(
     item = snapshot.items_by_content_id.get(content_id)
     membership = compare_membership(item is not None, mode)
     mutations = 0
-    if _closed_bot_control(issue):
+    if _retired_control_candidate(issue):
         if item is None:
             raise ConfigError("Retired Control must already be tracked; no Project item is created")
         if item.content_id != content_id or item.number != issue.get("number") or item.repository != DEFAULT_REPOSITORY:
@@ -1407,7 +1414,7 @@ def process_issues(
             # retirement receipt gate. Never resolve a historical SHA against
             # a later repository with the same name.
             freshness = (
-                "UNKNOWN" if _closed_bot_control(issue)
+                "UNKNOWN" if _retired_control_candidate(issue)
                 else derive_audit_freshness(issue, freshness_resolver)
             )
             if freshness is not None:
