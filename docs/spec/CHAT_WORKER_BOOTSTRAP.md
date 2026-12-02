@@ -56,12 +56,13 @@ Publication and consumption remain separated by decision 3C. If attempt A publis
 
 ## 2. Request envelope (`chat-worker-bootstrap-request.v1`)
 
-The original v1 fields remain required. Additive optional fields are `accepted_work_classes` (#215) and `review_provenance` (#211). Unknown fields are rejected.
+The original v1 fields remain required. Additive optional fields are `accepted_work_classes` (#215) `review_provenance` (#211), and `target_task_ref` (#885, pure classification slice). Unknown fields are rejected.
 
 | Field | Type | Rule |
 | --- | --- | --- |
 | `schema_version` | const | `chat-worker-bootstrap-request.v1`; any other value gives `NEEDS_EVIDENCE` / `SCHEMA_UNSUPPORTED` |
 | `target_repository` | `owner/name` or `null` | from the user or the current working context; `null` means portfolio scope |
+| `target_task_ref` | optional `owner/name#N` | explicit implementation target only; requires the exact same non-null `target_repository`, never inferred from prose |
 | `work_intent` | string ≤ 500 or `null` | the user's broad instruction, recorded for audit only; **never selects, ranks or filters work** |
 | `accepted_work_classes` | optional non-empty closed array | explicit structured constraint over Stage-1 work classes; absent means unconstrained legacy selection |
 | `review_provenance` | optional `{system, model}` | direct Review Provenance v2 reviewer signature for eligibility checks; never inferred from provider identity and ignored unless an explicit different-reviewer candidate needs it |
@@ -144,6 +145,8 @@ The classifier then applies the **first matching rule**:
 | 12 | deterministic selection (section 5.4) | `RECOVERY_WORK` / `REVIEW_WORK` / `CLAIM_AND_WORK` |
 
 A later rule never overrides an earlier integrity or safety rule.
+
+When `target_task_ref` is present, validate the complete candidate evidence and unique (task, role) identities before restricting the existing frontier to that exact task, `implementer` role and `IMPLEMENT` action. An absent target returns `NO_CANDIDATES_PUBLISHED` for the requested scope (not the entire repository). An ineligible target retains existing hard-filter dispositions; never substitute another candidate, role, portfolio or maintenance task. The normal classification remains unchanged when the field is omitted. This is a pure selection constraint only: it grants no execution authority, does not bind live HEAD or acquire Claim, and is not yet connected to a live pickup or KAEP implementation transport. A future effectful caller must preserve this explicit constraint, independently validate original authorization, exact HEAD and candidate freshness before any mutation (including expiry), and use the existing serialized Claim/ACK with no fallback.
 
 Portfolio scope (`target_repository = null`) is defined by `PORTFOLIO_PICKUP_V2.md` under #208. Repository-scoped behavior remains v1-compatible. `PORTFOLIO_ENUMERATION_UNAVAILABLE` is retained as a legacy typed code for older implementations but is not the accepted #208 portfolio outcome.
 
