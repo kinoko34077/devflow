@@ -31,6 +31,10 @@
         }
       ]
     },
+    "target_task_ref": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*$"
+    },
     "work_intent": {
       "anyOf": [
         {
