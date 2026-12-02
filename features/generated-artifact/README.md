@@ -15,7 +15,7 @@ output is `NOT_APPLICABLE/NO_GENERATED_OUTPUT`; effectful writes still require
 the reviewed, exact-recipe caller and per-repository Human/security gates.
 Existing repository adoption remains the separate finite rollout in #386.
 
-## devflow#1050 bounded E2E ? historical acceptance
+## devflow#1050 bounded E2E - historical acceptance
 
 The accepted fixed-recipe Bootstrap test (#1050) proved real writeback,
 same-receipt replay, stale-head refusal and forward-only recovery. Its

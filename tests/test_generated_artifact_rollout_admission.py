@@ -29,18 +29,19 @@ def env(**changes):
 class FakeGitHubReader:
     repository = REPO
 
-    def __init__(self, *, run=None, workflow=None, caller=None):
+    def __init__(self, *, run=None, workflow=None, caller=None, caller_path=auth.CALLER_PATH):
         self.calls = []
+        self.caller_path = caller_path
         self.run = {
             "id": 501, "run_attempt": 1, "event": "workflow_dispatch",
             "status": "in_progress", "head_sha": CALLER_SHA,
-            "head_branch": "main", "path": auth.CALLER_PATH,
+            "head_branch": "main", "path": self.caller_path,
             "actor": {"id": 79015263, "login": "kinoko34077"},
             "triggering_actor": {"id": 79015263, "login": "kinoko34077"},
             "repository": {"full_name": REPO}, "workflow_id": 89,
         }
         self.run.update(run or {})
-        self.workflow = {"id": 89, "path": auth.CALLER_PATH}
+        self.workflow = {"id": 89, "path": self.caller_path}
         self.workflow.update(workflow or {})
         canonical = auth.exact_caller_text(TEMPLATE, SHA)
         self.caller = canonical if caller is None else caller
@@ -51,9 +52,9 @@ class FakeGitHubReader:
             return self.run
         if path.startswith("/actions/workflows/"):
             return self.workflow
-        if path == f"/contents/{auth.CALLER_PATH}?ref={CALLER_SHA}":
+        if path == f"/contents/{self.caller_path}?ref={CALLER_SHA}":
             return {
-                "type": "file", "path": auth.CALLER_PATH,
+                "type": "file", "path": self.caller_path,
                 "encoding": "base64",
                 "content": base64.b64encode(self.caller.encode("utf-8")).decode("ascii"),
             }
@@ -123,6 +124,54 @@ class TrustedCallerAndApiAdmissionTests(unittest.TestCase):
         self.assertEqual(result["status"], "AUTHENTICATED_READ_ONLY")
         self.assertEqual(result["admission"]["recipe_id"], recipe_id)
         self.assertFalse(result["writer_authorized"])
+
+    def test_custom_caller_path_is_used_for_all_independent_admission_reads(self):
+        repository = "kinoko34077/synthetic-unit-fixture"
+        recipe_id = "synthetic-unit-v1"
+        caller_path = ".github/workflows/custom-caller.yml"
+        branch = "artifact/writeback-synthetic/pilot-1"
+        template = auth.STANDARD_TEMPLATE.read_text(encoding="utf-8")
+        recipe = replace(
+            rollout._IDS, repository=repository, recipe_id=recipe_id,
+            branch_prefix="artifact/writeback-synthetic/", caller_path=caller_path,
+        )
+        environment = env(
+            GITHUB_REPOSITORY=repository,
+            GITHUB_WORKFLOW_REF=f"{repository}/{caller_path}@refs/heads/main",
+        )
+
+        def reader(**kwargs):
+            api = FakeGitHubReader(
+                caller_path=caller_path,
+                caller=auth.exact_caller_text(template, SHA), **kwargs,
+            )
+            api.repository = repository
+            api.run["repository"] = {"full_name": repository}
+            return api
+
+        def attest(api):
+            return auth.attest_authenticated_readonly(
+                api, environment, repository=repository, recipe_id=recipe_id,
+                target_branch=branch, expected_head=SHA, source_head=SHA,
+                devflow_sha=SHA, devflow_checkout_sha=SHA,
+            )
+
+        with patch.object(rollout, "_RECIPES", (*rollout._RECIPES, recipe)):
+            api = reader()
+            result = attest(api)
+            self.assertEqual(result["status"], "AUTHENTICATED_READ_ONLY")
+            self.assertFalse(result["writer_authorized"])
+            self.assertEqual(result["admission"]["recipe_id"], recipe_id)
+            self.assertEqual(api.calls, [
+                "/actions/runs/501", "/actions/workflows/89",
+                f"/contents/{caller_path}?ref={CALLER_SHA}",
+            ])
+            for mismatched in (
+                reader(run={"path": auth.CALLER_PATH}),
+                reader(workflow={"path": auth.CALLER_PATH}),
+            ):
+                with self.subTest(calls=mismatched.calls), self.assertRaises(ArtifactRejected):
+                    attest(mismatched)
 
     def test_shared_workflow_allows_only_fixed_recipe_branch_shapes_before_admission(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/generated-artifact-rollout.yml").read_text(encoding="utf-8")
