@@ -545,6 +545,28 @@ class GitHubReader:
             raise DevflowMCPError("Invalid Actions jobs response.")
         return result
 
+    def repository_identity_unavailable(self, repository: str, repository_id: int) -> bool:
+        """Observe name AND historical numeric identity as HTTP 404.
+
+        Visibility and deletion cannot be distinguished by 404 alone. This
+        read is not a deletion receipt or an authorization decision.
+        """
+        if type(repository_id) is not int or repository_id <= 0:
+            raise DevflowMCPError("Invalid historical repository ID.")
+        urls = (
+            self._repository_url(repository, "").rstrip("/"),
+            f"{self._api_base}/repositories/{repository_id}",
+        )
+        for url in urls:
+            try:
+                self._read(url)
+            except DevflowMCPError as exc:
+                if exc.reason_code == "GITHUB_HTTP_404":
+                    continue
+                raise
+            return False
+        return True
+
     def get_file(self, repository: str, path: str) -> dict[str, Any] | None:
         if not isinstance(path, str) or not path.strip():
             raise DevflowMCPError("Repository file path is required.")
@@ -837,26 +859,32 @@ class DevflowService:
             if target_provenance != expected_provenance:
                 return False
 
-            comments = self.reader.list_issue_comments(self.devflow_repository, request_number)
-            states: list[tuple[str, bool]] = []
-            done_comments: list[dict[str, str]] = []
-            for comment in comments:
-                fields = _comment_fields(comment.get("body")) if isinstance(comment, dict) else {}
-                state = fields.get("Repository-Bootstrap-State")
-                if state:
-                    states.append((state, _is_bootstrap_executor_comment(comment)))
-                if state == "DONE" and _is_bootstrap_executor_comment(comment):
-                    done_comments.append(fields)
-            if not states or states[-1] != ("DONE", True):
-                return False
-            expected_repository_url = f"https://github.com/{target_repository}"
-            return any(
-                fields.get("Repository") == expected_repository_url
-                and fields.get("Repository-Control") == expected_control_url
-                for fields in done_comments
-            )
+            return self.has_bootstrap_completion_binding(request_number, target_repository, expected_control_url)
         except (BootstrapError, DevflowMCPError, KeyError, TypeError, ValueError):
             return False
+
+    def has_bootstrap_completion_binding(
+        self, request_number: int, target_repository: str, expected_control_url: str,
+    ) -> bool:
+        """Historical DONE receipt binding only, not live Control authority."""
+        comments = self.reader.list_issue_comments(self.devflow_repository, request_number)
+        states: list[tuple[str, bool]] = []
+        done_comments: list[dict[str, str]] = []
+        for comment in comments:
+            fields = _comment_fields(comment.get("body")) if isinstance(comment, dict) else {}
+            state = fields.get("Repository-Bootstrap-State")
+            if state:
+                states.append((state, _is_bootstrap_executor_comment(comment)))
+            if state == "DONE" and _is_bootstrap_executor_comment(comment):
+                done_comments.append(fields)
+        if not states or states[-1] != ("DONE", True):
+            return False
+        expected_repository_url = f"https://github.com/{target_repository}"
+        return any(
+            fields.get("Repository") == expected_repository_url
+            and fields.get("Repository-Control") == expected_control_url
+            for fields in done_comments
+        )
 
     def _is_accepted_control(self, issue: dict[str, Any], target_repository: str) -> bool:
         if is_trusted_control_author(issue):
