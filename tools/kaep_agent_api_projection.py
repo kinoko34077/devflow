@@ -13,7 +13,7 @@ from tools.kaep_mailbox_codec import (
     InvalidMessage, MESSAGE_ID, REASON_CODE, RECIPIENTS, fail,
 )
 from tools.kaep_link_validation import owner_comment_url, owner_issue_url
-from tools.kaep_repository_validation import REPOSITORY
+from tools.kaep_repository_validation import REPOSITORY, valid_owner_repository_offset
 
 SCHEMA = "kaep.agent-current-view.v0.1"
 UNION_SCHEMA = "kaep.live-union-check.v0.1"
@@ -176,7 +176,22 @@ def project_agent_view(union: dict[str, Any], *, now: datetime | None = None,
             "repository": w["repository"], "reason_code": w["reason_code"]})
 
     source_status = union["status"]
+    continuation = {}
+    continuation_fields = ("owner_repository_offset", "owner_repository_next_offset",
+                           "owner_repository_batch_snapshot_stable")
+    if any(key in union for key in continuation_fields):
+        offset, next_offset, stable = (union.get(key) for key in continuation_fields)
+        if (not all(key in union for key in continuation_fields)
+                or source_status != "PARTIAL_UNKNOWN"
+                or not valid_owner_repository_offset(offset)
+                or stable is not False
+                or (next_offset is not None and (
+                    not valid_owner_repository_offset(next_offset)
+                    or next_offset <= offset))):
+            fail("AGENT_API_INVALID_OWNER_REPOSITORY_OFFSET")
+        continuation = dict(zip(continuation_fields, (offset, next_offset, stable)))
     return {
+        **continuation,
         "schema_version": SCHEMA,
         "kind": "SAME_RUN_STRICT_SOURCE_OBSERVATION_NOT_HOSTED",
         "status": source_status,

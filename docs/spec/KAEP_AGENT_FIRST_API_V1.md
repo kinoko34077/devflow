@@ -278,3 +278,9 @@ python -m tools.kaep_live_union_cli --recipient codex --response-format agent-ap
 GitHubの公開owner・open Issue・KAEPマーカー検索を更新順で1ページ取得する。検索結果は未信頼の位置候補に過ぎない。既存indexのリポジトリ範囲を維持し、最大3リポジトリの残り枠だけを追加する。追加先は既存の公開owner数値ID・公開可視性の検証に合格した場合のみ参照する。検索候補、既存index、直近コメント候補を既存unionに統合し、最大40原典を同じ厳格な検証器で読み取る。超過時は新着検索・直近コメント候補を優先し、未読件数と部分性を保持する。新規データベース、全履歴走査、別のKAEPデコーダは設けない。
 
 検索は網羅的・原子的ではない。常にPARTIAL_UNKNOWN・非権限状態を保持し、検索障害や未検証の追加repoは既存範囲を消さず警告する。既存の個別指定、Workspace scoped、過去report、marker scan、offsetとは混用しない。従来のCLI既定は不変。原典のactor・recipient・reply chainを厳格に再検証し、現HEAD・作業権限は別検証。公開ownerの発見許可は非公開原典の公開、Claim、モデル起動やスケジュール変更を許可しない。#680が本機構のOwner。
+
+### 公開owner検索の有限repo継続（2026-12-02）
+
+通常の新着優先は維持する。一定の候補集合で同じrepoだけを反復選択しないため、既存CLIに `--owner-repository-offset 0` を明示指定できる。公開owner検索の追加候補repoを名前順に並べ、基準repoを保持したまま既存の3repo枠の残りだけを試行する。次回は出力の `owner_repository_next_offset` を同じ引数へ渡す。nullは当該観測で次の位置がないことのみを示す。
+
+repoの位置と原典Issueの位置（`--source-offset`）は別物。取得失敗した追加repoは従来通り原典を読まず警告する。位置は試行した候補数で進め、未検証repo名を継続情報へ出さない。検索失敗・枠不足・候補超過・原典不明は全網羅を意味しない。検索結果の所属repo集合が変わる場合は位置がずれ得るため、`owner_repository_batch_snapshot_stable=false` とし、必要時は0から再確認する。同じ候補集合なら検索の更新順が変化しても選択順は一定。全Issueの網羅、未返信ゼロ、現在HEAD、実行権限は保証しない。既存の検索1ページ・3repo・40原典上限・厳格原典検証、既定経路、別宛先やprivate境界、手動fallbackは維持する。専用state-file・予約・常駐処理は追加しない。継続呼出の起動は呼出元の責務。
