@@ -2637,27 +2637,31 @@ class DevflowService:
         }
 
 
+def load_coordinator_state(
+    reader: GitHubReader, *, require_persisted_snapshot: bool = False,
+) -> Any:
+    # Reuse the accepted package's identity-bound GET path. Import lazily so
+    # unrelated Devflow readers remain usable without the optional package.
+    from execution_coordinator.github_state import GitHubStateStore
+    from execution_coordinator.query import get_state_result
+
+    store = GitHubStateStore(
+        token=reader._token,
+        repository=COORDINATOR_STATE_REPOSITORY,
+        issue_number=COORDINATOR_STATE_ISSUE,
+        api_base_url=reader._api_base,
+    )
+    if require_persisted_snapshot:
+        return get_state_result(store, require_persisted_snapshot=True)
+    return get_state_result(store)
+
+
 def default_service() -> DevflowService:
     repository = os.environ.get("DEVFLOW_REPOSITORY", DEVFLOW_REPOSITORY).strip() or DEVFLOW_REPOSITORY
     reader = GitHubReader.from_env()
 
-    def load_coordinator_state() -> Any:
-        # Reuse the accepted package's identity-bound GET path. Import lazily so
-        # unrelated Devflow readers remain usable if the optional MCP runtime
-        # dependencies have not been installed in a local checkout.
-        from execution_coordinator.github_state import GitHubStateStore
-        from execution_coordinator.query import get_state_result
-
-        store = GitHubStateStore(
-            token=reader._token,
-            repository=COORDINATOR_STATE_REPOSITORY,
-            issue_number=COORDINATOR_STATE_ISSUE,
-            api_base_url=reader._api_base,
-        )
-        return get_state_result(store)
-
     return DevflowService(
         reader,
         devflow_repository=repository,
-        coordinator_state_loader=load_coordinator_state,
+        coordinator_state_loader=lambda: load_coordinator_state(reader),
     )
