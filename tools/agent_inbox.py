@@ -338,10 +338,9 @@ def _project_parsed_messages_for_recipients(
     return out_by_recipient, warnings
 
 
-def read_exact_implementation_issue(
-    reader: Any, *, repository: str, issue_number: int,
-) -> None:
-    """Require the open canonical Issue identity, including repository spelling."""
+def _read_exact_implementation_issue(
+    reader: Any, *, repository: str, issue_number: int, require_open: bool,
+) -> dict[str, Any]:
     if (type(repository) is not str or not REPOSITORY.fullmatch(repository)
             or type(issue_number) is not int or issue_number < 1):
         raise InvalidMessage("IMPLEMENTATION_BINDING_INVALID")
@@ -349,20 +348,27 @@ def read_exact_implementation_issue(
     if (type(issue) is not dict or type(issue.get("number")) is not int
             or issue["number"] != issue_number or "pull_request" in issue
             or issue.get("html_url") != f"https://github.com/{repository}/issues/{issue_number}"
-            or issue.get("state") != "open"):
+            or issue.get("state") not in ("open", "closed")
+            or (require_open and issue["state"] != "open")):
         raise InvalidMessage("IMPLEMENTATION_ISSUE_NOT_OPEN_OR_MISMATCH")
+    return issue
 
 
-def observe_exact_implementation_source(
+def read_exact_implementation_issue(
+    reader: Any, *, repository: str, issue_number: int,
+) -> None:
+    """Require the open canonical Issue identity, including repository spelling."""
+    _read_exact_implementation_issue(
+        reader, repository=repository, issue_number=issue_number, require_open=True,
+    )
+
+
+def _observe_exact_implementation_original(
     reader: Any, *, repository: str, issue_number: int, recipient: str,
     source_comment_id: int, source_message_id: str, source_fingerprint: str,
     expected_head: str,
-) -> dict[str, Any]:
-    """Re-read one exact original with the existing GET-only GitHubReader.
-
-    Internal preparation only. No caller/worker authentication, TASK eligibility,
-    Claim, atomic HEAD fence or execution authorization is inferred.
-    """
+    require_open: bool,
+) -> tuple[dict[str, Any], str]:
     if (
         type(repository) is not str or not REPOSITORY.fullmatch(repository)
         or type(issue_number) is not int or issue_number < 1
@@ -374,7 +380,10 @@ def observe_exact_implementation_source(
         or type(expected_head) is not str or not re.fullmatch(r"[0-9a-f]{40}", expected_head)
     ):
         raise InvalidMessage("IMPLEMENTATION_BINDING_INVALID")
-    read_exact_implementation_issue(reader, repository=repository, issue_number=issue_number)
+    issue = _read_exact_implementation_issue(
+        reader, repository=repository, issue_number=issue_number,
+        require_open=require_open,
+    )
     comments = reader.list_issue_comments(
         repository, issue_number, max_comments=MAX_ISSUE_COMMENTS)
     grouped, _ = _issue_messages_for_recipients(
@@ -394,6 +403,55 @@ def observe_exact_implementation_source(
     if (row["expected_head"] != expected_head
             or row["source_fingerprint"] != source_fingerprint):
         raise InvalidMessage("IMPLEMENTATION_ORIGINAL_CHANGED")
+    return row, issue["state"]
+
+
+def observe_exact_implementation_history(
+    reader: Any, *, repository: str, issue_number: int, recipient: str,
+    source_comment_id: int, source_message_id: str, source_fingerprint: str,
+    expected_head: str,
+) -> dict[str, Any]:
+    """Identify a generation-bound original without re-admitting it to execution.
+
+    Closed Issues and terminal/cancellation observations remain historical
+    evidence. No current HEAD read, request body, assignment or mutation.
+    """
+    row, issue_state = _observe_exact_implementation_original(
+        reader, repository=repository, issue_number=issue_number, recipient=recipient,
+        source_comment_id=source_comment_id, source_message_id=source_message_id,
+        source_fingerprint=source_fingerprint, expected_head=expected_head,
+        require_open=False,
+    )
+    generation = row.get("expected_previous_generation")
+    if type(generation) is not int or generation < 0:
+        raise InvalidMessage("IMPLEMENTATION_ORIGINAL_NOT_GENERATION_BOUND")
+    return {
+        **row,
+        "task_ref": f"{repository}#{issue_number}",
+        "issue_state_at_read": issue_state,
+        "head_freshness": "NOT_REVALIDATED",
+        "history_only": True,
+        "read_only": True,
+        "is_authoritative_assignment": False,
+    }
+
+
+def observe_exact_implementation_source(
+    reader: Any, *, repository: str, issue_number: int, recipient: str,
+    source_comment_id: int, source_message_id: str, source_fingerprint: str,
+    expected_head: str,
+) -> dict[str, Any]:
+    """Re-read one exact original with the existing GET-only GitHubReader.
+
+    Internal preparation only. No caller/worker authentication, TASK eligibility,
+    Claim, atomic HEAD fence or execution authorization is inferred.
+    """
+    row, _ = _observe_exact_implementation_original(
+        reader, repository=repository, issue_number=issue_number, recipient=recipient,
+        source_comment_id=source_comment_id, source_message_id=source_message_id,
+        source_fingerprint=source_fingerprint, expected_head=expected_head,
+        require_open=True,
+    )
     if "cancellation_observation" in row:
         raise InvalidMessage("IMPLEMENTATION_CANCELLATION_OBSERVED")
     if row["status"] == "IMPLEMENTATION_CONFLICT_OBSERVED":

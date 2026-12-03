@@ -191,6 +191,94 @@ class ExactSourceBindingTests(unittest.TestCase):
         return agent_inbox.observe_exact_implementation_source(
             self.reader, **dict(self.binding, **changes))
 
+    def use_generation_bound_original(self):
+        self.original = GenerationBoundOriginalTests().original("kaep.impl.g7.fixture")
+        self.comments = [comment(11, self.original)]
+        self.binding.update(source_message_id=self.original["message_id"],
+                            source_fingerprint=fingerprint(self.original))
+
+    def run_history(self, **changes):
+        return agent_inbox.observe_exact_implementation_history(
+            self.reader, **dict(self.binding, **changes))
+
+    def test_history_preserves_original_generation_without_current_head(self):
+        self.use_generation_bound_original()
+        for state in ("open", "closed"):
+            for head in (HEAD, "b" * 40, None):
+                with self.subTest(state=state, head=head):
+                    self.calls.clear()
+                    self.issue["state"], self.head = state, head
+                    row = self.run_history()
+                    self.assertEqual(2, len(self.calls))
+                    self.assertFalse(any(url.endswith("/branches/main") for url in self.calls))
+                    self.assertEqual(7, row["expected_previous_generation"])
+                    self.assertEqual(state, row["issue_state_at_read"])
+                    self.assertEqual(HEAD, row["expected_head"])
+                    self.assertEqual("NOT_REVALIDATED", row["head_freshness"])
+                    self.assertNotIn("observed_head", row)
+                    self.assertTrue(row["history_only"])
+                    self.assertTrue(row["read_only"])
+                    self.assertFalse(row["can_authorize_execution"])
+                    self.assertFalse(row["is_authoritative_assignment"])
+                    self.assertNotIn("Fixture", json.dumps(row))
+        self.issue["state"] = "closed"
+        with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_ISSUE_NOT_OPEN_OR_MISMATCH"):
+            self.run_binding()
+
+    def test_history_retains_cancel_terminal_and_conflict_observations(self):
+        self.use_generation_bound_original()
+        original = self.original
+        cancel = cancellation(original)
+        for replies, status in (
+            ([reply(original, "ACK")], "IMPLEMENTATION_ACK_OBSERVED"),
+            ([reply(original, "RESULT")], "IMPLEMENTATION_RESULT_OBSERVED"),
+            ([reply(original, "BLOCKED")], "IMPLEMENTATION_BLOCKED_OBSERVED"),
+            ([cancel], "IMPLEMENTATION_CANCEL_REQUEST_OBSERVED"),
+            ([cancel, cancellation(original, ack=True, cancel=cancel)],
+             "IMPLEMENTATION_CANCEL_ACK_OBSERVED"),
+            ([reply(original, "BLOCKED"), reply(original, "RESULT")],
+             "IMPLEMENTATION_CONFLICT_OBSERVED"),
+        ):
+            with self.subTest(status=status):
+                self.calls.clear()
+                self.comments = [comment(11, original)] + [
+                    comment(12 + i, message) for i, message in enumerate(replies)]
+                row = self.run_history()
+                self.assertEqual(status, row["status"])
+                self.assertEqual(7, row["expected_previous_generation"])
+                self.assertEqual(2, len(self.calls))
+                self.assertFalse(row["can_authorize_execution"])
+
+    def test_history_refuses_legacy_original_and_identity_mismatch(self):
+        with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_ORIGINAL_NOT_GENERATION_BOUND"):
+            self.run_history()
+        self.use_generation_bound_original()
+        for changes, code in (
+            ({"source_comment_id": 12}, "IMPLEMENTATION_ORIGINAL_NOT_FOUND"),
+            ({"source_message_id": "msg_other"}, "IMPLEMENTATION_ORIGINAL_NOT_FOUND"),
+            ({"source_fingerprint": "b" * 64}, "IMPLEMENTATION_ORIGINAL_CHANGED"),
+            ({"expected_head": "b" * 40}, "IMPLEMENTATION_ORIGINAL_CHANGED"),
+            ({"issue_number": True}, "IMPLEMENTATION_BINDING_INVALID"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(InvalidMessage, code):
+                self.run_history(**changes)
+        for comments in (
+            [],
+            [comment(11, self.original, 999)],
+            [comment(11, self.original), comment(11, self.original)],
+            [comment(11, dict(self.original, payload={"text": "edited"}))],
+            [{"id": n, "body": "ordinary", "user": {"login": OWNER, "id": 79015263}}
+             for n in range(1, 502)],
+        ):
+            self.comments = comments
+            with self.subTest(count=len(comments)), self.assertRaises(InvalidMessage):
+                self.run_history()
+        self.assertFalse(any(url.endswith("/branches/main") for url in self.calls))
+        self.comments = [comment(11, self.original)]
+        self.issue["state"] = "unknown"
+        with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_ISSUE_NOT_OPEN_OR_MISMATCH"):
+            self.run_history()
+
     def test_exact_source_reuses_real_reader_and_no_authority(self):
         row = self.run_binding()
         self.assertEqual(3, len(self.calls))
