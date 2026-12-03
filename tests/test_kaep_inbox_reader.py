@@ -48,6 +48,21 @@ def pages(*groups):
     return json.dumps(list(groups), ensure_ascii=False)
 
 
+def http_page(rows, *, link=None, body=None, status=200, extra_headers=()):
+    headers = [f"HTTP/2.0 {status} OK", "Content-Type: application/json"]
+    if link is not None:
+        headers.append("Link: " + link)
+    headers.extend(extra_headers)
+    if body is None:
+        body = json.dumps(rows, ensure_ascii=False).encode("utf-8")
+    raw = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body
+    return subprocess.CompletedProcess([], 0, stdout=raw, stderr=b"")
+
+
+NEXT = '<https://api.github.com/repos/kinoko34077/devflow/issues/503/comments?per_page=100&page=2>; rel="next"'
+PREV = '<https://api.github.com/repos/kinoko34077/devflow/issues/503/comments?per_page=100&page=1>; rel="prev"'
+
+
 class ReadOnlyInboxTests(unittest.TestCase):
     def test_recipient_set_uses_codec_owner(self):
         sentinel = object()
@@ -218,17 +233,51 @@ class ReadOnlyInboxTests(unittest.TestCase):
 
     @patch("tools.kaep_inbox_reader.subprocess.run")
     def test_gh_read_uses_only_get_and_pagination(self, run):
-        run.return_value = subprocess.CompletedProcess([], 0, stdout=pages([]), stderr="")
+        run.return_value = http_page([])
         self.assertEqual(fetch_gh_pages(REPO, 503), pages([]))
         argv = run.call_args.args[0]
-        self.assertEqual(argv[:4], ["gh", "api", "--paginate", "--slurp"])
-        self.assertNotIn("POST", argv)
-        self.assertIn("/repos/kinoko34077/devflow/issues/503/comments?per_page=100", argv)
+        self.assertEqual(argv[:5], ["gh", "api", "--method", "GET", "--include"])
+        self.assertNotIn("--slurp", argv)
+        self.assertNotIn("--paginate", argv)
+        self.assertIn("/repos/kinoko34077/devflow/issues/503/comments?per_page=100&page=1", argv)
+
+    @patch("tools.kaep_inbox_reader.subprocess.run")
+    def test_gh_multiple_native_pages_preserve_full_mailbox(self, run):
+        first = [comment(i, "日本語") for i in range(1, 100)]
+        first.append(comment(100, encode_comment(envelope())))
+        ack = encode_comment(envelope(kind="ACK", recipient="chatgpt",
+                                      message_id="msg_ack002", in_reply_to="msg_msg001"))
+        last = [comment(101, ack)]
+        run.side_effect = [http_page(first, link=NEXT), http_page(last, link=PREV)]
+        raw = fetch_gh_pages(REPO, 503)
+        self.assertEqual(json.loads(raw), [first, last])
+        actual = inspect_pages(raw, repository=REPO, issue=503, recipient="chatgpt")
+        self.assertEqual([m["message_id"] for m in actual["messages"]], ["msg_ack002"])
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(run.call_args_list[1].args[0][-1].endswith("&page=2"))
+
+    @patch("tools.kaep_inbox_reader.subprocess.run")
+    def test_gh_terminal_full_page_needs_no_extra_request(self, run):
+        first = [comment(i, "ordinary") for i in range(1, 101)]
+        run.return_value = http_page(first)
+        self.assertEqual(json.loads(fetch_gh_pages(REPO, 503)), [first])
+        run.assert_called_once()
+
+    @patch("tools.kaep_inbox_reader.subprocess.run")
+    def test_gh_never_uses_link_url_as_target(self, run):
+        first = [comment(i, "ordinary") for i in range(1, 101)]
+        run.side_effect = [
+            http_page(first, link='<https://example.invalid/untrusted>; rel="next"'),
+            http_page([comment(101, "ordinary")], link=PREV),
+        ]
+        fetch_gh_pages(REPO, 503)
+        self.assertEqual(run.call_args_list[1].args[0][-1],
+                         "/repos/kinoko34077/devflow/issues/503/comments?per_page=100&page=2")
 
     @patch("tools.kaep_inbox_reader.subprocess.run")
     def test_gh_denial_fails_closed_without_stderr(self, run):
         run.return_value = subprocess.CompletedProcess(
-            [], 1, stdout="", stderr="private-secret")
+            [], 1, stdout=b"", stderr=b"private-secret")
         with self.assertRaisesRegex(InvalidMessage, "^GITHUB_READ_FAILED$"):
             fetch_gh_pages(REPO, 503)
 
@@ -237,6 +286,49 @@ class ReadOnlyInboxTests(unittest.TestCase):
         run.side_effect = subprocess.TimeoutExpired(cmd="gh", timeout=30)
         with self.assertRaisesRegex(InvalidMessage, "^GITHUB_READ_UNAVAILABLE$"):
             fetch_gh_pages(REPO, 503)
+
+    @patch("tools.kaep_inbox_reader.subprocess.run")
+    def test_gh_second_page_failure_never_returns_prefix(self, run):
+        first = [comment(i, "ordinary") for i in range(1, 101)]
+        run.side_effect = [http_page(first, link=NEXT), http_page([], status=403)]
+        with self.assertRaisesRegex(InvalidMessage, "^GITHUB_READ_FAILED$"):
+            fetch_gh_pages(REPO, 503)
+
+    @patch("tools.kaep_inbox_reader.subprocess.run")
+    def test_gh_rejects_incomplete_page_and_invalid_link(self, run):
+        for response, code in [
+            (http_page([comment(1, "ordinary")], link=NEXT), "INCOMPLETE_PAGE"),
+            (http_page([], link="not a valid Link"), "GITHUB_READ_FAILED"),
+            (http_page([], link=NEXT, extra_headers=("Link: " + PREV,)), "GITHUB_READ_FAILED"),
+            (http_page([], body=b"[\xff]"), "INVALID_GITHUB_JSON"),
+            (http_page([], body=b'[{"id":1,"id":2}]'), "DUPLICATE_GITHUB_FIELD"),
+        ]:
+            with self.subTest(code=code):
+                run.return_value = response
+                with self.assertRaisesRegex(InvalidMessage, code):
+                    fetch_gh_pages(REPO, 503)
+
+    @patch("tools.kaep_inbox_reader.subprocess.run")
+    def test_gh_page_and_total_byte_budget(self, run):
+        first = [comment(i, "ordinary") for i in range(1, 101)]
+        run.return_value = http_page(first, link=NEXT)
+        with patch("tools.kaep_inbox_reader.MAX_COMMENT_PAGES", 1):
+            with self.assertRaisesRegex(InvalidMessage, "^INVALID_PAGES$"):
+                fetch_gh_pages(REPO, 503)
+        run.return_value = http_page([comment(1, "ordinary")])
+        with patch("tools.kaep_inbox_reader.MAX_RESPONSE_BYTES", 10):
+            with self.assertRaisesRegex(InvalidMessage, "^MAILBOX_TOO_LARGE$"):
+                fetch_gh_pages(REPO, 503)
+
+    @patch("tools.kaep_inbox_reader.monotonic", side_effect=[0, 1, 31])
+    @patch("tools.kaep_inbox_reader.subprocess.run")
+    def test_gh_total_deadline_not_per_page(self, run, clock):
+        first = [comment(i, "ordinary") for i in range(1, 101)]
+        run.return_value = http_page(first, link=NEXT)
+        with self.assertRaisesRegex(InvalidMessage, "^GITHUB_READ_UNAVAILABLE$"):
+            fetch_gh_pages(REPO, 503)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["timeout"], 29)
 
     def test_offline_main_readonly_no_network(self):
         with tempfile.TemporaryDirectory() as d:
