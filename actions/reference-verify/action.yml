@@ -1,0 +1,14 @@
+name: Admitted central Base verification
+description: Run the existing central Base verification through a fixed approved host source
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      with:
+        python-version: '3.11'
+    - name: Prepare admitted host and run verification
+      shell: bash
+      env:
+        KNT_VERIFY_SOURCE_SHA: ${{ github.action_ref }}
+        KNT_VERIFY_ACTION_PATH: ${{ github.action_path }}
+      run: bash "$KNT_VERIFY_ACTION_PATH/run.sh"
