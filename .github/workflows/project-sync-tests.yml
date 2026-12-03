@@ -24,6 +24,8 @@ on:
       - 'docs/spec/**'
       - '.devflow/maintenance.yaml'
       - 'requirements-mcp.txt'
+      - 'pyproject.toml'
+      - 'devflow_mapped_read/**'
 
 permissions:
   contents: read
