@@ -1,2 +1,2 @@
 mcp[cli]==2.2.0
-kinotch-execution-coordinator @ git+https://github.com/kinoko34077/execution-coordinator.git@11fd414c5e61a61bc0d0e6437bf5c72604a95fdf
+kinotch-execution-coordinator @ git+https://github.com/kinoko34077/execution-coordinator.git@6cac74376fcf1f59adf073640a1d368307f57ba9
