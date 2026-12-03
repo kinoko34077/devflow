@@ -1,9 +1,11 @@
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tomllib
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -109,6 +111,48 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
         self.assertIn("tools/reference_host_stage.py", prefix)
         self.assertNotIn("PYTHONPATH=", prefix)
         self.assertIn('"$base/project/src/reference-cli.ps1" "$consumer" verification', invocation)
+
+    def test_legacy_package_path_mode_preserves_default_verify(self):
+        action = (ACTION / "action.yml").read_text()
+        self.assertIn("default: verify", action)
+        self.assertIn("if: inputs.mode != 'verify'", action)
+        self.assertEqual(action.count("if: inputs.mode == 'verify'"), 2)
+        self.assertIn("steps.package-path.outputs.pythonpath", action)
+        self.assertIn("package-path.ps1", action)
+
+    def test_package_path_native_powershell_contract(self):
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh unavailable")
+        with tempfile.TemporaryDirectory(prefix="reference package ") as tmp:
+            root = Path(tmp).resolve()
+            action = root / "actions/reference-verify"
+            action.mkdir(parents=True)
+            script = action / "package-path.ps1"
+            shutil.copyfile(ACTION / script.name, script)
+            package = root / "devflow_mapped_read"
+            package.mkdir()
+            for name in ("__init__.py", "github_pages.py"):
+                (package / name).write_bytes(b"# fixture")
+            output = root / "output"
+            env = dict(os.environ, KNT_VERIFY_MODE="package-path",
+                       KNT_VERIFY_SOURCE_SHA="a" * 40,
+                       GITHUB_OUTPUT=str(output))
+            def invoke(**changes):
+                output.write_bytes(b"")
+                return subprocess.run(
+                    [pwsh, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                    env=dict(env, **changes), capture_output=True, text=True,
+                    timeout=20,
+                )
+            self.assertEqual(invoke().returncode, 0)
+            self.assertEqual(output.read_text(), f"pythonpath={root}\n")
+            for changes in ({"KNT_VERIFY_MODE": "other"}, {"KNT_VERIFY_SOURCE_SHA": "main"}):
+                self.assertNotEqual(invoke(**changes).returncode, 0)
+                self.assertEqual(output.read_bytes(), b"")
+            (package / "github_pages.py").unlink()
+            self.assertNotEqual(invoke().returncode, 0)
+            self.assertEqual(output.read_bytes(), b"")
 
     def test_action_delegates_existing_owner_implementations(self):
         action = (ACTION / "action.yml").read_text()
