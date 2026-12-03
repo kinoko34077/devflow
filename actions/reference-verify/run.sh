@@ -63,5 +63,9 @@ base="$host/base-source"
 # Diagnostic evidence, not an authenticated execution receipt. No reusable
 # success is inferred from Project-controlled output or this job's status.
 printf 'Central Verify source=%s host=%s policy=%s\n' "$KNT_VERIFY_SOURCE_SHA" "$host_sha" "$digest"
-"${clean_env[@]}" "$pwsh_exe" -NoProfile -NonInteractive -File \
+# Supply the already admitted action package only to the verification process.
+# Do not inherit caller PYTHONPATH, fetch another revision, or modify the consumer.
+[[ -f "$host/devflow-source/devflow_mapped_read/__init__.py" ]]
+"${clean_env[@]}" "PYTHONPATH=$host/devflow-source" PYTHONDONTWRITEBYTECODE=1 \
+    "$pwsh_exe" -NoProfile -NonInteractive -File \
     "$base/project/src/reference-cli.ps1" "$consumer" verification
