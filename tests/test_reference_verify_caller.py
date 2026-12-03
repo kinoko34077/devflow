@@ -143,7 +143,8 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
                 return subprocess.run(
                     [pwsh, "-NoProfile", "-NonInteractive", "-File", str(script)],
                     env=dict(env, **changes), capture_output=True, text=True,
-                    timeout=20,
+                    # Hosted runner cold-start latency is not the script contract.
+                    timeout=60,
                 )
             self.assertEqual(invoke().returncode, 0)
             self.assertEqual(output.read_text(), f"pythonpath={root}\n")
