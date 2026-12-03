@@ -95,6 +95,21 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
             policy_revision=digest, pinned_commit=bad_pin,
         ), {"status": "BLOCKED", "reason": "REFERENCE_PIN_NOT_APPROVED"})
 
+    def test_mapper_supply_uses_only_the_fixed_host_for_verification(self):
+        script = (ACTION / "run.sh").read_text()
+        self.assertIn('[[ -f "$host/devflow-source/devflow_mapped_read/__init__.py" ]]', script)
+        self.assertEqual(script.count("PYTHONPATH="), 1)
+        self.assertEqual(script.count("PYTHONDONTWRITEBYTECODE=1"), 1)
+        self.assertIn(
+            '"${clean_env[@]}" "PYTHONPATH=$host/devflow-source" PYTHONDONTWRITEBYTECODE=1',
+            script,
+        )
+        prefix, invocation = script.split('[[ -f "$host/devflow-source/devflow_mapped_read/__init__.py" ]]')
+        self.assertIn("tools/reference_host_policy.py", prefix)
+        self.assertIn("tools/reference_host_stage.py", prefix)
+        self.assertNotIn("PYTHONPATH=", prefix)
+        self.assertIn('"$base/project/src/reference-cli.ps1" "$consumer" verification', invocation)
+
     def test_action_delegates_existing_owner_implementations(self):
         action = (ACTION / "action.yml").read_text()
         script = (ACTION / "run.sh").read_text()
