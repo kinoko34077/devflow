@@ -14,6 +14,7 @@ try:
         InvalidMessage, MARKER, RECIPIENTS, has_kaep_marker, read_mailbox,
         FIXED_ACK, IMPLEMENTATION_RECIPIENTS, IMPLEMENTATION_REPLY_KINDS,
         is_exact_implementation_request, fingerprint, verify_reply_chain, MESSAGE_ID,
+        implementation_previous_generation,
     )
     from .github_issue_trust import is_trusted_principal
     from .kaep_repository_validation import REPOSITORY
@@ -22,6 +23,7 @@ except ImportError:  # direct stdio script from the tools directory
         InvalidMessage, MARKER, RECIPIENTS, has_kaep_marker, read_mailbox,
         FIXED_ACK, IMPLEMENTATION_RECIPIENTS, IMPLEMENTATION_REPLY_KINDS,
         is_exact_implementation_request, fingerprint, verify_reply_chain, MESSAGE_ID,
+        implementation_previous_generation,
     )
     from github_issue_trust import is_trusted_principal
     from kaep_repository_validation import REPOSITORY
@@ -325,7 +327,9 @@ def _project_parsed_messages_for_recipients(
                 "actor_login_verified_only": True,
                 **({"preview_only": True, "can_authorize_execution": False,
                     "head_freshness": "NOT_REVALIDATED",
-                    "source_fingerprint": fingerprint(root)} if implementation else {}),
+                    "source_fingerprint": fingerprint(root),
+                    "expected_previous_generation": implementation_previous_generation(root)}
+                   if implementation else {}),
                 **({"cancellation_observation": cancellations[message_id]}
                    if message_id in cancellations else {}),
             })
