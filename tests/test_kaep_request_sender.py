@@ -404,6 +404,167 @@ class RequestSenderTests(unittest.TestCase):
             self.assertIn("OFFLINE_POST_FORBIDDEN",out.call_args.args[0])
 
 
+class NewImplementationProducerTests(unittest.TestCase):
+    def _fixture(self, *, body, target_url=None, head=HEAD, source_url=None,
+                 source_updated_at="2020-01-01T00:00:00Z", cli=False):
+        from tools.devflow_mcp_core import GitHubReader
+        from execution_coordinator.github_state import GitHubStateStore
+
+        events = []
+        target = "https://api.github.com/repos/" + REPO
+        state_repo = "kinoko34077/execution-coordinator"
+        state_url = "https://api.github.com/repos/" + state_repo + "/issues/3"
+
+        def transport(url, headers):
+            events.append("target")
+            if url == target + "/issues/503":
+                return {"number": 503, "state": "open",
+                        "repository_url": target,
+                        "html_url": target_url or f"https://github.com/{REPO}/issues/503"}
+            if url == target + "/branches/main":
+                return {"name": "main", "commit": {"sha": head}}
+            raise AssertionError("unexpected GET")
+
+        def read_state(method, url):
+            self.assertEqual((method, url), ("GET", state_url))
+            events.append("state")
+            return {"number": 3, "repository_url": "https://api.github.com/repos/" + state_repo,
+                    "html_url": source_url or f"https://github.com/{state_repo}/issues/3",
+                    "body": body, "updated_at": source_updated_at}
+
+        def nonce():
+            from uuid import UUID
+            events.append("nonce")
+            return UUID("01234567-89ab-cdef-0123-456789abcdef")
+
+        def mailbox(*args):
+            events.append("mailbox")
+            return pages([])
+
+        reader = GitHubReader(transport=transport)
+        self.events = events
+        with patch("tools.devflow_mcp_core.GitHubReader.from_env", return_value=reader), \
+             patch.object(GitHubStateStore, "_request", side_effect=read_state), \
+             patch("tools.kaep_request_sender.uuid4", side_effect=nonce), \
+             patch("tools.kaep_request_sender.fetch_gh_pages", side_effect=mailbox), \
+             patch("tools.kaep_request_sender.post_comment") as post:
+            try:
+                if cli:
+                    with tempfile.TemporaryDirectory() as td:
+                        text = Path(td) / "request.txt"
+                        text.write_text("fixture", encoding="utf-8")
+                        with patch("builtins.print") as out:
+                            code = main([
+                                "--repository", REPO, "--issue", "503", "--recipient", "codex",
+                                "--intent", "IMPLEMENT", "--new-implementation",
+                                "--expected-head", HEAD, "--expect-existing-actor", "kinoko34077",
+                                "--text-file", str(text),
+                            ])
+                        return code, json.loads(out.call_args.args[0])
+                return send_request(
+                    repository=REPO, issue=503, recipient="codex", intent="IMPLEMENT",
+                    request_text="fixture", expect_existing_actor="kinoko34077",
+                    expected_head=HEAD, new_implementation=True,
+                )
+            finally:
+                post.assert_not_called()
+
+    def _body(self, generations):
+        from execution_coordinator.model import CoordinatorState
+        from execution_coordinator.snapshot import render_issue_body
+        return render_issue_body("", CoordinatorState(generations=generations))
+
+    def test_explicit_new_preview_pins_observed_exact_generation_before_nonce(self):
+        for generation in (0, 7):
+            with self.subTest(generation=generation):
+                generations = {TASK + "|reviewer": 20, "owner/other#1|implementer": 9}
+                if generation:
+                    generations[TASK + "|implementer"] = generation
+                result = self._fixture(body=self._body(generations))
+                self.assertEqual(self.events, ["target", "target", "state", "nonce", "mailbox"])
+                self.assertEqual(result["expected_previous_generation"], generation)
+                self.assertEqual(result["request_key"],
+                                 f"kaep.impl.g{generation}.0123456789abcdef0123456789abcdef")
+                self.assertEqual(result["generation_source"], "PERSISTED_SNAPSHOT")
+                self.assertEqual(result["generation_source_updated_at"], "2020-01-01T00:00:00Z")
+                self.assertTrue(result["preview_only"])
+                self.assertFalse(result["can_authorize_execution"])
+
+    def test_fixed_key_retry_never_reads_or_rebinds_generation(self):
+        result = self._fixture(body=self._body({TASK + "|implementer": 7}))
+        key = result["request_key"]
+        original, _ = make_request(
+            pages([]), repository=REPO, issue=503, recipient="codex", intent="IMPLEMENT",
+            request_key=key, request_text="fixture", expect_existing_actor="kinoko34077",
+            expected_head=HEAD,
+        )
+        with patch("tools.devflow_mcp_core.load_coordinator_state") as state, \
+             patch("tools.kaep_request_sender.uuid4") as nonce, \
+             patch("tools.kaep_request_sender.post_comment") as post:
+            retry = send_request(
+                repository=REPO, issue=503, recipient="codex", intent="IMPLEMENT",
+                request_key=key, request_text="fixture", expect_existing_actor="kinoko34077",
+                expected_head=HEAD, offline_pages=pages([comment(11, original)]),
+            )
+        self.assertEqual(retry["message_id"], result["message_id"])
+        self.assertEqual(retry["exchange_id"], result["exchange_id"])
+        self.assertEqual(retry["expected_previous_generation"], 7)
+        self.assertEqual(retry["generation_source"], "FIXED_REQUEST_KEY")
+        self.assertEqual(retry["posted_comment_id"], 11)
+        state.assert_not_called()
+        nonce.assert_not_called()
+        post.assert_not_called()
+
+    def test_new_preview_rejects_unknown_or_ambiguous_state_before_nonce(self):
+        valid = self._body({TASK + "|implementer": 7})
+        for kwargs in (
+            {"body": "human only"},
+            {"body": self._body({TASK.upper() + "|implementer": 7})},
+            {"body": self._body({TASK + "|implementer": 10**18})},
+            {"body": valid.replace(": 7", ': "7"')},
+            {"body": valid, "source_updated_at": "9999-01-01T00:00:00Z"},
+            {"body": valid, "source_url": "https://github.com/owner/other/issues/3"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(InvalidMessage, "IMPLEMENTATION_GENERATION_UNAVAILABLE"):
+                    self._fixture(**kwargs)
+                self.assertNotIn("nonce", self.events)
+                self.assertNotIn("mailbox", self.events)
+
+    def test_new_preview_rejects_wrong_issue_or_head_before_state_read(self):
+        body = self._body({})
+        for kwargs, code in (
+            ({"target_url": f"https://github.com/{REPO.upper()}/issues/503"},
+             "IMPLEMENTATION_ISSUE_NOT_OPEN_OR_MISMATCH"),
+            ({"head": OTHER_HEAD}, "IMPLEMENTATION_HEAD_CHANGED"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(InvalidMessage, code):
+                self._fixture(body=body, **kwargs)
+            self.assertNotIn("state", self.events)
+            self.assertNotIn("nonce", self.events)
+
+    def test_new_mode_is_explicit_preview_only(self):
+        params = dict(repository=REPO, issue=503, recipient="codex", intent="IMPLEMENT",
+                      request_text="fixture", expect_existing_actor="kinoko34077",
+                      expected_head=HEAD, new_implementation=True)
+        for override in ({"do_send": True}, {"offline_pages": pages([])},
+                         {"request_key": "kaep.impl.g1.fixed"}, {"intent": "ANALYZE"},
+                         {"expected_head": None}):
+            with self.subTest(override=override):
+                with patch("tools.kaep_request_sender._new_implementation_key") as read, \
+                     patch("tools.kaep_request_sender.post_comment") as post:
+                    with self.assertRaises(InvalidMessage):
+                        send_request(**dict(params, **override))
+                    read.assert_not_called()
+                    post.assert_not_called()
+
+    def test_cli_new_implementation_uses_same_generation_read(self):
+        code, result = self._fixture(body=self._body({TASK + "|implementer": 3}), cli=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["expected_previous_generation"], 3)
+        self.assertEqual(result["generation_source"], "PERSISTED_SNAPSHOT")
+
+
 class NumericOwnerTrustRegression(unittest.TestCase):
     def test_existing_request_owner_id_rejected_when_missing_malformed_or_mismatched(self):
         request, _ = prepare()
