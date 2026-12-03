@@ -46,3 +46,7 @@ python -m tools.devflow_read_cli mapped-read --request-file /absolute/path/reque
 Issue Index等の信頼済みローカル処理は、既存の検証済みdevflow固定checkoutを `PYTHONPATH` または既存のimport path設定で参照し、`RepositoryIssueQuery` と `read_linked_rows` を直接利用する。既存のrepo探索・認証・retry・body分類・保存境界はそのownerに残す。新規依存配布、個別loader、別HTTP実装は不要。固定版の選択は共通ホスト設定側で行い、利用先コードに個別の版文字列を埋め込まない。SourceMapは保存済み履歴/索引の意味・許可属性の登録にそのまま利用し、別schemaを新設しない。各consumerの実運用切替は個別受入による。
 
 ページ単位の既存利用者は `iter_linked_pages` を利用する。同じLink判定・予算・異常処理を `read_linked_rows` も利用し、別ループを実装しない。iteratorを完全に消費してnextが残る予算に到達した場合は例外。途中で停止した結果は全件として扱わない。
+
+## コピー型Base・標準Python依存参照（限定候補）
+
+既存の信頼済みcheckout/import pathを第一選択とする。コピー型Baseでは保護されたVerify workflowへの参照step追加もdoctorで拒否される（#1121、#50）。既存CI保護を緩和せず、標準Python setupが既にある場合に限り、同じ共通packageをrootの `pyproject.toml` から直接installできるようにする。distribution名は `devflow-mapped-read`、標準ライブラリ以外のruntime依存なし、同packageのみを含む。PyPI公開・新repo・追加loader・別版選択器なし。初回は検証済みdevflowの完全commit SHAを標準依存宣言で指定し、実際のインストール元と既存CIでのimportを検証する。distributionのversion番号だけでsource承認を判断しない。通常の中央更新を各consumerの版書換えに依存させない最終共通供給・PC配置・保護hostの受入は別工程。既存checkout参照は変更しない。
