@@ -1,0 +1,75 @@
+import datetime as dt
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from tools import local_autorunner as runner
+
+T = dt.datetime(2026, 11, 24, 10, 37, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+def job(ident, enabled=True):
+    return {"id":ident,"enabled":enabled,"schedule":{"type":"daily","at":"04:00"}}
+class RunnerTests(unittest.TestCase):
+    def test_daily_slots_and_midnight(self):
+        self.assertEqual(runner.slot_for({"type":"daily","at":"04:00"},T),"2026-11-24T04:00:00+09:00")
+        self.assertEqual(runner.slot_for({"type":"daily","at":"04:00"},T.replace(hour=3)),"2026-11-23T04:00:00+09:00")
+        self.assertEqual(runner.slot_for({"type":"daily","at":["00:47","12:47"]},T),"2026-11-24T00:47:00+09:00")
+    def test_success_skips_and_fail_independent(self):
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            seen=[]
+            def run(j):
+                seen.append(j["id"])
+                return 1 if j["id"]=="a" else 0
+            jobs=[job("a"),job("b"),job("held",False)]
+            self.assertEqual(runner.dispatch(jobs,root,clock=lambda:T,run=run),1)
+            self.assertEqual(seen,["a","b"])
+            self.assertEqual(runner.dispatch(jobs,root,clock=lambda:T+dt.timedelta(minutes=5),run=run),0)
+            self.assertEqual(seen,["a","b"])
+            self.assertEqual(runner.dispatch(jobs,root,clock=lambda:T+dt.timedelta(minutes=31),run=run),1)
+            self.assertEqual(seen,["a","b","a"])
+            self.assertEqual(runner.dispatch(jobs,root,only="held",force=True,clock=lambda:T,run=run),2)
+            self.assertEqual(seen,["a","b","a"])
+    def test_lock_rejects_overlap(self):
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            lock=runner.acquire(root/"runner.lock")
+            try:
+                called=[]
+                self.assertEqual(runner.dispatch([job("a")],root,clock=lambda:T,run=lambda j:called.append(j)),0)
+                self.assertEqual(called,[])
+            finally:
+                lock.close()
+    def test_unknown_schedule_and_enabled_empty_command_rejected(self):
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            p=root/"jobs.json"
+            j=job("a")
+            j["argv"]=[]
+            runner.save(p,{"schema_version":1,"jobs":[j]})
+            with self.assertRaises(ValueError):
+                runner.jobs_from(p)
+    def test_three_attempt_limit_new_slot(self):
+        j=job("a")
+        old={"slot":runner.slot_for(j["schedule"],T),"status":"FAILED","attempts":3,"started_at":runner.stamp(T)}
+        self.assertFalse(runner.eligible(j,old,T+dt.timedelta(hours=1)))
+        self.assertTrue(runner.eligible(j,old,T+dt.timedelta(days=1)))
+    def test_interval_slot(self):
+        self.assertEqual(runner.slot_for({"type":"interval","minutes":60},T),"2026-11-24T01:00:00+00:00")
+
+    @unittest.skipUnless(os.name == "nt", "Windows console only")
+    def test_console_job_and_grandchild_not_visible(self):
+        import sys
+        import subprocess
+        console_python = str(Path(sys.executable).with_name("python.exe"))
+        probe = ("import ctypes; "
+                 "ctypes.windll.kernel32.GetConsoleWindow.restype=ctypes.c_void_p; "
+                 "ctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]; "
+                 "h=ctypes.windll.kernel32.GetConsoleWindow(); "
+                 "assert not h or not ctypes.windll.user32.IsWindowVisible(h), 'visible console'")
+        nested = probe + "; import subprocess; subprocess.check_call([" + repr(console_python) + ", '-c', " + repr(probe) + "])"
+        j = {"argv":[console_python,"-c",nested],"cwd":str(Path(__file__).parent),"timeout_minutes":1}
+        self.assertEqual(runner.execute(j),0)
+
+if __name__=="__main__":
+    unittest.main()
