@@ -338,6 +338,21 @@ def _project_parsed_messages_for_recipients(
     return out_by_recipient, warnings
 
 
+def read_exact_implementation_issue(
+    reader: Any, *, repository: str, issue_number: int,
+) -> None:
+    """Require the open canonical Issue identity, including repository spelling."""
+    if (type(repository) is not str or not REPOSITORY.fullmatch(repository)
+            or type(issue_number) is not int or issue_number < 1):
+        raise InvalidMessage("IMPLEMENTATION_BINDING_INVALID")
+    issue = reader.get_issue(repository, issue_number)
+    if (type(issue) is not dict or type(issue.get("number")) is not int
+            or issue["number"] != issue_number or "pull_request" in issue
+            or issue.get("html_url") != f"https://github.com/{repository}/issues/{issue_number}"
+            or issue.get("state") != "open"):
+        raise InvalidMessage("IMPLEMENTATION_ISSUE_NOT_OPEN_OR_MISMATCH")
+
+
 def observe_exact_implementation_source(
     reader: Any, *, repository: str, issue_number: int, recipient: str,
     source_comment_id: int, source_message_id: str, source_fingerprint: str,
@@ -359,12 +374,7 @@ def observe_exact_implementation_source(
         or type(expected_head) is not str or not re.fullmatch(r"[0-9a-f]{40}", expected_head)
     ):
         raise InvalidMessage("IMPLEMENTATION_BINDING_INVALID")
-    issue = reader.get_issue(repository, issue_number)
-    if (type(issue) is not dict or type(issue.get("number")) is not int
-            or issue["number"] != issue_number or "pull_request" in issue
-            or issue.get("html_url") != f"https://github.com/{repository}/issues/{issue_number}"
-            or issue.get("state") != "open"):
-        raise InvalidMessage("IMPLEMENTATION_ISSUE_NOT_OPEN_OR_MISMATCH")
+    read_exact_implementation_issue(reader, repository=repository, issue_number=issue_number)
     comments = reader.list_issue_comments(
         repository, issue_number, max_comments=MAX_ISSUE_COMMENTS)
     grouped, _ = _issue_messages_for_recipients(
