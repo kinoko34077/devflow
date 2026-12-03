@@ -6,7 +6,6 @@ Claim, work authorization, PR Review or Human approval. No auto agent wake.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -15,7 +14,7 @@ from typing import Any
 from tools.kaep_inbox_reader import fetch_gh_pages, InvalidMessage, REPOSITORY
 from tools.kaep_mailbox_codec import (
     fail, encode_comment, fingerprint, matches, IMPLEMENTATION_RECIPIENTS,
-    is_exact_implementation_request,
+    is_exact_implementation_request, request_identity_digest, implementation_previous_generation,
 )
 from tools.kaep_mailbox_support import (
     ACTOR, mailbox_snapshot, matching_actor, post_and_verify, post_comment,
@@ -48,9 +47,8 @@ def make_request(
     if implementation and expect_existing_actor.casefold() != "kinoko34077":
         fail("INVALID_ACTOR")
     # Codec owns exact syntax validation for request_key and bounded content.
-    digest = hashlib.sha256((f"{repository}#{issue}\n" + request_key).encode("utf-8")).hexdigest()[:32] \
-             if type(request_key) is str else ""
     task_ref = f"{repository}#{issue}"
+    digest = request_identity_digest(task_ref, request_key) if type(request_key) is str else ""
     req = {
         "schema_version": "kaep.message.v0.2",
         "exchange_id": "ex_" + digest,
@@ -122,7 +120,8 @@ def send_request(
         "expected_head": req["scope"]["expected_head"],
         "posted_comment_id": existing_id,
         "read_only_request": req["scope"]["effect"] == "READ_ONLY",
-        **({"preview_only": True, "can_authorize_execution": False}
+        **({"preview_only": True, "can_authorize_execution": False,
+            "expected_previous_generation": implementation_previous_generation(req)}
            if intent == "IMPLEMENT" else {}),
         "agent_woken": False,
         "worker_identity_verified": False,
