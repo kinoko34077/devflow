@@ -181,6 +181,36 @@ def is_exact_implementation_request(message: Mapping[str, Any]) -> bool:
     )
 
 
+def request_identity_digest(task_ref: str, request_key: str) -> str:
+    """Existing canonical request identity; inputs must pass envelope validation."""
+    return hashlib.sha256((task_ref + "\n" + request_key).encode("utf-8")).hexdigest()[:32]
+
+
+# An explicit opt-in subset of the existing idempotency_key, not a new
+# envelope or an authority grant. No implicit use of the current generation.
+IMPLEMENTATION_GENERATION_KEY = re.compile(
+    r"kaep\.impl\.g(0|[1-9][0-9]{0,17})\.([A-Za-z0-9_-]{1,80})\Z"
+)
+
+
+def implementation_previous_generation(message: Mapping[str, Any]) -> int | None:
+    """Read the original-pinned generation from a validated exact root.
+
+    Legacy preview roots and noncanonical identities are not generation-bound.
+    The same canonical message ID cannot be refreshed to a different key.
+    """
+    if not is_exact_implementation_request(message):
+        return None
+    match = IMPLEMENTATION_GENERATION_KEY.fullmatch(message["idempotency_key"])
+    if match is None:
+        return None
+    digest = request_identity_digest(message["task_ref"], message["idempotency_key"])
+    if (message["message_id"] != "msg_" + digest
+            or message["exchange_id"] != "ex_" + digest):
+        return None
+    return int(match.group(1))
+
+
 def fingerprint(data: dict[str, Any]) -> str:
     validate(data)
     blob = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)

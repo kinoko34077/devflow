@@ -5,7 +5,7 @@ import json
 import unittest
 
 from tools import agent_inbox, devflow_mcp_core
-from tools.kaep_mailbox_codec import FIXED_ACK, InvalidMessage, encode_comment, fingerprint, is_exact_implementation_request
+from tools.kaep_mailbox_codec import FIXED_ACK, InvalidMessage, encode_comment, fingerprint, is_exact_implementation_request, implementation_previous_generation
 from tools.kaep_request_sender import make_request
 from tools.kaep_reply_sender import make_reply
 
@@ -41,6 +41,41 @@ def observe(comments, preview=True):
         comments, repository=REPO, issue_number=ISSUE,
         recipients=("codex", "claude-code", "chatgpt"),
         expected_actor=OWNER, include_implementation_preview=preview)
+
+
+class GenerationBoundOriginalTests(unittest.TestCase):
+    def original(self, key="kaep.impl.g0.fixture"):
+        return make_request("[[]]", repository=REPO, issue=ISSUE,
+                            recipient="codex", intent="IMPLEMENT", request_key=key,
+                            request_text="Fixture", expected_head=HEAD,
+                            expect_existing_actor=OWNER)[0]
+
+    def test_canonical_original_generation_and_preview_only(self):
+        for generation in (0, 1, 123456):
+            original = self.original(f"kaep.impl.g{generation}.fixture")
+            self.assertEqual(generation, implementation_previous_generation(original))
+            rows, _ = observe([comment(11, original)])
+            self.assertEqual(generation, rows["codex"][0]["expected_previous_generation"])
+            self.assertFalse(rows["codex"][0]["can_authorize_execution"])
+            self.assertNotEqual(root()["message_id"], original["message_id"])
+
+    def test_legacy_or_malformed_key_is_not_generation_bound(self):
+        for key in ("kaep.preview.exact.885", "kaep.impl.g01.fixture",
+                    "kaep.impl.g-1.fixture", "kaep.impl.g0.",
+                    "kaep.impl.g1000000000000000000.fixture"):
+            original = self.original(key)
+            self.assertIsNone(implementation_previous_generation(original))
+            rows, _ = observe([comment(11, original)])
+            self.assertIsNone(rows["codex"][0]["expected_previous_generation"])
+
+    def test_generation_cannot_be_changed_while_preserving_original_identity(self):
+        original = self.original()
+        changed = dict(original, idempotency_key="kaep.impl.g1.fixture")
+        self.assertIsNone(implementation_previous_generation(changed))
+        for field in ("exchange_id", "message_id"):
+            changed = dict(original, **{field: "ex_other" if field == "exchange_id" else "msg_other"})
+            self.assertIsNone(implementation_previous_generation(changed))
+        self.assertNotEqual(original["message_id"], self.original("kaep.impl.g1.fixture")["message_id"])
 
 
 class ImplementationPreviewTests(unittest.TestCase):
