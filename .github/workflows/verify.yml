@@ -1,0 +1,38 @@
+name: Reference Verify native scratch (devflow #1121)
+on:
+  push:
+    branches: ['scratch/1121-native-reference-verify-20261203']
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'kinoko34077/devflow' && github.actor_id == '79015263'
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check pushed commit formatting
+        env:
+          HEAD_SHA: ${{ github.sha }}
+        run: git diff --check "$HEAD_SHA^" "$HEAD_SHA"
+      - name: Existing job token fixed public source read diagnostic
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if result="$(gh api --method GET 'repos/kinoko34077/kinotch-repository-base/actions/workflows/363973242/runs?head_sha=61a178fc863eb5079c909fa5cbb3a14196626a7a&event=push&branch=main&per_page=100' --hostname github.com --jq '[.total_count, .workflow_runs[0].id] | @tsv' 2>/dev/null)"; then
+            if [[ "$result" == $'1\t46567934275' ]]; then
+              echo 'FIXED_PUBLIC_SOURCE_JOB_TOKEN_READ=EXACT_MATCH'
+            else
+              echo 'FIXED_PUBLIC_SOURCE_JOB_TOKEN_READ=NOT_EXACT'
+            fi
+          else
+            echo 'FIXED_PUBLIC_SOURCE_JOB_TOKEN_READ=UNAVAILABLE'
+          fi
+      - name: Run admitted central Base verification
+        uses: kinoko34077/devflow/actions/reference-verify@4059500bdf8fdac01cdd59ccec1bf0d7b0908439
