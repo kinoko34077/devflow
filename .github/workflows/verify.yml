@@ -20,19 +20,12 @@ jobs:
         env:
           HEAD_SHA: ${{ github.sha }}
         run: git diff --check "$HEAD_SHA^" "$HEAD_SHA"
-      - name: Existing job token fixed public source read diagnostic
+      - name: Run admitted central Base verification
+        uses: kinoko34077/devflow/actions/reference-verify@7bd64ce80397a8131ecec0e7c3f9574f99a0d1eb
         env:
-          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: /nonexistent/caller-pythonpath
+      - name: Check fixture worktree unchanged
         shell: bash
         run: |
-          if result="$(gh api --method GET 'repos/kinoko34077/kinotch-repository-base/actions/workflows/363973242/runs?head_sha=61a178fc863eb5079c909fa5cbb3a14196626a7a&event=push&branch=main&per_page=100' --hostname github.com --jq '[.total_count, .workflow_runs[0].id] | @tsv' 2>/dev/null)"; then
-            if [[ "$result" == $'1\t46567934275' ]]; then
-              echo 'FIXED_PUBLIC_SOURCE_JOB_TOKEN_READ=EXACT_MATCH'
-            else
-              echo 'FIXED_PUBLIC_SOURCE_JOB_TOKEN_READ=NOT_EXACT'
-            fi
-          else
-            echo 'FIXED_PUBLIC_SOURCE_JOB_TOKEN_READ=UNAVAILABLE'
-          fi
-      - name: Run admitted central Base verification
-        uses: kinoko34077/devflow/actions/reference-verify@4059500bdf8fdac01cdd59ccec1bf0d7b0908439
+          git diff --exit-code
+          test -z "$(git status --porcelain --untracked-files=all)"

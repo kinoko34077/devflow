@@ -27,7 +27,14 @@
     "dev": "",
     "test": "",
     "build": "",
-    "verify": "",
+    "verify": {
+      "exec": "python",
+      "args": [
+        "-c",
+        "import os\nfrom pathlib import Path\nfrom urllib.parse import parse_qs, urlsplit\nimport devflow_mapped_read as mapper\nfrom devflow_mapped_read.github_pages import RepositoryIssueQuery, iter_linked_pages\nroot = Path(os.environ[\"PYTHONPATH\"]).resolve()\nassert root.name == \"devflow-source\" and root.is_absolute()\nassert Path(mapper.__file__).resolve() == root / \"devflow_mapped_read\" / \"__init__.py\"\nassert os.environ.get(\"PYTHONDONTWRITEBYTECODE\") == \"1\"\nassert not any(os.environ.get(k) for k in (\"GH_TOKEN\", \"GITHUB_TOKEN\", \"DEVFLOW_GITHUB_TOKEN\"))\nquery = RepositoryIssueQuery(\"fixture/example\", \"issue\", state=\"all\", native_since=\"2026-12-03T00:00:00Z\")\nassert parse_qs(urlsplit(query.path(1)).query)[\"since\"] == [\"2026-12-03T00:00:00Z\"]\nassert mapper.parse_utc_timestamp(\"2026-12-03T00:00:00Z\", seconds_only=True).year == 2026\ndef get_page(path):\n    number = int(parse_qs(urlsplit(path).query)[\"page\"][0])\n    return ([number], 'rel=\"next\"' if number == 1 else \"\")\nassert [row for page in iter_linked_pages(query.path, get_page, per_page=100, max_pages=2) for row in page.rows] == [1, 2]\nprint(\"MAPPER_CHILD_IMPORT_AND_QUERY=PASS\", flush=True)\n"
+      ],
+      "cwd": "."
+    },
     "smoke": "",
     "deploy": ""
   },
