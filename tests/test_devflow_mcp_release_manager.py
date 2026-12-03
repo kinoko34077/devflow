@@ -214,6 +214,69 @@ class ReleaseManagerContractTests(unittest.TestCase):
             "gh": Path("/fake/gh"), "root": self.root, "fallback": self.legacy,
         }
 
+    def test_unchanged_active_sha_skips_fetch_but_retains_origin_and_ci(self):
+        self._release(SHA_A)
+        self._marker(SHA_A)
+        with (patch.object(manager, "run", return_value="https://github.com/kinoko34077/devflow.git") as git,
+              patch.object(manager, "gh_json", return_value={"commit": {"sha": SHA_A}}) as github,
+              patch.object(manager, "github_gate") as gate,
+              patch.object(manager, "source_archive") as archive,
+              patch.object(manager, "smoke") as smoke):
+            before = manager.read_marker(self.root)
+            self.assertEqual(manager.promote(**self._runner()), "UP_TO_DATE " + SHA_A)
+            git.assert_called_once()
+            self.assertEqual(git.call_args.args[0][-3:], ["config", "--get", "remote.origin.url"])
+            github.assert_called_once()
+            gate.assert_called_once_with(self._runner()["gh"], SHA_A)
+            archive.assert_not_called()
+            smoke.assert_not_called()
+            self.assertEqual(before, manager.read_marker(self.root))
+
+    def test_unchanged_active_sha_does_not_skip_failed_ci_gate(self):
+        self._release(SHA_A)
+        self._marker(SHA_A)
+        with (patch.object(manager, "run", return_value="https://github.com/kinoko34077/devflow.git") as git,
+              patch.object(manager, "gh_json", return_value={"commit": {"sha": SHA_A}}),
+              patch.object(manager, "github_gate", side_effect=manager.ReleaseError("CI unavailable")),
+              patch.object(manager, "source_archive") as archive):
+            before = manager.read_marker(self.root)
+            with self.assertRaisesRegex(manager.ReleaseError, "CI unavailable"):
+                manager.promote(**self._runner())
+            git.assert_called_once()
+            archive.assert_not_called()
+            self.assertEqual(before, manager.read_marker(self.root))
+
+    def test_changed_or_unselected_sha_requires_fresh_fetch_and_matching_ref(self):
+        for current in (None, SHA_A):
+            with (self.subTest(current=current),
+                patch.object(manager, "run", side_effect=[
+                    "https://github.com/kinoko34077/devflow.git", "", SHA_B,
+                ]) as git,
+                patch.object(manager, "gh_json", return_value={"commit": {"sha": SHA_B}}),
+                patch.object(manager, "github_gate") as gate,
+            ):
+                self.assertEqual(manager.trusted_latest(self.root, Path("/fake/gh"),
+                                                        active_sha=current), SHA_B)
+                self.assertEqual(git.call_count, 3)
+                self.assertIn("fetch", git.call_args_list[1].args[0])
+                gate.assert_called_once_with(Path("/fake/gh"), SHA_B)
+
+    def test_changed_sha_drift_refuses_before_ci_or_stage(self):
+        self._release(SHA_A)
+        self._marker(SHA_A)
+        with (patch.object(manager, "run", side_effect=[
+                  "https://github.com/kinoko34077/devflow.git", "", SHA_A,
+              ]),
+              patch.object(manager, "gh_json", return_value={"commit": {"sha": SHA_B}}),
+              patch.object(manager, "github_gate") as gate,
+              patch.object(manager, "source_archive") as archive):
+            before = manager.read_marker(self.root)
+            with self.assertRaisesRegex(manager.ReleaseError, "changed during source fetch"):
+                manager.promote(**self._runner())
+            gate.assert_not_called()
+            archive.assert_not_called()
+            self.assertEqual(before, manager.read_marker(self.root))
+
     def _marker(self, sha, previous=None):
         manager.write_marker(
             self.root, sha, previous,
