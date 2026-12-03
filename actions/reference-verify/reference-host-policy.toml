@@ -10,3 +10,14 @@ branch = "main"
 workflow_id = 363973242
 workflow_path = ".github/workflows/verify.yml"
 required_jobs = ["verify (windows-latest, pwsh)", "verify (ubuntu-latest, pwsh)", "verify (windows-latest, powershell)"]
+
+[[sources]]
+repository = "kinoko34077/kinotch-repository-base"
+repository_id = 1380962239
+channel = "host-entry-v1"
+commit = "61a178fc863eb5079c909fa5cbb3a14196626a7a"
+tree_sha = "d208cee6dd6e8949d1ac266e56ef07b6f562a480"
+branch = "main"
+workflow_id = 363973242
+workflow_path = ".github/workflows/verify.yml"
+required_jobs = ["verify (windows-latest, pwsh)", "verify (ubuntu-latest, pwsh)", "verify (windows-latest, powershell)"]
