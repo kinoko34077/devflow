@@ -77,6 +77,21 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
                     f"operational source must match the main push filters: {operations_path}",
                 )
 
+        for reference_path in (
+            "actions/reference-verify/action.yml",
+            "actions/reference-verify/run.sh",
+            "actions/reference-verify/package-path.ps1",
+            "actions/reference-verify/reference-host-policy.toml",
+            "actions/reference-verify/reference-host-policy.sha256",
+            "templates/bootstrap/verify.yml",
+        ):
+            with self.subTest(reference_path=reference_path):
+                self.assertTrue((ROOT / reference_path).is_file())
+                self.assertTrue(
+                    any(fnmatch.fnmatchcase(reference_path, pattern) for pattern in patterns),
+                    f"central Verify source must trigger main verification: {reference_path}",
+                )
+
         jobs = re.search(
             r"(?ms)^jobs:\s*\n(?P<section>.*?)(?=^[A-Za-z_][A-Za-z0-9_-]*:|\Z)",
             workflow,
