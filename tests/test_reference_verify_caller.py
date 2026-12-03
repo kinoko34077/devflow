@@ -3,7 +3,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tomllib
 import unittest
+from unittest.mock import patch
 
 from tools.reference_host_policy import resolve_fixed_reference
 from tools.reference_host_stage import ReferenceHostStageError, render_reference_verify_caller
@@ -29,21 +31,69 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ReferenceHostStageError):
                 render_reference_verify_caller(bad)
 
-    def test_initial_policy_digest_and_unapproved_host_fail_closed(self):
+    def test_packaged_policy_digest_and_independent_channel_resolution(self):
         policy = (ACTION / "reference-host-policy.toml").read_bytes()
         digest = (ACTION / "reference-host-policy.sha256").read_text().strip()
         self.assertEqual(hashlib.sha256(policy).hexdigest(), digest)
+        sources = tomllib.loads(policy.decode("utf-8"))["sources"]
+        repository = "kinoko34077/kinotch-repository-base"
+        for channel in ("stable-v1", "host-entry-v1"):
+            with self.subTest(channel=channel):
+                entries = [entry for entry in sources
+                           if entry["repository"] == repository and entry["channel"] == channel]
+                self.assertEqual(len(entries), 1)
+                entry = entries[0]
+                with patch("tools.reference_host_policy.read_fixed_source_verification",
+                           return_value={"status": "NATIVE_SOURCE_CANDIDATE",
+                                         "tree_sha": entry["tree_sha"],
+                                         "source_ref": "fixture"}) as native:
+                    reader = object()
+                    result = resolve_fixed_reference(
+                        reader, policy, digest, repository=repository,
+                        channel=channel, policy_revision=digest,
+                    )
+                    self.assertEqual(result["status"], "RESOLVED")
+                    self.assertEqual(result["mode"], "CURRENT")
+                    for key in ("repository", "repository_id", "channel", "commit", "tree_sha"):
+                        self.assertEqual(result[key], entry[key])
+                    native.assert_called_once()
+                    actual_reader, required = native.call_args.args
+                    self.assertIs(actual_reader, reader)
+                    for key in ("repository", "repository_id", "channel", "commit",
+                                "branch", "workflow_id", "workflow_path"):
+                        self.assertEqual(getattr(required, key), entry[key])
+                    self.assertEqual(required.required_jobs, tuple(entry["required_jobs"]))
+                    self.assertEqual(required.policy_revision, digest)
+
+    def test_unapproved_host_fixture_and_wrong_pin_fail_before_native_read(self):
+        policy = (ACTION / "reference-host-policy.toml").read_bytes()
+        digest = (ACTION / "reference-host-policy.sha256").read_text().strip()
+        repository = "kinoko34077/kinotch-repository-base"
+        # A policy with only the existing stable source is not an approved host.
+        stable_only = (b'schema_version = 1\n\n[[sources]]\n'
+                       b'repository = "kinoko34077/kinotch-repository-base"\n'
+                       b'repository_id = 1380962239\nchannel = "stable-v1"\n'
+                       b'commit = "' + b'a' * 40 + b'"\ntree_sha = "' + b'b' * 40 +
+                       b'"\nbranch = "main"\nworkflow_id = 1\n'
+                       b'workflow_path = ".github/workflows/verify.yml"\nrequired_jobs = ["verify"]\n')
+        fixture_digest = hashlib.sha256(stable_only).hexdigest()
 
         class NoReader:
             def __getattr__(self, name):
                 raise AssertionError("Unapproved host must not query native evidence")
 
         result = resolve_fixed_reference(
-            NoReader(), policy, digest,
-            repository="kinoko34077/kinotch-repository-base",
-            channel="host-entry-v1", policy_revision=digest,
+            NoReader(), stable_only, fixture_digest, repository=repository,
+            channel="host-entry-v1", policy_revision=fixture_digest,
         )
         self.assertEqual(result, {"status": "BLOCKED", "reason": "REFERENCE_SOURCE_NOT_APPROVED"})
+        host = next(entry for entry in tomllib.loads(policy.decode("utf-8"))["sources"]
+                    if entry["repository"] == repository and entry["channel"] == "host-entry-v1")
+        bad_pin = ("1" if host["commit"][0] == "0" else "0") + host["commit"][1:]
+        self.assertEqual(resolve_fixed_reference(
+            NoReader(), policy, digest, repository=repository, channel="host-entry-v1",
+            policy_revision=digest, pinned_commit=bad_pin,
+        ), {"status": "BLOCKED", "reason": "REFERENCE_PIN_NOT_APPROVED"})
 
     def test_action_delegates_existing_owner_implementations(self):
         action = (ACTION / "action.yml").read_text()
