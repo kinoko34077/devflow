@@ -72,9 +72,13 @@ the launcher for future invocations. Example (paths are illustrative):
 The updater and shared `devflow_mcp_catalog.py` admission module are installed together at the protected entry point, after review and the one-time authorized migration (#805). The updater first checks the current release integrity and the persistent update hold. While held, `check` returns `HELD ACTIVE <sha>` or `HELD LEGACY` without fetching, staging or promotion. Otherwise it performs, in order:
 
 1. Restrict Git remote origin to `kinoko34077/devflow`.
-2. Compare GitHub's `main` SHA to newly fetched `origin/main`. Require
-   the unique successful `project-sync-tests.yml` main-push workflow run for
-   that exact SHA and both successful `verify` and `mcp-stdio-python311` jobs
+2. Read GitHub's `main` SHA. If it equals the already integrity-checked
+   active SHA, no new source is needed: skip Git fetch and return `UP_TO_DATE`
+   after the same exact CI check below. This is the GitHub observation at read
+   time, not a guarantee of later branch freshness. Otherwise compare that SHA
+   to newly fetched `origin/main` before staging. In both cases require the
+   unique successful `project-sync-tests.yml` main-push workflow run for that
+   exact SHA and both successful `verify` and `mcp-stdio-python311` jobs
    belonging to that run. Unrelated commit check-runs are not enumerated.
 3. Stage a Git archive of that SHA in a temporary new directory, without
    touching a running source clone or virtual environment.

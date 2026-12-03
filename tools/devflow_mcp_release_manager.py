@@ -370,7 +370,7 @@ def github_gate(gh: Path, sha: str) -> None:
         raise ReleaseError("required main-commit verification has not succeeded")
 
 
-def trusted_latest(repo: Path, gh: Path) -> str:
+def trusted_latest(repo: Path, gh: Path, *, active_sha: str | None = None) -> str:
     remote = run(["git", "-C", str(repo), "config", "--get", "remote.origin.url"])
     if remote not in ORIGIN_URLS:
         raise ReleaseError("Git source is not the trusted Devflow origin")
@@ -379,15 +379,19 @@ def trusted_latest(repo: Path, gh: Path) -> str:
         github_sha = validate_sha(branch["commit"]["sha"])
     except (KeyError, TypeError) as error:
         raise ReleaseError("GitHub main SHA unavailable") from error
-    # Never update the working tree (or its .venv). Only move origin/main.
-    run(
-        ["git", "-C", str(repo), "fetch", "--no-tags",
-         "origin", "+refs/heads/main:refs/remotes/origin/main"],
-        timeout=80,
-    )
-    local_sha = run(["git", "-C", str(repo), "rev-parse", "refs/remotes/origin/main"])
-    if local_sha != github_sha:
-        raise ReleaseError("GitHub main changed during source fetch; retry later")
+    # An already integrity-checked active release needs no new source.
+    # Still revalidate the exact GitHub CI gate below. Only a different SHA
+    # requires a fresh fetch and matching local ref before candidate staging.
+    if active_sha != github_sha:
+        # Never update the working tree (or its .venv). Only move origin/main.
+        run(
+            ["git", "-C", str(repo), "fetch", "--no-tags",
+             "origin", "+refs/heads/main:refs/remotes/origin/main"],
+            timeout=80,
+        )
+        local_sha = run(["git", "-C", str(repo), "rev-parse", "refs/remotes/origin/main"])
+        if local_sha != github_sha:
+            raise ReleaseError("GitHub main changed during source fetch; retry later")
     github_gate(gh, github_sha)
     return github_sha
 
@@ -530,7 +534,7 @@ def _promote_unlocked(
         require_integrity(root, state["sha"], state["tree_sha256"])
     if updates_held(root):
         return "HELD " + selection_label(state)
-    latest = trusted_latest(repo, gh)
+    latest = trusted_latest(repo, gh, active_sha=state["sha"] if state else None)
     if state is not None and state["sha"] == latest:
         return "UP_TO_DATE " + latest
     if state is not None:
