@@ -399,6 +399,8 @@ Do not update repository specification merely because a reviewer raised a possib
 
 Close the local Issue only when its own acceptance criteria are satisfied or it is explicitly cancelled/not planned.
 
+For a partial/non-terminal change, use a neutral reference (`Refs #123` or the existing `Owning-Issue: #123`) in the PR description, title, commit messages, and final merge/squash message. GitHub interprets closing keywords (including `fix` with an optional colon) in commit messages as well as PR descriptions; when the closing keyword is only in a commit message, the containing PR is not listed as a linked PR on the Issue. Before merging, inspect the actual message(s) that will enter the default branch, and for a squash use an explicit neutral title/body rather than automatically concatenating unsafe commit messages. Do not merge a message or linked PR that would close an Issue whose own acceptance remains unmet. Preserve intentional, justified completion and normal CI/review requirements; this is an application of the existing completion rule, not an additional approval or a separate writer. See [GitHub's closing-keyword rules](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue).
+
 Before closing:
 - verify merged/default-branch outcome when merge is part of acceptance;
 - record the accepted PR/commit;
