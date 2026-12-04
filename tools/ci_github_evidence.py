@@ -260,6 +260,23 @@ def _read_run_jobs(reader: GitHubReader, repository: str, run_id: int,
     return result
 
 
+def read_native_ci_observation(
+    reader: GitHubReader, repository: str, *,
+    pr_number: int | None = None, run_id: int | None = None,
+) -> dict:
+    """Shared CLI/MCP read-only observation, never a receipt or skip grant."""
+    if _id(pr_number) and run_id is None:
+        result = read_pr_verification(reader, repository, pr_number)
+    elif _id(run_id) and pr_number is None:
+        result = read_run_verification(reader, repository, run_id)
+    else:
+        raise ValueError("INVALID_CI_TARGET")
+    return result | {
+        "can_authorize_execution": False, "can_skip_verification": False,
+        "requires_source_revalidation": True,
+    }
+
+
 # This is a specific code-execution identity, not a mandatory dimension set
 # for metadata or external-state guarantees. Only a trusted host may supply
 # these measurements; a PR artifact, log line or user JSON is not a receipt.
