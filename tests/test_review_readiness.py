@@ -483,6 +483,50 @@ class CodexReviewEvidenceTests(unittest.TestCase):
         ).ready)
         self.assertEqual(exercise("USER_wrong")[3], set())
 
+    def test_ineligible_latest_summary_needs_no_editor_history_request(self):
+        old = codex_summary()
+        for latest in (
+            codex_summary(status="running", comment_id=802),
+            codex_summary(head=OTHER, comment_id=802),
+            codex_summary(unresolved=True, has_findings=True, comment_id=802),
+            codex_summary(has_findings=None, comment_id=802),
+            codex_summary(user_type="User", comment_id=802),
+            dict(codex_summary(comment_id=802), body=(
+                "<!-- codex-pull-request-review-summary -->\\n"
+                "<!-- codex-review-state:v1 {invalid} -->"
+            )),
+        ):
+            latest["node_id"] = "IC_latest"
+            latest["user"]["node_id"] = "BOT_authoritative"
+            with self.subTest(latest=latest):
+                for native in ([], [review()]):
+                    def api(request, timeout=20):
+                        url = request.full_url
+                        if url.endswith("/pulls/42"):
+                            payload = pr()
+                        elif "pulls/42/reviews?" in url:
+                            payload = native
+                        elif "issues/42/comments?" in url:
+                            payload = [old, latest]
+                        else:
+                            self.fail("Unexpected editor-history read: " + url)
+                        return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+                    with mock.patch.dict(review_readiness.os.environ,
+                                         {"GH_TOKEN": "fixture"}, clear=True):
+                        with mock.patch.object(review_readiness, "open_no_redirect",
+                                               side_effect=api) as reader:
+                            source, reviews, comments, verified = (
+                                review_readiness._github_review_packet("kinoko34077/devflow", 42)
+                            )
+                    self.assertEqual(reader.call_count, 3)
+                    self.assertEqual(verified, set())
+                    self.assertEqual(
+                        review_readiness.evaluate(source, reviews, comments,
+                                                  verified_codex_ids=verified).ready,
+                        bool(native),
+                    )
+
     def test_existing_gh_cli_is_used_without_new_credentials(self):
         comment = codex_summary()
         comment["node_id"] = "IC_from_gh"
