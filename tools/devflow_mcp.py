@@ -9,16 +9,19 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from pydantic import Field, ValidationError
 
-try:
-    from .agent_inbox import MAX_INBOX_TASKS
-    from .devflow_mcp_core import DEFAULT_OWNER, default_service
-    from .kaep_mailbox_codec import RECIPIENT_ORDER
-    from .private_ci_billing_mcp_read import get_configured_billing_observation
-except ImportError:  # direct script execution
-    from agent_inbox import MAX_INBOX_TASKS
-    from devflow_mcp_core import DEFAULT_OWNER, default_service
-    from kaep_mailbox_codec import RECIPIENT_ORDER
-    from private_ci_billing_mcp_read import get_configured_billing_observation
+# Direct-script and package startup must share one core module, including
+# DevflowMCPError. Never retry a failed package import under a second name.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.agent_inbox import MAX_INBOX_TASKS
+from tools.ci_github_evidence import read_native_ci_observation
+from tools.devflow_mcp_core import DEFAULT_OWNER, default_service
+from tools.kaep_mailbox_codec import RECIPIENT_ORDER
+from tools.private_ci_billing_mcp_read import get_configured_billing_observation
 
 SERVER_NAME = "KiNoTch Devflow"
 SERVER_VERSION = "1.0.0"
@@ -83,6 +86,12 @@ PositiveIssueNumber = Annotated[
         strict=True,
         description="Positive JSON integer GitHub Issue number; minimum value is 1.",
     ),
+]
+PositivePRNumber = Annotated[
+    int, Field(ge=1, strict=True, description="Positive JSON integer GitHub pull request number."),
+]
+PositiveRunID = Annotated[
+    int, Field(ge=1, strict=True, description="Positive JSON integer GitHub Actions run ID."),
 ]
 InboxLimit = Annotated[
     int,
@@ -405,6 +414,27 @@ def get_github_actions_billing_observation(
     advisory, not quota remaining proof or authorization to run Private CI.
     """
     return get_configured_billing_observation(include_amounts=include_amounts)
+
+
+@mcp.tool(annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+def get_ci_pr_evidence(repository: RepositoryName, pr_number: PositivePRNumber) -> dict[str, Any]:
+    """Observe current PR owner metadata validity and its candidate commit/tree separately.
+
+    Candidate status can be UNKNOWN, including when the live base has advanced.
+    No PR body, tested-tree proof, execution authority or permission to skip CI.
+    """
+    return read_native_ci_observation(_service().reader, repository, pr_number=pr_number)
+
+
+@mcp.tool(annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+def get_ci_run_evidence(repository: RepositoryName, run_id: PositiveRunID) -> dict[str, Any]:
+    """Observe one exact native Actions run and bounded latest job inventory.
+
+    OBSERVED means the source was read, not that it succeeded. PARTIAL/UNKNOWN
+    is not complete evidence. Native job success is not actual checkout or code
+    equivalence proof; this read cannot authorize execution or skip CI.
+    """
+    return read_native_ci_observation(_service().reader, repository, run_id=run_id)
 
 
 if __name__ == "__main__":

@@ -95,6 +95,10 @@ The server exposes only read operations:
 - `assess_outcome_observation(repository, issue_number, evidence)`
 - `get_sync_health()`
 - `get_github_actions_billing_observation(include_amounts=False)` (local private-cache read, no browser collection or GitHub mutation)
+- `get_ci_pr_evidence(repository, pr_number)`
+- `get_ci_run_evidence(repository, run_id)`
+
+The two native CI reads share the existing CLI observation implementation ([CI contract](../spec/CI_VERIFICATION_PLAN.md)). PR metadata/candidate identity and run/job status are separate from tested-tree evidence. Strict positive integer targets; no receipt, log, arbitrary URL or execution/skip authority. Inspect `status`, candidate and coverage fields; an observed failure is not a success.
 
 ### Workspace recipient TASK-cohort status and entries
 

@@ -9,12 +9,40 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import devflow_mcp  # noqa: E402
 from tools.agent_inbox import validate_inbox_options  # noqa: E402
-from tools.devflow_mcp_core import DevflowService  # noqa: E402
+from tools.devflow_mcp_core import DevflowService, DevflowMCPError  # noqa: E402
+from tests.test_ci_github_evidence import ReaderFixture, REPO  # noqa: E402
 
 
 class FixedReader:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        self.ci = ReaderFixture()
+        self.ci.pr["body"] += "\nPRIVATE_BODY_NOT_RETURNED"
+
+    def get_pull_request(self, repository, number):
+        if (repository, number) != (REPO, 7):
+            raise DevflowMCPError("fixture source unavailable")
+        return self.ci.reader.get_pull_request(repository, number)
+
+    def get_git_commit(self, repository, sha):
+        return self.ci.reader.get_git_commit(repository, sha)
+
+    def get_branch_head(self, repository, branch):
+        return self.ci.reader.get_branch_head(repository, branch)
+
+    def get_action_run(self, repository, run_id):
+        if repository != REPO or run_id not in (42, 43, 44):
+            raise DevflowMCPError("fixture source unavailable")
+        return self.ci.reader.get_action_run(repository, 42) | {
+            "id": run_id, "conclusion": "failure" if run_id == 43 else "success",
+        }
+
+    def get_latest_action_jobs(self, repository, run_id):
+        packet = self.ci.reader.get_latest_action_jobs(repository, 42)
+        return {
+            "total_count": 2 if run_id == 44 else 1,
+            "jobs": [job | {"run_id": run_id} for job in packet["jobs"]],
+        }
 
     def get_issue(self, repository: str, issue_number: int) -> dict[str, Any]:
         self.calls.append(
