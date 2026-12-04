@@ -97,7 +97,24 @@ function Find-BillingPage([string]$title, [string[]]$paths, [string]$requiredNam
 # A matching tab might be a stale previously opened Billing page. Refresh
 # that exact Chrome window, then require a new active document runtime ID.
 # No global keystrokes, alternate accounts, or navigation outside fixed URLs.
-function Refresh-BillingPage($page, [string]$title, [string[]]$paths, [string]$requiredName) {
+function Get-ActionsAccountBudgetRow([string[]]$names, [string]$account) {
+    # Exact account-scoped Actions row, never a neighboring SKU/repo row.
+    $rowPattern = '^Account ' + [regex]::Escape($account) + ' \p{P} Actions$'
+    $indices = @()
+    for($i=0; $i -lt $names.Length; $i++) {
+        if ($names[$i] -cmatch $rowPattern) { $indices += $i }
+    }
+    if ($indices.Count -ne 1 -or $indices[0]+2 -ge $names.Length) { return @{Failure='ACTIONS_ACCOUNT_BUDGET_ROW_NOT_VERIFIED'} }
+    $budgetAmount = $names[$indices[0]+1]
+    $budgetState = $names[$indices[0]+2]
+    if ($budgetAmount -cnotmatch '^\$[0-9,]+(?:\.[0-9]{1,2})? / \$[0-9,]+(?:\.[0-9]{1,2})? spent$' -or
+        $budgetState -cnotmatch '^[0-9]+% of budget limit used [0-9]+%(?: Usage blocked)?$') {
+        return @{Failure='ACTIONS_BUDGET_LAYOUT_CHANGED'}
+    }
+    return @{Failure=$null; Amount=$budgetAmount; State=$budgetState}
+}
+
+function Refresh-BillingPage($page, [string]$title, [string[]]$paths, [string]$requiredName, [switch]$RequireActionsBudgetRow) {
     $window = $page.Window
     $originalRuntimeId = ($page.Document.GetRuntimeId() -join ',')
     $jpReload = (-join @([char]0x518D, [char]0x8AAD, [char]0x307F, [char]0x8FBC, [char]0x307F))
@@ -118,6 +135,7 @@ function Refresh-BillingPage($page, [string]$title, [string[]]$paths, [string]$r
     )
     $deadline = [DateTime]::UtcNow.AddSeconds(25)
     do {
+        $lastBudgetFailure = $null
         try {
             if ($window.Current.Name -cne ($title + ' - Google Chrome') -or
                 (-not (Test-BillingAddress $window $paths)) -or
@@ -135,7 +153,17 @@ function Refresh-BillingPage($page, [string]$title, [string[]]$paths, [string]$r
                     $names -contains 'Your personal account' -and
                     $names -contains $requiredName -and
                     (Test-BillingAddress $window $paths)) {
-                    return [pscustomobject]@{Window=$window; Document=$docs[0]; Names=$names}
+                    if ($RequireActionsBudgetRow) {
+                        # The table header can precede the asynchronously loaded rows.
+                        # Stay within the existing reload deadline; never relax row identity.
+                        $budgetRow = Get-ActionsAccountBudgetRow $names $Account
+                        $lastBudgetFailure = $budgetRow.Failure
+                        if (-not $lastBudgetFailure) {
+                            return [pscustomobject]@{Window=$window; Document=$docs[0]; Names=$names; BudgetRow=$budgetRow}
+                        }
+                    } else {
+                        return [pscustomobject]@{Window=$window; Document=$docs[0]; Names=$names}
+                    }
                 }
             }
         } catch {
@@ -143,6 +171,7 @@ function Refresh-BillingPage($page, [string]$title, [string[]]$paths, [string]$r
         }
         Start-Sleep -Milliseconds 400
     } while ([DateTime]::UtcNow -lt $deadline)
+    if ($lastBudgetFailure) { throw $lastBudgetFailure }
     throw 'BILLING_FRESH_RELOAD_NOT_VERIFIED'
 }
 
@@ -199,21 +228,9 @@ try {
     Start-Process 'https://github.com/settings/billing/budgets'
     Start-Sleep -Milliseconds 1600
     $budgets = Find-BillingPage 'Budgets' @('/settings/billing/budgets') 'Budget table'
-    $budgets = Refresh-BillingPage $budgets 'Budgets' @('/settings/billing/budgets') 'Budget table'
-    $names = [string[]]$budgets.Names
-    # Exact account-scoped Actions row, never a neighboring SKU/repo row.
-    $rowPattern = '^Account ' + [regex]::Escape($Account) + ' \p{P} Actions$'
-    $indices = @()
-    for($i=0; $i -lt $names.Length; $i++) {
-        if ($names[$i] -cmatch $rowPattern) { $indices += $i }
-    }
-    if ($indices.Count -ne 1 -or $indices[0]+2 -ge $names.Length) { throw 'ACTIONS_ACCOUNT_BUDGET_ROW_NOT_VERIFIED' }
-    $budgetAmount = $names[$indices[0]+1]
-    $budgetState = $names[$indices[0]+2]
-    if ($budgetAmount -cnotmatch '^\$[0-9,]+(?:\.[0-9]{1,2})? / \$[0-9,]+(?:\.[0-9]{1,2})? spent$' -or
-        $budgetState -cnotmatch '^[0-9]+% of budget limit used [0-9]+%(?: Usage blocked)?$') {
-        throw 'ACTIONS_BUDGET_LAYOUT_CHANGED'
-    }
+    $budgets = Refresh-BillingPage $budgets 'Budgets' @('/settings/billing/budgets') 'Budget table' -RequireActionsBudgetRow
+    $budgetAmount = $budgets.BudgetRow.Amount
+    $budgetState = $budgets.BudgetRow.State
     if (-not (Test-BillingAddress $budgets.Window @('/settings/billing/budgets'))) { throw 'BUDGETS_PAGE_NAVIGATED' }
     # Only allowlisted strings, never DOM, page HTML, browser history or tokens.
     [ordered]@{
