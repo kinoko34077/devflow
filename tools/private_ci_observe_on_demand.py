@@ -38,7 +38,7 @@ def observe_private_ci_on_demand(
                 "LOCAL_MONTH_BILLING_BLOCK_REQUIRES_TRUSTED_RECHECK",
             )
         # The already-configured local UI observer can establish that its
-        # displayed included Compute and additional budget are both exhausted.
+        # displayed included Compute is at its limit and additional usage blocked.
         # REST summaries cannot establish that fact. Do not query them merely
         # to repeat an inconclusive observation. This is a fresh advisory HOLD,
         # not a persisted monthly flag, job-launch proof or dispatch authority.
