@@ -104,5 +104,24 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
         )
 
 
+    def test_draft_pr_lifecycle_skips_only_advisory_runner(self) -> None:
+        source = (ROOT / ".github" / "workflows" / "review-readiness.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("types: [opened, reopened, synchronize, edited, ready_for_review]", source)
+        self.assertIn("  pull_request_review:\n    types: [submitted, edited, dismissed]", source)
+        self.assertIn("  issue_comment:\n    types: [created, edited]", source)
+        gate = re.search(r"(?ms)^    if: >-\n(?P<expr>.*?)^    runs-on:", source)
+        self.assertIsNotNone(gate)
+        self.assertEqual(
+            " ".join(gate.group("expr").split()),
+            "(github.event_name != 'pull_request' || github.event.pull_request.draft == false) && "
+            "(github.event_name != 'issue_comment' || "
+            "(github.event.issue.pull_request != null && github.event.comment.user.id == 199175422))",
+        )
+        self.assertIn("python tools/review_readiness.py", source)
+        self.assertNotIn("continue-on-error:", source)
+
+
 if __name__ == "__main__":
     unittest.main()
