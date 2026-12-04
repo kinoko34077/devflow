@@ -412,7 +412,12 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
     comments = pages(f"issues/{pr_number}/comments")
     verified_bot_ids: set[int] = set()
     summary = _latest_codex_summary(comments)
-    if summary is not None and trusted_bot_edit_history(summary):
+    # A summary that cannot satisfy the existing exact-head review predicate
+    # cannot become admissible through editor-history verification.
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    if (summary is not None
+            and _verified_codex_summary(summary, head_sha)
+            and trusted_bot_edit_history(summary)):
         verified_bot_ids.add(summary["id"])
     return pr, reviews, comments, verified_bot_ids
 
