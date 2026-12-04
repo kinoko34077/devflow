@@ -156,6 +156,39 @@ class DevflowMCPToolContractTests(unittest.TestCase):
         self.assertIn("Strict JSON integer", inbox_offset_description)
         self.assertIn("numeric strings and floats are rejected", inbox_offset_description)
 
+    def test_direct_script_ci_observation_shares_core_exception_identity(self):
+        script = """
+import runpy
+import sys
+from types import SimpleNamespace
+
+namespace = runpy.run_path(sys.argv[1])
+error = namespace["default_service"].__globals__["DevflowMCPError"]
+
+class UnavailableReader:
+    def get_pull_request(self, repository, number):
+        raise error("fixture unavailable")
+    def get_action_run(self, repository, run_id):
+        raise error("fixture unavailable")
+
+namespace["_service"].__globals__["default_service"] = lambda: SimpleNamespace(
+    reader=UnavailableReader(),
+)
+from tools.devflow_mcp_core import DevflowMCPError
+assert error is DevflowMCPError
+for name in ("get_ci_pr_evidence", "get_ci_run_evidence"):
+    result = namespace[name]("kinoko34077/testapp", 7)
+    assert result["status"] == "UNKNOWN", result
+    assert result["can_skip_verification"] is False, result
+    assert result["can_authorize_execution"] is False, result
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script,
+             str(ROOT / "tools" / "devflow_mcp.py")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_stdio_native_ci_observation_preserves_scope_and_authority_boundary(self):
         repo = "kinoko34077/testapp"
         calls = [
