@@ -9,18 +9,19 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from pydantic import Field, ValidationError
 
-try:
-    from .agent_inbox import MAX_INBOX_TASKS
-    from .devflow_mcp_core import DEFAULT_OWNER, default_service
-    from .kaep_mailbox_codec import RECIPIENT_ORDER
-    from .private_ci_billing_mcp_read import get_configured_billing_observation
-except ImportError:  # direct script execution
-    from agent_inbox import MAX_INBOX_TASKS
-    from devflow_mcp_core import DEFAULT_OWNER, default_service
-    from kaep_mailbox_codec import RECIPIENT_ORDER
-    from private_ci_billing_mcp_read import get_configured_billing_observation
+# Direct-script and package startup must share one core module, including
+# DevflowMCPError. Never retry a failed package import under a second name.
+if not __package__:
+    import sys
+    from pathlib import Path
 
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.agent_inbox import MAX_INBOX_TASKS
 from tools.ci_github_evidence import read_native_ci_observation
+from tools.devflow_mcp_core import DEFAULT_OWNER, default_service
+from tools.kaep_mailbox_codec import RECIPIENT_ORDER
+from tools.private_ci_billing_mcp_read import get_configured_billing_observation
 
 SERVER_NAME = "KiNoTch Devflow"
 SERVER_VERSION = "1.0.0"
