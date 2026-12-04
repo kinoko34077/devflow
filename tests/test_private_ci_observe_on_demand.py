@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from tools.private_ci_billing_mcp_read import CACHE_ENV, ACCOUNT
+from tools.private_ci_billing_ui import normalize_ui
 
 from tools.private_ci_billing_block import JobLaunchReceipt
 from tools.private_ci_billing_store import LocalBillingObservationStore
@@ -129,6 +132,49 @@ class OnDemandObservationTests(unittest.TestCase):
         result = self.observe(opener)
         self.assertEqual((result.status, result.action), ("HOLD", "HOLD"))
         self.assertEqual(opener.calls, 0)
+
+
+    def test_current_ui_exhaustion_reuses_validated_cache_without_rest_or_flag(self):
+        cache = self.path.parent / "observation.json"
+        raw = {
+            "account": ACCOUNT,
+            "period": "Gross metered usage for October 1 - October 31, 2026.",
+            "discount_period": "Included usage discounts for October 1 - October 31, 2026.",
+            "gross": "$12", "included_discount": "$12", "consumed": "$12",
+            "actions_discount": "$12", "billable": "$0",
+            "compute": "$12 used / $12 included",
+            "storage": "0 GB used / 0.5 GB included",
+            "budget_amount": "$0 / $0 spent",
+            "budget_state": "100% of budget limit used 100% Usage blocked",
+        }
+        observed = normalize_ui(raw, ACCOUNT, NOW)
+        cache.write_text(json.dumps(observed), encoding="utf-8")
+        with patch.dict("os.environ", {CACHE_ENV: str(cache)}):
+            opener = FakeOpener()
+            first = observe_private_ci_on_demand(ACCOUNT, NOW, "", self.path, opener=opener)
+            self.assertEqual((first.status, first.action, first.reason),
+                ("HOLD", "HOLD", "CURRENT_UI_COMPUTE_LIMIT_AND_BUDGET_BLOCKED"))
+            self.assertFalse(first.queried_github_billing)
+            self.assertEqual(opener.calls, 0)
+            store = LocalBillingObservationStore(self.path)
+            self.assertIsNone(store.read_monthly_block(ACCOUNT, NOW))
+            self.assertIsNone(store.read_daily(ACCOUNT, NOW))
+            for instant in (NOW + timedelta(hours=13),
+                            datetime(2026, 11, 1, tzinfo=timezone.utc),
+                            NOW - timedelta(seconds=1)):
+                self.assertEqual(observe_private_ci_on_demand(
+                    ACCOUNT, instant, "", self.path, opener=opener).action, "QUERY_BILLING_ERROR")
+            self.assertEqual(self.observe(opener, token="").action, "QUERY_BILLING_ERROR")
+            for variant in (
+                {**observed, "account": "wrong-owner"},
+                {**observed, "verified_for_dispatch": True},
+                normalize_ui({**raw, "compute": "$11 used / $12 included"}, ACCOUNT, NOW),
+                normalize_ui({**raw, "budget_state": "100% of budget limit used 100%"}, ACCOUNT, NOW),
+            ):
+                cache.write_text(json.dumps(variant), encoding="utf-8")
+                self.assertEqual(observe_private_ci_on_demand(
+                    ACCOUNT, NOW, "", self.path, opener=opener).action, "QUERY_BILLING_ERROR")
+            self.assertEqual(opener.calls, 0)
 
 
 if __name__ == "__main__":
