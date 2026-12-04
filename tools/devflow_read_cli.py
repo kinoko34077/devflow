@@ -11,7 +11,7 @@ import sys
 from typing import Any
 
 from tools import agent_inbox
-from tools.ci_github_evidence import read_pr_verification, read_run_verification
+from tools.ci_github_evidence import read_native_ci_observation
 from tools.devflow_mcp_core import DevflowMCPError, default_service, normalize_repository
 from tools.devflow_read_errors import SAFE_READ_FAILURE_CODES, SAFE_ARGUMENT_FAILURE_CODES, failure_reason_code
 from tools.goal_plan_assessment import PlanAssessmentError, assess_plan, parse_plan_json
@@ -62,11 +62,9 @@ def read_operation(
                 or include_recent_kaep is not False or include_published_supply is not False
                 or mapped_request is not None or allowed_repositories is not None):
             raise ValueError("CI_OPTIONS_CONFLICT")
-        observe = read_pr_verification if operation == "ci-pr-evidence" else read_run_verification
-        result = observe(service.reader, *ci_target)
-        # Native status and current candidate metadata are observations only.
-        return result | {"can_authorize_execution": False, "can_skip_verification": False,
-                         "requires_source_revalidation": True}
+        return read_native_ci_observation(
+            service.reader, ci_target[0], pr_number=pr_number, run_id=run_id,
+        )
     if operation == "mapped-read":
         if (repository is not None or recipient != "codex" or limit != MAX_INBOX_LIMIT
                 or offset != 0 or work_status is not None or issue_number is not None
