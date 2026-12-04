@@ -29,6 +29,11 @@ class MobileActionsContractTests(unittest.TestCase):
         self.assertIn('href="./style.css"', self.html)
         self.assertIn('src="./control.js" defer', self.html)
         self.assertIn('href="./manifest.webmanifest"', self.html)
+        self.assertIn('href="./icon.svg"', self.html)
+        for name in ('icon.svg', 'kaep-icon.svg'):
+            self.assertTrue((ROOT / name).is_file())
+            self.assertFalse((ROOT / name).is_symlink())
+            self.assertIn(b'<svg', (ROOT / name).read_bytes())
         self.assertIn("env(safe-area-inset-top)", self.css)
         self.assertIn("env(safe-area-inset-bottom)", self.css)
         self.assertIn("@media(max-width:450px)", self.css)
@@ -78,6 +83,7 @@ class MobileActionsContractTests(unittest.TestCase):
         self.assertEqual(self.manifest["display"], "standalone")
         self.assertEqual(self.manifest["lang"], "ja")
         self.assertNotIn("shortcuts", self.manifest)
+        self.assertEqual(self.manifest["icons"], [{"src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}])
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
     def test_javascript_syntax_and_live_enrollment_parser(self):
