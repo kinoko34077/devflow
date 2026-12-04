@@ -45,6 +45,7 @@ JSONは現行のPR metadata/candidateまたはrun/jobの観測に限定し、can
 - `TrustedExecutionReceipt` は保護された収集側が実際のテスト対象・入力・実行時環境と証拠鮮度を計測・認証して渡す内部型。型や自己申告のhash自体は真正性を証明しない。未信頼PRコードが生成したartifact・stdout・任意JSONをreceiptとして採用しない。公開CLI/MCP受付・真正receipt生成・永続化はこの段階では未接続。
 - repo/guarantee、run ID・workflow ID/path/event/head、最新job一覧上のjob ID/name/attemptを照合する。jobの実checkout SHAは既存GitHubReaderのcommit GETでtreeを再確認。PR event headのtreeをtested_treeへ転記しない。欠落・不一致・不正・部分観測はUNKNOWN/HOLDで当該保証の省略不可。
 - 正常結合後のみtested_treeを返し、既存 `assess_verification` で要求の全入力と観測・現在結果・期限を比較する。現行workflow/jobの非成功は成功証拠にならず、期限切れやidentity差はRUN。REUSE_CANDIDATEは既存gateの解除ではない。原典再検証が必要。
+- 保護collector側の実ファイル測定素材として `measure_execution_input_files` を内部追加する。独立確認済みtree SHAと、ownerが必要入力を完全に選んだ4 group（recipe/environment/dependencies/policy）の論理名→canonical絶対regular fileを受け、実bytes SHA-256・size・modeを論理名順で正規化し各group digestに結合する。物理pathはidentityに含めない。欠落・空group・redirect・非regular file・検知された測定中変化は拒否。既存の `ExecutionInputs` を返すだけで、依存探索・環境の完全性・実checkout証明・隔離・真正receipt発行/認証・CI省略は別。入力pathは保護ownerだけが選択し、候補コード/CLI/MCP入力から受け付けない。配布marker互換の `release_tree_digest` は変更しない。
 - 本段階のfixtureは信頼済み収集側を模擬し、結合と同等判定のみ実証する。実GitHub runに真正receiptがない場合は従来通りtested_tree未知。次に保護された実行主体による測定・証拠配送・認証の実証を行う。既存MCP専用release gate、CI実行、権限、公開、保存、consumerは変更しない。
 
 

@@ -10,7 +10,10 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import stat
 from typing import Any
 
 from tools.ci_verification_plan import Observation, Requirement, assess_verification
@@ -294,6 +297,76 @@ class ExecutionInputs:
             for v in (self.recipe_sha256, self.environment_sha256,
                       self.dependencies_sha256, self.policy_sha256)
         )
+
+
+class ExecutionMeasurementError(ValueError):
+    """A protected input could not be measured; no usable identity."""
+
+
+def _file_stat_identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _measure_input_group(files: dict[str, Path]) -> str:
+    """Measure owner-selected regular files by logical name, not host path.
+
+    The caller owns the complete input set and protects it against concurrent
+    mutation and redirection. These checks are not an isolation mechanism.
+    """
+    if (type(files) is not dict or not files
+            or not all(_text(name) and isinstance(path, Path)
+                       for name, path in files.items())):
+        raise ExecutionMeasurementError("EXECUTION_INPUT_GROUP_INVALID")
+    entries = {}
+    for name, path in sorted(files.items()):
+        try:
+            if not path.is_absolute() or path.resolve(strict=True) != path:
+                raise ExecutionMeasurementError("EXECUTION_INPUT_PATH_NOT_CANONICAL")
+            initial = path.lstat()
+            if not stat.S_ISREG(initial.st_mode):
+                raise ExecutionMeasurementError("EXECUTION_INPUT_NOT_REGULAR_FILE")
+            digest = hashlib.sha256()
+            size = 0
+            # Only an independently protected host may supply these paths.
+            with path.open("rb") as stream:
+                if _file_stat_identity(os.fstat(stream.fileno())) != _file_stat_identity(initial):
+                    raise ExecutionMeasurementError("EXECUTION_INPUT_CHANGED")
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    size += len(chunk)
+                final = os.fstat(stream.fileno())
+            if (size != initial.st_size
+                    or _file_stat_identity(final) != _file_stat_identity(initial)
+                    or _file_stat_identity(path.lstat()) != _file_stat_identity(initial)):
+                raise ExecutionMeasurementError("EXECUTION_INPUT_CHANGED")
+        except (OSError, RuntimeError) as error:
+            raise ExecutionMeasurementError("EXECUTION_INPUT_UNAVAILABLE") from error
+        entries[name] = {
+            "sha256": digest.hexdigest(), "size": size,
+            "mode": stat.S_IMODE(initial.st_mode),
+        }
+    return _digest({"schema": "execution-input-files.v1", "files": entries})
+
+
+def measure_execution_input_files(
+    tree_sha: str, *, recipe: dict[str, Path], environment: dict[str, Path],
+    dependencies: dict[str, Path], policy: dict[str, Path],
+) -> ExecutionInputs:
+    """Measure actual bytes for the four complete, protected input groups.
+
+    The owner independently verifies the tested checkout tree and selects
+    every relevant file, including runtime/command/config inputs represented
+    by protected manifests if necessary. No dependency discovery, checkout
+    proof, execution, receipt authentication or skip authorization here.
+    Missing or unmeasurable groups fail rather than producing a partial hash.
+    """
+    if not _sha(tree_sha):
+        raise ExecutionMeasurementError("EXECUTION_TREE_IDENTITY_INVALID")
+    return ExecutionInputs(
+        tree_sha, _measure_input_group(recipe), _measure_input_group(environment),
+        _measure_input_group(dependencies), _measure_input_group(policy),
+    )
 
 
 @dataclass(frozen=True)
