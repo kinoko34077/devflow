@@ -370,7 +370,12 @@ class FixedSourceEvidenceTests(unittest.TestCase):
         self.assertFalse(r["can_authorize_execution"])
         self.assertIsNone(r["tested_tree"])
         self.assertTrue(r["requires_source_revalidation"])
-        self.assertEqual(len(self.f.calls), 5)
+        self.assertEqual(self.f.calls, [
+            f"/repos/{REPO}/actions/workflows/13/runs",
+            f"/repos/{REPO}/actions/runs/42/jobs",
+            f"/repos/{REPO}/actions/runs/42",
+            f"/repos/{REPO}/git/commits/{MERGE}",
+        ])
         self.assertIn("head_sha=" + MERGE, self.f.fixed_query)
         self.assertIn("event=push", self.f.fixed_query)
         self.assertIn("branch=main", self.f.fixed_query)
@@ -417,6 +422,17 @@ class FixedSourceEvidenceTests(unittest.TestCase):
         self.f.workflow_runs = None
         self.f.jobs["total_count"] = 2
         self.assertEqual(self.read()["reason"], "FIXED_SOURCE_RUN_CHANGED_OR_INCOMPLETE")
+
+    def test_final_exact_run_read_is_required(self):
+        self.f.failed.add(f"/repos/{REPO}/actions/runs/42")
+        result = self.read()
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["reason"], "FIXED_SOURCE_RUN_CHANGED_OR_INCOMPLETE")
+        self.assertEqual(self.f.calls, [
+            f"/repos/{REPO}/actions/workflows/13/runs",
+            f"/repos/{REPO}/actions/runs/42/jobs",
+            f"/repos/{REPO}/actions/runs/42",
+        ])
 
     def test_missing_duplicate_or_unsuccessful_required_job(self):
         self.assertEqual(self.read(replace(self.required, required_jobs=("missing",)))
@@ -488,7 +504,7 @@ required_jobs = ["verify"]
             self.assertEqual(result["commit"], MERGE)
             self.assertEqual(result["tree_sha"], TREE)
             self.assertTrue(result["requires_source_revalidation"])
-        self.assertEqual(len(self.f.calls), 10)
+        self.assertEqual(len(self.f.calls), 8)
 
     def test_policy_identity_and_request_scope_rejected_before_read(self):
         cases = [

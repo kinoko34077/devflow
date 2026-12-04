@@ -178,6 +178,12 @@ def read_run_verification(reader: GitHubReader, repository: str, run_id: int) ->
     identity = _run_identity(run, repository, run_id)
     if identity is None:
         return _read_failure("RUN_IDENTITY_UNPROVEN")
+    return _read_run_jobs(reader, repository, run_id, run, identity)
+
+
+def _read_run_jobs(reader: GitHubReader, repository: str, run_id: int,
+                   run: dict, identity: dict) -> dict:
+    """Use a validated native run observation; re-read the exact run after jobs."""
     source = f"https://github.com/{repository}/actions/runs/{run_id}"
     result = {
         "status": "OBSERVED",
@@ -446,8 +452,9 @@ def read_fixed_source_verification(
         required.commit, required.workflow_id, required.workflow_path, "push"
     ):
         return result("UNKNOWN", "FIXED_SOURCE_RUN_IDENTITY_UNPROVEN")
-    # Reuse the original observer, including latest jobs and run revalidation.
-    native = read_run_verification(reader, repository, run_id)
+    # The unique, identity-checked workflow listing is already a native
+    # observation. Reuse it, retaining the exact run GET after latest jobs.
+    native = _read_run_jobs(reader, repository, run_id, record, identity)
     if (native.get("status") != "OBSERVED" or native.get("job_coverage") != "COMPLETE_PAGE"
             or native.get("run") != identity):
         return result("UNKNOWN", "FIXED_SOURCE_RUN_CHANGED_OR_INCOMPLETE")
