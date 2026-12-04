@@ -93,12 +93,12 @@ class DevflowMCPToolContractTests(unittest.TestCase):
 
         current = _tool_map(listed.tools)
         baseline = {tool["name"]: tool for tool in self.baseline["tools"]}
-        # Previously accepted 15-tool schema/order stays unchanged. The new
-        # personal billing observation is strictly additive, not a replacement.
+        # Previously accepted 15-tool schema/order stays unchanged. The
+        # separately scoped billing and native CI reads are strictly additive.
         self.assertEqual(list(current)[:len(baseline)], list(baseline))
         self.assertEqual(
             list(current)[len(baseline):],
-            ["get_github_actions_billing_observation"],
+            ["get_github_actions_billing_observation", "get_ci_pr_evidence", "get_ci_run_evidence"],
         )
         private_read = current["get_github_actions_billing_observation"]
         self.assertIn("UNKNOWN", private_read["description"])
@@ -155,6 +155,47 @@ class DevflowMCPToolContractTests(unittest.TestCase):
         self.assertIn("numeric strings and floats are rejected", inbox_limit_description)
         self.assertIn("Strict JSON integer", inbox_offset_description)
         self.assertIn("numeric strings and floats are rejected", inbox_offset_description)
+
+    def test_stdio_native_ci_observation_preserves_scope_and_authority_boundary(self):
+        repo = "kinoko34077/testapp"
+        calls = [
+            ("get_ci_pr_evidence", {"repository": repo, "pr_number": 7}),
+            *[("get_ci_run_evidence", {"repository": repo, "run_id": n})
+              for n in (42, 43, 44, 45)],
+            ("get_ci_pr_evidence", {"repository": repo, "pr_number": True}),
+            ("get_ci_run_evidence", {"repository": repo, "run_id": "42"}),
+            ("get_ci_run_evidence", {"repository": repo, "run_id": 0}),
+        ]
+        _, listed, replies = stdio_exchange(calls)
+        tools = _tool_map(listed.tools)
+        for name, target in (("get_ci_pr_evidence", "pr_number"),
+                             ("get_ci_run_evidence", "run_id")):
+            tool = tools[name]
+            self.assertTrue(tool["annotations"]["readOnlyHint"])
+            self.assertFalse(tool["annotations"]["destructiveHint"])
+            self.assertEqual(set(tool["inputSchema"]["required"]), {"repository", target})
+            self.assertEqual(tool["inputSchema"]["properties"][target]["minimum"], 1)
+        for reply in replies[:5]:
+            self.assertFalse(reply.is_error)
+            result = reply.structured_content
+            self.assertFalse(result["can_authorize_execution"])
+            self.assertFalse(result["can_skip_verification"])
+            self.assertTrue(result["requires_source_revalidation"])
+            self.assertIsNone(result.get("tested_tree"))
+        pr_result, run_result, failed, partial, unknown = [
+            reply.structured_content for reply in replies[:5]
+        ]
+        self.assertEqual(pr_result["metadata"]["status"], "VALID")
+        self.assertEqual(pr_result["candidate"]["kind"], "SYNTHETIC_MERGE")
+        self.assertNotIn("PRIVATE_BODY_NOT_RETURNED", json.dumps(pr_result))
+        self.assertEqual(run_result["jobs"][0]["native_decision"]["action"], "REUSE_CANDIDATE")
+        self.assertEqual(run_result["code_equivalence"]["status"], "UNKNOWN")
+        self.assertEqual(failed["run"]["conclusion"], "failure")
+        self.assertEqual(failed["native_run_decision"]["action"], "RUN")
+        self.assertEqual(partial["status"], "PARTIAL")
+        self.assertEqual(unknown["status"], "UNKNOWN")
+        for reply in replies[5:]:
+            self.assertTrue(reply.is_error)
 
     def test_stdio_billing_tool_status_and_strict_details_flag(self):
         _, _, replies = stdio_exchange([
