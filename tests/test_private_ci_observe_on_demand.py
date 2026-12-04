@@ -151,7 +151,7 @@ class OnDemandObservationTests(unittest.TestCase):
         cache.write_text(json.dumps(observed), encoding="utf-8")
         with patch.dict("os.environ", {CACHE_ENV: str(cache)}):
             opener = FakeOpener()
-            first = observe_private_ci_on_demand(ACCOUNT, NOW, "", self.path, opener=opener)
+            first = observe_private_ci_on_demand(ACCOUNT, NOW, "fixture", self.path, opener=opener)
             self.assertEqual((first.status, first.action, first.reason),
                 ("HOLD", "HOLD", "CURRENT_UI_COMPUTE_LIMIT_AND_BUDGET_BLOCKED"))
             self.assertFalse(first.queried_github_billing)
