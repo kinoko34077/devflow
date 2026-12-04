@@ -13,8 +13,8 @@ on:
   workflow_dispatch:
 
 
-# The single Pages artifact contains the five mobile/status files plus only
-# these public, redacted KAEP candidate views: kaep/index.html, kaep/index.json.
+# The isolated artifact contains mobile/status files and two approved icons,
+# plus only the public redacted KAEP candidate views: kaep/index.html, kaep/index.json.
 # Manual publication refresh is owner-only. No issue dispatch/write, secret,
 # recurring schedule, new credential, or liveness enrollment.
 permissions:
@@ -45,7 +45,7 @@ jobs:
       - name: Verify mobile-only source and tests
         run: |
           python -m unittest tests.test_mobile_actions_control
-          for f in index.html control.js style.css manifest.webmanifest; do
+          for f in index.html control.js style.css manifest.webmanifest icon.svg kaep-icon.svg; do
             test -f "docs/mobile-actions/$f"
             test ! -L "docs/mobile-actions/$f"
           done
@@ -55,10 +55,12 @@ jobs:
           set -euo pipefail
           out="${RUNNER_TEMP}/mobile-actions-public"
           mkdir -p "$out"
-          for f in index.html control.js style.css manifest.webmanifest; do
+          for f in index.html control.js style.css manifest.webmanifest icon.svg kaep-icon.svg; do
             cp -- "docs/mobile-actions/$f" "$out/$f"
           done
-          test "$(find "$out" -type f | wc -l)" -eq 4
+          test "$(find "$out" -type f | wc -l)" -eq 6
+          cmp -- docs/mobile-actions/icon.svg "$out/icon.svg"
+          cmp -- docs/mobile-actions/kaep-icon.svg "$out/kaep-icon.svg"
           test "$(find "$out" -type l | wc -l)" -eq 0
       - name: Generate sanitized, timestamped first-party status snapshot
         env:
@@ -73,7 +75,7 @@ jobs:
           assert report["source"] == "github-actions-build"
           assert "token" not in report and "body" not in report
           PY
-          test "$(find "$RUNNER_TEMP/mobile-actions-public" -type f | wc -l)" -eq 5
+          test "$(find "$RUNNER_TEMP/mobile-actions-public" -type f | wc -l)" -eq 7
           test "$(find "$RUNNER_TEMP/mobile-actions-public" -type l | wc -l)" -eq 0
       - name: Generate bounded public KAEP Issue list (GET-only)
         env:
@@ -139,7 +141,7 @@ jobs:
                      for row in doc["rows"])
           print("PUBLIC_KAEP_AGENT_INDEX_VALIDATED", doc["status"], len(doc["rows"]))
           PY
-          test "$(find "$out" -type f | wc -l)" -eq 7
+          test "$(find "$out" -type f | wc -l)" -eq 9
           test "$(find "$out" -type l | wc -l)" -eq 0
       - name: Upload exact isolated artifact
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
