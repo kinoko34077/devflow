@@ -96,9 +96,28 @@ def slot_for(schedule, t):
     tick = int(t.timestamp()) // period * period
     return stamp(dt.datetime.fromtimestamp(tick, dt.timezone.utc))
 
+def compare_slots(slot, previous):
+    """Compare aware slot instants; malformed previous state is not new work."""
+    try:
+        current = dt.datetime.fromisoformat(slot)
+        prior = dt.datetime.fromisoformat(previous)
+        if current.utcoffset() is None or prior.utcoffset() is None:
+            return None
+        return (current > prior) - (current < prior)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def eligible(j, old, t):
     slot = slot_for(j["schedule"], t)
-    if old.get("slot") != slot:
+    if not old:
+        return True
+    order = compare_slots(slot, old.get("slot"))
+    # Preserve the last observed slot across a backwards clock adjustment.
+    # A manual forced run remains an explicit operator override.
+    if order is None or order < 0:
+        return False
+    if order > 0:
         return True
     if old.get("status") in ("SUCCESS", "HOLD"):
         return False
@@ -190,7 +209,7 @@ def dispatch(jobs, state_dir, *, only=None, force=False, clock=now, run=execute)
                 continue
             slot = slot_for(j["schedule"], t)
             entry = {"slot":slot, "status":"RUNNING", "started_at":stamp(t),
-                     "attempts":(old.get("attempts",0) if old.get("slot")==slot else 0)+1}
+                     "attempts":(old.get("attempts",0) if compare_slots(slot, old.get("slot"))==0 else 0)+1}
             state[ident] = entry
             save(path,state)
             try:

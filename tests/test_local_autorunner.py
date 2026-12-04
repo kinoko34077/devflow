@@ -54,6 +54,50 @@ class RunnerTests(unittest.TestCase):
         old={"slot":runner.slot_for(j["schedule"],T),"status":"FAILED","attempts":3,"started_at":runner.stamp(T)}
         self.assertFalse(runner.eligible(j,old,T+dt.timedelta(hours=1)))
         self.assertTrue(runner.eligible(j,old,T+dt.timedelta(days=1)))
+    def test_backward_clock_preserves_last_slot_and_resumes_next_slot(self):
+        for schedule, step in (
+                ({"type":"interval","minutes":60}, dt.timedelta(hours=1)),
+                ({"type":"daily","at":"04:00"}, dt.timedelta(days=1))):
+            with self.subTest(schedule=schedule), TemporaryDirectory() as d:
+                root=Path(d)
+                j={"id":"a","enabled":True,"schedule":schedule}
+                seen=[]
+                def run(job):
+                    seen.append(job["id"])
+                    return 0
+                self.assertEqual(runner.dispatch([j],root,clock=lambda:T,run=run),0)
+                before=(root/"state.json").read_bytes()
+                for at in (T-step, T, T-step):
+                    self.assertEqual(runner.dispatch([j],root,clock=lambda:at,run=run),0)
+                    self.assertEqual(before,(root/"state.json").read_bytes())
+                self.assertEqual(seen,["a"])
+                self.assertEqual(runner.dispatch([j],root,clock=lambda:T+step,run=run),0)
+                self.assertEqual(seen,["a","a"])
+                self.assertEqual(len((root/"activity.jsonl").read_text().splitlines()),2)
+
+    def test_equivalent_slot_offset_preserves_retry_count(self):
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            j={"id":"a","enabled":True,"schedule":{"type":"interval","minutes":60}}
+            at=T.replace(minute=5)
+            slot=dt.datetime.fromisoformat(runner.slot_for(j["schedule"],at))
+            old={"slot":slot.astimezone(dt.timezone(dt.timedelta(hours=9))).isoformat(),
+                 "status":"FAILED","attempts":2,"started_at":runner.stamp(at)}
+            runner.save(root/"state.json",{"a":old})
+            self.assertFalse(runner.eligible(j,old,at+dt.timedelta(minutes=5)))
+            self.assertTrue(runner.eligible(j,old,at+dt.timedelta(minutes=31)))
+            self.assertEqual(runner.dispatch([j],root,clock=lambda:at+dt.timedelta(minutes=31),run=lambda _:1),1)
+            state=runner.load(root/"state.json",{})["a"]
+            self.assertEqual(state["attempts"],3)
+            self.assertFalse(runner.eligible(j,state,at+dt.timedelta(minutes=32)))
+
+    def test_invalid_or_future_previous_slot_is_not_new_work(self):
+        j=job("a")
+        for previous in (None,"invalid","2026-11-23T04:00:00", "2026-11-25T04:00:00+09:00"):
+            with self.subTest(previous=previous):
+                self.assertFalse(runner.eligible(j,{"slot":previous,"status":"SUCCESS"},T))
+        self.assertTrue(runner.eligible(j,{},T))
+
     def test_interval_slot(self):
         self.assertEqual(runner.slot_for({"type":"interval","minutes":60},T),"2026-11-24T01:00:00+00:00")
 
