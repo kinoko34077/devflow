@@ -84,3 +84,5 @@ JSONは現行のPR metadata/candidateまたはrun/jobの観測に限定し、can
 固定remote action package内の共通Python package供給：`run.sh` が既に配置する `host/devflow-source` を、最終のBase verificationプロセスとその子プロセスの `PYTHONPATH` に設定する。呼出元の検索パスは継承せず、bytecode生成を抑止する。共通packageの欠落は実行前に拒否する。取得・版選択・承認resolverは追加せず、同じimmutable action SHAのpackageを利用する。信頼側resolver/stagingは従来の隔離Python呼出のまま。consumerのimport経路を保護済みreceiptやコード実行権限の証明として扱わない。実schedulerの供給・個別consumerのテスト収集設定・本番採用は別受入。
 
 既存native Verifyを保持する移行期（Windowsを含む）では同じ固定remote actionの `mode: package-path` が、runnerが既に取得した共通packageの絶対rootを `pythonpath` outputで返す。追加checkout/API・Base版解決・認証・job全体の環境変更・テスト実行・CI判定は行わない。未知mode、不変SHA以外、必要package欠落は拒否する。既存callerは検証stepの `PYTHONPATH` にoutput、`PYTHONDONTWRITEBYTECODE=1` を設定するだけで、固有テスト・OS/matrix・required context・legacy Baseを維持する。既定の `verify` は従来通りLinuxの保護host候補を実行する。これは固定action供給の参照入口であり、独立したnative source admission・強隔離・真正receipt・PC実運用の承認を意味しない。
+
+中央Verifyの実行Action素材 `actions/reference-verify/**` と生成元 `templates/bootstrap/verify.yml` は既存Required main pushの対象とする。中央素材だけを更新しても固定版のnative証拠が欠落しないための入力範囲であり、別workflow/job・イベント種別・権限・実行許可を追加しない。既存consumerの保護workflowは変更しない。
