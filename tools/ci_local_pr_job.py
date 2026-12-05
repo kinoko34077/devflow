@@ -39,6 +39,7 @@ _MODULE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*\Z")
 _ROOT = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
 _FULL_GUARANTEE = "fixed-local-stdlib-git.v1"
 _PROJECTED_GUARANTEE = "fixed-local-stdlib-git-projection.v1"
+_UNIT_GUARANTEE = "fixed-local-stdlib-unit.v1"
 _MAX_ARCHIVE = 128 * 1024**2
 _MAX_JSON = 16 * 1024**2
 _GH = "/usr/bin/gh"
@@ -108,6 +109,8 @@ class Policy:
 
 
 def guarantee(policy: Policy) -> str:
+    if policy.recipe.cli_module is None:
+        return _UNIT_GUARANTEE
     return _PROJECTED_GUARANTEE if policy.source_roots else _FULL_GUARANTEE
 
 
@@ -134,11 +137,15 @@ def parse_policy(raw: bytes, expected_sha256: str) -> Policy:
                 or not all(_match(_ROOT, root) and root not in (".", "..", ".git") for root in roots)
                 or roots != sorted(set(roots)) or not {".github", "src", "tests"} <= set(roots)):
             raise JobError("PROJECTION_SCOPE_INVALID")
-    if (set(obj) != keys or schema not in ("local-python-pr-job.v1", "local-python-pr-job.v2")
+    unit_only = schema == "local-python-pr-job.v3"
+    if unit_only and (obj.get("private") is not True or obj.get("cli_module") is not None):
+        raise JobError("UNIT_RECIPE_INVALID")
+    if (set(obj) != keys or schema not in ("local-python-pr-job.v1", "local-python-pr-job.v2", "local-python-pr-job.v3")
             or not _match(_REPO, repo) or ".." in repo or repo.endswith(".git")
             or not _positive(obj["repository_id"]) or type(obj["private"]) is not bool
             or not _positive(obj["pr"]) or not _match(_SHA, obj["head"])
-            or not _match(_SHA, obj["workflow_blob"]) or not _match(_MODULE, obj["cli_module"])):
+            or not _match(_SHA, obj["workflow_blob"])
+            or (not unit_only and not _match(_MODULE, obj["cli_module"]))):
         raise JobError("POLICY_INVALID")
     assets = obj["runtime_assets"]
     if type(assets) is not list or not 1 <= len(assets) <= 3:

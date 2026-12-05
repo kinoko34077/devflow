@@ -447,3 +447,17 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(result["source_roots"],[".github","src","tests"])
         self.assertNotEqual(result["guarantee"],"fixed-local-stdlib-git.v1")
         self.assertFalse(result["can_authorize_merge"])
+
+    def test_unit_only_policy_distinct_private_full_tree(self):
+        from tools.ci_local_pr_job import guarantee
+        from tools.ci_local_python import verification_steps
+        p=policy(schema="local-python-pr-job.v3",cli_module=None)
+        self.assertEqual(p.source_roots,())
+        self.assertEqual([step for step,_ in verification_steps(p.recipe)],["unit"])
+        self.assertNotEqual(guarantee(p),guarantee(policy()))
+        for kwargs in ({"schema":"local-python-pr-job.v1","cli_module":None},
+                       {"schema":"local-python-pr-job.v3","cli_module":"example.cli"},
+                       {"schema":"local-python-pr-job.v3","cli_module":None,"private":False},
+                       {"schema":"local-python-pr-job.v3","cli_module":None,"source_roots":["tests"]}):
+            with self.assertRaises(JobError):
+                policy(**kwargs)
