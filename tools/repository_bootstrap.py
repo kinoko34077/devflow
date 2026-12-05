@@ -638,6 +638,32 @@ def _repository_field_matches(body: str, full_name: str) -> bool:
     return f"## Repository\n\n`{full_name}`" in (body or "").replace("\r\n", "\n")
 
 
+def validate_reference_seed_files(request: BootstrapRequest, supplied: Any) -> dict[str, str]:
+    """The common ten-file/data contract, before either handoff or write."""
+    if request.reference_base is None:
+        raise BootstrapError("reference seed requires explicit Project data")
+    required = {
+        "AGENTS.md", "knt.cmd", ".github/workflows/verify.yml",
+        "project/project.json", "project/defaults.json",
+        "project/docs/INDEX.md", "project/docs/CURRENT_STATE.md",
+        "project/docs/SPEC.md", "project/contracts/actions.json",
+        "project/contracts/surfaces.json",
+    }
+    if not isinstance(supplied, Mapping) or set(supplied) != required:
+        raise BootstrapError("reference seed path contract mismatch")
+    if any(not isinstance(value, str) or not value.strip() for value in supplied.values()):
+        raise BootstrapError("invalid reference seed content")
+    for path, key in (("project/project.json", "manifest"), ("project/defaults.json", "defaults")):
+        # Compare JSON representations (not Python bool/int equality).
+        actual = json.dumps(json.loads(supplied[path]), sort_keys=True, allow_nan=False)
+        expected = json.dumps(request.reference_base[key], sort_keys=True, allow_nan=False)
+        if actual != expected:
+            raise BootstrapError("reference seed changed explicit Project data")
+    if request.specification is not None and supplied["project/docs/SPEC.md"] != request.specification:
+        raise BootstrapError("reference seed changed explicit specification")
+    return dict(supplied)
+
+
 class BootstrapExecutor:
     """Deterministic ensure-oriented provisioning over narrow GitHub adapters."""
 
@@ -659,26 +685,7 @@ class BootstrapExecutor:
         # Do not expose exceptions from an admission/provider implementation.
         try:
             supplied = self.reference_seed_provider(request, context)
-            required = {
-                "AGENTS.md", "knt.cmd", ".github/workflows/verify.yml",
-                "project/project.json", "project/defaults.json",
-                "project/docs/INDEX.md", "project/docs/CURRENT_STATE.md",
-                "project/docs/SPEC.md", "project/contracts/actions.json",
-                "project/contracts/surfaces.json",
-            }
-            if not isinstance(supplied, Mapping) or set(supplied) != required:
-                raise BootstrapError("reference seed path contract mismatch")
-            if any(not isinstance(value, str) or not value.strip() for value in supplied.values()):
-                raise BootstrapError("invalid reference seed content")
-            for path, key in (("project/project.json", "manifest"), ("project/defaults.json", "defaults")):
-                # Compare JSON representations (not Python bool/int equality).
-                actual = json.dumps(json.loads(supplied[path]), sort_keys=True, allow_nan=False)
-                expected = json.dumps(request.reference_base[key], sort_keys=True, allow_nan=False)
-                if actual != expected:
-                    raise BootstrapError("reference seed changed explicit Project data")
-            if request.specification is not None and supplied["project/docs/SPEC.md"] != request.specification:
-                raise BootstrapError("reference seed changed explicit specification")
-            return dict(supplied)
+            return validate_reference_seed_files(request, supplied)
         except Exception:
             self._raise_failure(
                 context, "VALIDATION", "trusted reference Base seed unavailable or invalid; no repository created",

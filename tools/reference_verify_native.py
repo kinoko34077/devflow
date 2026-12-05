@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 
 
 class NativeVerifyError(RuntimeError):
@@ -65,24 +66,37 @@ def _clean_environment(env: dict, temp: Path) -> dict:
     return clean
 
 
-def run_native_verify(env: dict) -> None:
+@contextmanager
+def prepared_reference_host(env: dict, *, for_seed: bool = False):
+    """Share the fixed native host setup; seed mode is a read-only devflow job."""
+
     source_root = Path(__file__).resolve().parents[1]
     action = source_root / "actions/reference-verify"
     actual_os = "Windows" if os.name == "nt" else "Linux" if sys.platform.startswith("linux") else ""
-    engine = _engine_name(env.get("RUNNER_OS", ""), env.get("KNT_VERIFY_SHELL", ""))
-    pin = env.get("KNT_VERIFY_SOURCE_SHA", "")
+    engine = _engine_name(env.get("RUNNER_OS", ""), "pwsh" if for_seed else env.get("KNT_VERIFY_SHELL", ""))
     sha = env.get("GITHUB_SHA", "")
+    pin = sha if for_seed else env.get("KNT_VERIFY_SOURCE_SHA", "")
     if (env.get("GITHUB_ACTIONS") != "true" or env.get("RUNNER_OS") != actual_os
             or not re.fullmatch(r"[0-9a-f]{40}", pin)
             or not re.fullmatch(r"[0-9a-f]{40}", sha)
             or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", env.get("GITHUB_REPOSITORY", ""))
-            or Path(env.get("KNT_VERIFY_ACTION_PATH", "")).resolve(strict=True) != action):
+            or (not for_seed and Path(env.get("KNT_VERIFY_ACTION_PATH", "")).resolve(strict=True) != action)):
         raise NativeVerifyError("Native immutable caller context required")
     consumer = Path(env["GITHUB_WORKSPACE"]).resolve(strict=True)
     temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
+    if for_seed and (
+        actual_os != "Linux" or consumer != source_root
+        or env.get("GITHUB_REPOSITORY") != "kinoko34077/devflow"
+        or env.get("GITHUB_REF") != "refs/heads/main"
+        or env.get("DEVFLOW_EVENT_NAME") != "issues"
+        or "REPOSITORY_BOOTSTRAP_TOKEN" in env
+    ):
+        raise NativeVerifyError("Read-only native seed context required")
+    pairs = [(consumer, temp), (temp, source_root)]
+    if not for_seed:
+        pairs.append((consumer, source_root))
     if (not consumer.is_dir() or not temp.is_dir()
-            or any(_within(a, b) or _within(b, a)
-                   for a, b in ((consumer, temp), (consumer, source_root), (temp, source_root)))):
+            or any(_within(a, b) or _within(b, a) for a, b in pairs)):
         raise NativeVerifyError("Native consumer, source and temporary roots must be independent")
     excluded = (consumer, temp, source_root)
     clean = _clean_environment(env, temp)
@@ -117,7 +131,8 @@ def run_native_verify(env: dict) -> None:
             raise NativeVerifyError("Native checkout identity mismatch")
         # The fixed remote action package is already present. Reuse it.
         staged = host / "devflow-source"
-        shutil.copytree(source_root, staged, symlinks=True)
+        shutil.copytree(source_root, staged, symlinks=True,
+                        ignore=shutil.ignore_patterns(".git", "__pycache__") if for_seed else None)
         policy = staged / "actions/reference-verify/reference-host-policy.toml"
         digest = policy.with_suffix(".sha256").read_text(encoding="ascii").strip()
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -145,7 +160,14 @@ def run_native_verify(env: dict) -> None:
             raise NativeVerifyError("Fixed Base checkout identity mismatch")
         run(py + [str(staged / "tools/reference_host_stage.py"), "--host-root", str(host),
             "--git-executable", str(git), "--python-executable", str(python),
-            "--channel", "stable-v1", "--approved-policy", str(policy), "--approved-digest", digest])
+            "--channel", "stable-v1", "--approved-policy", str(policy), "--approved-digest", digest]
+            + (["--admitted-native-verify"] if for_seed else []))
+        yield run, pwsh, base, staged, clean, consumer, pin, host_sha, digest, engine
+
+
+def run_native_verify(env: dict) -> None:
+    with prepared_reference_host(env) as (run, pwsh, base, staged, clean, consumer,
+                                           pin, host_sha, digest, engine):
         if not (staged / "devflow_mapped_read/__init__.py").is_file():
             raise NativeVerifyError("Fixed mapper supply unavailable")
         print(f"Central Verify source={pin} host={host_sha} policy={digest} engine={engine}", flush=True)
