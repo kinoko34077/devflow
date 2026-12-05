@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from tools.reference_host_policy import resolve_fixed_reference
 from tools.reference_host_stage import ReferenceHostStageError, render_reference_verify_caller
+from tools import reference_verify_native as native
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION = ROOT / "actions/reference-verify"
@@ -98,19 +99,60 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
         ), {"status": "BLOCKED", "reason": "REFERENCE_PIN_NOT_APPROVED"})
 
     def test_mapper_supply_uses_only_the_fixed_host_for_verification(self):
-        script = (ACTION / "run.sh").read_text()
-        self.assertIn('[[ -f "$host/devflow-source/devflow_mapped_read/__init__.py" ]]', script)
-        self.assertEqual(script.count("PYTHONPATH="), 1)
-        self.assertEqual(script.count("PYTHONDONTWRITEBYTECODE=1"), 1)
-        self.assertIn(
-            '"${clean_env[@]}" "PYTHONPATH=$host/devflow-source" PYTHONDONTWRITEBYTECODE=1',
-            script,
-        )
-        prefix, invocation = script.split('[[ -f "$host/devflow-source/devflow_mapped_read/__init__.py" ]]')
+        env = {"PATH": "/trusted/bin", "HOME": "/home/runner",
+               "GITHUB_SHA": "a"*40, "GITHUB_REPOSITORY": "owner/repo",
+               "GH_TOKEN": "secret", "GITHUB_TOKEN": "secret",
+               "DEVFLOW_GITHUB_TOKEN": "secret", "PYTHONPATH": "/candidate",
+               "GIT_CONFIG_COUNT": "1", "SYSTEMROOT": r"C:\Windows"}
+        clean = native._clean_environment(env, Path("/temporary"))
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "DEVFLOW_GITHUB_TOKEN",
+                    "PYTHONPATH", "GIT_CONFIG_COUNT"):
+            self.assertNotIn(key, clean)
+        self.assertEqual(clean["PATH"], "/trusted/bin")
+        self.assertEqual(clean["SYSTEMROOT"], r"C:\Windows")
+        script = (ROOT / "tools/reference_verify_native.py").read_text()
+        prefix, invocation = script.split('if not (staged / "devflow_mapped_read/__init__.py").is_file():')
         self.assertIn("tools/reference_host_policy.py", prefix)
         self.assertIn("tools/reference_host_stage.py", prefix)
-        self.assertNotIn("PYTHONPATH=", prefix)
-        self.assertIn('"$base/project/src/reference-cli.ps1" "$consumer" verification', invocation)
+        self.assertIn("PYTHONPATH=str(staged)", invocation)
+        self.assertIn('PYTHONDONTWRITEBYTECODE="1"', invocation)
+        self.assertIn('str(base / "project/src/reference-cli.ps1"), str(consumer), "verification"', invocation)
+
+    def test_windows_native_environment_uses_fixed_executable_extensions(self):
+        env = {"PATH": r"C:\trusted", "GITHUB_SHA": "a"*40,
+               "GITHUB_REPOSITORY": "owner/repo", "RUNNER_OS": "Windows",
+               "PATHEXT": ".EXE;.UNTRUSTED", "GH_TOKEN": "secret"}
+        clean = native._clean_environment(env, Path("/temporary"))
+        self.assertEqual(clean["PATHEXT"], ".COM;.EXE;.BAT;.CMD")
+        self.assertNotIn("GH_TOKEN", clean)
+        self.assertNotIn("PATHEXT", native._clean_environment(
+            dict(env, RUNNER_OS="Linux"), Path("/temporary")))
+
+    def test_native_engine_is_explicit_and_platform_bounded(self):
+        self.assertEqual(native._engine_name("Linux", "pwsh"), "pwsh")
+        self.assertEqual(native._engine_name("Windows", "pwsh"), "pwsh.exe")
+        self.assertEqual(native._engine_name("Windows", "powershell"), "powershell.exe")
+        for pair in (("Linux", "powershell"), ("macOS", "pwsh"), ("Windows", "cmd"),
+                     ("Windows", "../pwsh"), ("Windows", ""), ("Linux", "PWSh")):
+            with self.subTest(pair=pair), self.assertRaises(native.NativeVerifyError):
+                native._engine_name(*pair)
+
+    def test_host_binary_lookup_never_uses_candidate_or_relative_path(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            consumer = root / "candidate"
+            trusted = root / "trusted"
+            consumer.mkdir()
+            trusted.mkdir()
+            for directory in (consumer, trusted):
+                (directory / "git.exe").write_bytes(b"fixture")
+            self.assertEqual(native._host_executable("git.exe", str(trusted), (consumer,)),
+                             trusted / "git.exe")
+            with self.assertRaises(native.NativeVerifyError):
+                native._host_executable("git.exe", os.pathsep.join((str(consumer), str(trusted))),
+                                        (consumer,))
+            with self.assertRaises(native.NativeVerifyError):
+                native._host_executable("git.exe", "." + os.pathsep + "relative", (consumer,))
 
     def test_legacy_package_path_mode_preserves_default_verify(self):
         action = (ACTION / "action.yml").read_text()
@@ -157,23 +199,21 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
 
     def test_action_delegates_existing_owner_implementations(self):
         action = (ACTION / "action.yml").read_text()
-        script = (ACTION / "run.sh").read_text()
+        script = (ROOT / "tools/reference_verify_native.py").read_text()
         self.assertIn("using: composite", action)
         self.assertNotIn("secrets.", action)
         self.assertIn("github.action_ref", action)
+        self.assertIn("inputs.verification-shell", action)
+        self.assertIn("python -I -B", action)
         self.assertIn("tools/reference_host_policy.py", script)
         self.assertIn("tools/reference_host_stage.py", script)
         self.assertIn("reference-cli.ps1", script)
-        self.assertIn('"$consumer" verification', script)
-        self.assertIn("--channel host-entry-v1", script)
-        self.assertIn("--channel stable-v1", script)
-        self.assertIn("env -i", script)
-        self.assertIn("mktemp -d", script)
+        self.assertIn('"--channel", "host-entry-v1"', script)
+        self.assertIn('"--channel", "stable-v1"', script)
+        self.assertIn("TemporaryDirectory", script)
+        self.assertIn('subprocess.run(argv, cwd=temp, env=environment, input=b""', script)
         for ref in re.findall(r"uses:\s*[^@\s]+@([^\s#]+)", action):
             self.assertRegex(ref, r"^[0-9a-f]{40}$")
-        bash = shutil.which("bash")
-        if bash:
-            subprocess.run([bash, "-n", str(ACTION / "run.sh")], check=True)
 
 
 if __name__ == "__main__":

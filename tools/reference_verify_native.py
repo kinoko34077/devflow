@@ -1,0 +1,169 @@
+"""Native hosted caller of the existing fixed Base reference verification.
+
+Only the caller selects a supported OS/PowerShell engine. The immutable
+action package, admitted Base source, resolver, staging and CLI retain
+their respective authority. This is not local sandboxing or a CI receipt.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+class NativeVerifyError(RuntimeError):
+    pass
+
+
+def _engine_name(runner_os: str, selection: str) -> str:
+    if runner_os == "Linux" and selection == "pwsh":
+        return "pwsh"
+    if runner_os == "Windows" and selection in ("pwsh", "powershell"):
+        return selection + ".exe"
+    raise NativeVerifyError("Unsupported native verification engine")
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _host_executable(name: str, path: str, excluded: tuple[Path, ...]) -> Path:
+    """Do not use Windows' implicit current-directory executable search."""
+    for entry in path.split(os.pathsep):
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        candidate = directory / name
+        if not candidate.is_file():
+            continue
+        resolved = candidate.resolve(strict=True)
+        if any(_within(resolved, root) or _within(directory.resolve(), root)
+               for root in excluded):
+            raise NativeVerifyError("Executable inside candidate or staging root")
+        return resolved
+    raise NativeVerifyError("Required native executable unavailable")
+
+
+def _clean_environment(env: dict, temp: Path) -> dict:
+    # Retain only runner OS/runtime necessities; never forward tokens,
+    # caller PYTHONPATH, Git configuration or arbitrary action inputs.
+    allowed = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR",
+               "COMSPEC", "APPDATA", "LOCALAPPDATA")
+    clean = {key: env[key] for key in allowed if env.get(key)}
+    if env.get("RUNNER_OS") == "Windows":
+        # PowerShell on Windows requires PATHEXT even for an absolute .exe
+        # invocation; do not inherit caller-selected executable extensions.
+        clean["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
+    clean.update(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp), LANG="C.UTF-8",
+                 CI="true", GITHUB_ACTIONS="true",
+                 GITHUB_SHA=env["GITHUB_SHA"], GITHUB_REPOSITORY=env["GITHUB_REPOSITORY"])
+    return clean
+
+
+def run_native_verify(env: dict) -> None:
+    source_root = Path(__file__).resolve().parents[1]
+    action = source_root / "actions/reference-verify"
+    actual_os = "Windows" if os.name == "nt" else "Linux" if sys.platform.startswith("linux") else ""
+    engine = _engine_name(env.get("RUNNER_OS", ""), env.get("KNT_VERIFY_SHELL", ""))
+    pin = env.get("KNT_VERIFY_SOURCE_SHA", "")
+    sha = env.get("GITHUB_SHA", "")
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("RUNNER_OS") != actual_os
+            or not re.fullmatch(r"[0-9a-f]{40}", pin)
+            or not re.fullmatch(r"[0-9a-f]{40}", sha)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", env.get("GITHUB_REPOSITORY", ""))
+            or Path(env.get("KNT_VERIFY_ACTION_PATH", "")).resolve(strict=True) != action):
+        raise NativeVerifyError("Native immutable caller context required")
+    consumer = Path(env["GITHUB_WORKSPACE"]).resolve(strict=True)
+    temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
+    if (not consumer.is_dir() or not temp.is_dir()
+            or any(_within(a, b) or _within(b, a)
+                   for a, b in ((consumer, temp), (consumer, source_root), (temp, source_root)))):
+        raise NativeVerifyError("Native consumer, source and temporary roots must be independent")
+    excluded = (consumer, temp, source_root)
+    clean = _clean_environment(env, temp)
+    git = _host_executable("git.exe" if actual_os == "Windows" else "git", clean["PATH"], excluded)
+    pwsh = _host_executable(engine, clean["PATH"], excluded)
+    python = Path(sys.executable).resolve(strict=True)
+    if not python.is_file() or any(_within(python, root) for root in excluded):
+        raise NativeVerifyError("Invalid native Python executable")
+    with tempfile.TemporaryDirectory(prefix="knt-reference-verify.", dir=temp) as name:
+        host = Path(name).resolve(strict=True)
+        hooks = host / "empty-hooks"
+        hooks.mkdir()
+        empty_config = host / "empty.gitconfig"
+        empty_config.write_bytes(b"")
+        git_env = dict(clean, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(empty_config),
+                       GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+        git_args = [str(git), "--no-replace-objects", "-c", "credential.helper=",
+                    "-c", "core.hooksPath=" + str(hooks), "-c", "http.followRedirects=false",
+                    "-c", "http.sslVerify=true", "-c", "core.autocrlf=false"]
+
+        def run(argv, *, environment=clean, capture=True):
+            # Keep the subprocess working directory outside the disposable host
+            # so Windows descendants cannot retain its cwd during cleanup.
+            # Explicit empty input provides EOF without inheriting caller stdin.
+            return subprocess.run(argv, cwd=temp, env=environment, input=b"",
+                                  capture_output=capture, check=True).stdout
+
+        def git_run(*args):
+            return run(git_args + list(map(str, args)), environment=git_env).decode("ascii").strip()
+
+        if git_run("-C", consumer, "rev-parse", "HEAD") != sha:
+            raise NativeVerifyError("Native checkout identity mismatch")
+        # The fixed remote action package is already present. Reuse it.
+        staged = host / "devflow-source"
+        shutil.copytree(source_root, staged, symlinks=True)
+        policy = staged / "actions/reference-verify/reference-host-policy.toml"
+        digest = policy.with_suffix(".sha256").read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise NativeVerifyError("Invalid protected policy digest")
+        py = [str(python), "-I", "-B"]
+        decision = json.loads(run(py + [str(staged / "tools/reference_host_policy.py"),
+            "--host-policy", str(policy), "--approved-digest", digest,
+            "--repository", "kinoko34077/kinotch-repository-base",
+            "--channel", "host-entry-v1", "--policy-revision", digest]))
+        if (decision.get("status") != "RESOLVED" or decision.get("mode") != "CURRENT"
+                or decision.get("repository") != "kinoko34077/kinotch-repository-base"
+                or decision.get("repository_id") != 1380962239
+                or decision.get("channel") != "host-entry-v1"
+                or not re.fullmatch(r"[0-9a-f]{40}", decision.get("commit", ""))
+                or not re.fullmatch(r"[0-9a-f]{40}", decision.get("tree_sha", ""))):
+            raise NativeVerifyError("Fixed Base host admission failed")
+        host_sha, host_tree = decision["commit"], decision["tree_sha"]
+        base = host / "base-source"
+        git_run("init", "-q", "--template=", base)
+        git_run("-C", base, "fetch", "--no-tags", "--depth=1", "--no-recurse-submodules",
+                "https://github.com/kinoko34077/kinotch-repository-base.git", host_sha)
+        git_run("-C", base, "checkout", "--detach", "-q", host_sha)
+        if (git_run("-C", base, "rev-parse", "HEAD") != host_sha
+                or git_run("-C", base, "rev-parse", "HEAD^{tree}") != host_tree):
+            raise NativeVerifyError("Fixed Base checkout identity mismatch")
+        run(py + [str(staged / "tools/reference_host_stage.py"), "--host-root", str(host),
+            "--git-executable", str(git), "--python-executable", str(python),
+            "--channel", "stable-v1", "--approved-policy", str(policy), "--approved-digest", digest])
+        if not (staged / "devflow_mapped_read/__init__.py").is_file():
+            raise NativeVerifyError("Fixed mapper supply unavailable")
+        print(f"Central Verify source={pin} host={host_sha} policy={digest} engine={engine}", flush=True)
+        # Only the verification child receives the fixed package path.
+        child = dict(clean, PYTHONPATH=str(staged), PYTHONDONTWRITEBYTECODE="1")
+        run([str(pwsh), "-NoProfile", "-NonInteractive", "-File",
+             str(base / "project/src/reference-cli.ps1"), str(consumer), "verification"],
+            environment=child, capture=False)
+
+
+def main() -> int:
+    try:
+        run_native_verify(dict(os.environ))
+    except (NativeVerifyError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print("Trusted native reference verification failed", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

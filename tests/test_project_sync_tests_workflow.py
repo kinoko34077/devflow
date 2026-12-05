@@ -79,7 +79,7 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
 
         for reference_path in (
             "actions/reference-verify/action.yml",
-            "actions/reference-verify/run.sh",
+            "tools/reference_verify_native.py",
             "actions/reference-verify/package-path.ps1",
             "actions/reference-verify/reference-host-policy.toml",
             "actions/reference-verify/reference-host-policy.sha256",

@@ -5,6 +5,10 @@ inputs:
     description: verify (default) or package-path (legacy native verification)
     required: false
     default: verify
+  verification-shell:
+    description: PowerShell engine for native verification (pwsh or Windows-only powershell)
+    required: false
+    default: pwsh
 outputs:
   pythonpath:
     description: Fixed remote action source root in package-path mode
@@ -27,8 +31,11 @@ runs:
         python-version: '3.11'
     - name: Prepare admitted host and run verification
       if: inputs.mode == 'verify'
-      shell: bash
+      shell: pwsh
       env:
         KNT_VERIFY_SOURCE_SHA: ${{ github.action_ref }}
         KNT_VERIFY_ACTION_PATH: ${{ github.action_path }}
-      run: bash "$KNT_VERIFY_ACTION_PATH/run.sh"
+        KNT_VERIFY_SHELL: ${{ inputs.verification-shell }}
+      run: |
+        & python -I -B (Join-Path $env:KNT_VERIFY_ACTION_PATH '../../tools/reference_verify_native.py')
+        exit $LASTEXITCODE
