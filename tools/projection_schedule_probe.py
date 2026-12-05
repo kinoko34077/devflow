@@ -14,6 +14,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+try:
+    from .github_http_boundary import open_no_redirect, require_github_api_url
+except ImportError:  # direct script execution
+    from github_http_boundary import open_no_redirect, require_github_api_url
+
 API = "https://api.github.com/repos/kinoko34077/devflow/actions/workflows/maintenance-audit.yml/runs"
 
 
@@ -90,25 +95,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--expected-utc", required=True)
     p.add_argument("--token-env", default="GITHUB_TOKEN")
     a = p.parse_args(argv)
-    request = urllib.request.Request(API + "?per_page=50&event=schedule",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "devflow-projection-schedule-probe"})
     token = os.environ.get(a.token_env)
-    if token:
-        request.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        request = urllib.request.Request(
+            require_github_api_url(API + "?per_page=50&event=schedule"),
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "devflow-projection-schedule-probe"})
+        if token:
+            request.add_header("Authorization", "Bearer " + token)
+        with open_no_redirect(request, timeout=15) as response:
             payload = json.load(response)
         result = classify_run(payload, expected_utc=a.expected_utc)
         if result["status"] in ("WORKFLOW_SUCCESS_ONLY", "WORKFLOW_FAILED", "IN_PROGRESS", "LATE_SCHEDULE_RUN") and isinstance(result.get("run_id"), int):
             jobs_url = ("https://api.github.com/repos/kinoko34077/devflow/actions/runs/"
                         + str(result["run_id"]) + "/jobs?per_page=100")
-            jobs_request = urllib.request.Request(jobs_url, headers={
+            jobs_request = urllib.request.Request(require_github_api_url(jobs_url), headers={
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "devflow-projection-schedule-probe",
             })
             if token:
                 jobs_request.add_header("Authorization", "Bearer " + token)
-            with urllib.request.urlopen(jobs_request, timeout=15) as response:
+            with open_no_redirect(jobs_request, timeout=15) as response:
                 job_result = classify_projection_job(json.load(response))
                 result = {**result, "run_status": result["status"], **job_result}
                 if result["run_status"] == "LATE_SCHEDULE_RUN":

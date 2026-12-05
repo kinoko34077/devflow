@@ -135,6 +135,46 @@ class HtmlListTests(unittest.TestCase):
         self.assertNotIn('c.body.startsWith("<!-- kaep:message:v0.2 -->")', page)
         self.assertIn("const candidates=[];", page)  # live JS emitted as ASCII
 
+    def test_public_icon_policy_is_limited_to_exact_static_assets(self):
+        from html.parser import HTMLParser
+        import base64
+        import hashlib
+
+        class HeadParser(HTMLParser):
+            policy = None
+            def handle_starttag(self, tag, attrs):
+                values = dict(attrs)
+                if tag == "meta" and values.get("http-equiv") == "Content-Security-Policy":
+                    self.policy = values["content"]
+
+        def directives(page):
+            parser = HeadParser()
+            parser.feed(page)
+            return dict((part.strip().split()[0], part.strip().split()[1:])
+                        for part in parser.policy.split(";"))
+
+        offline = to_html(report())
+        self.assertEqual(directives(offline)["img-src"], ["'none'"])
+        self.assertNotIn("manifest-src", directives(offline))
+        self.assertNotIn("kinotch-app-icons", offline)
+        page = to_html(report(), public_live=True)
+        policy = directives(page)
+        base = "https://kinoko34077.github.io/devflow/"
+        self.assertEqual(policy["img-src"], [base + p for p in
+            ("kaep-icon.svg", "kaep/apple-touch-icon.png", "kaep/icon-192.png", "kaep/icon-512.png")])
+        self.assertEqual(policy["manifest-src"], [base + "kaep/manifest.webmanifest"])
+        for key in ("default-src", "base-uri", "object-src", "form-action"):
+            self.assertEqual(policy[key], ["'none'"])
+        self.assertEqual(policy["connect-src"], ["https://api.github.com"])
+        for tag in ("script", "style"):
+            code = re.search("<" + tag + ">(.*?)</" + tag + ">", page, re.S).group(1)
+            digest = base64.b64encode(hashlib.sha256(code.encode("ascii")).digest()).decode()
+            self.assertEqual(policy[tag + "-src"], ["'sha256-" + digest + "'"])
+        self.assertEqual(page.count('property="og:image"'), 1)
+        self.assertIn(base + "kaep/icon-512.png", page)
+        self.assertIn('credentials:"omit"', page)
+        self.assertNotIn('href="javascript:', page)
+
     def test_malformed_display_input_blocks_before_generation(self):
         with self.assertRaisesRegex(ValueError, "INVALID_DISPLAY_RESULT"):
             to_html({"rows": None, "errors": []})

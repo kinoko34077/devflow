@@ -1,10 +1,13 @@
+import io
 import json
+import urllib.request
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from scripts import project_sync
+from tests.test_github_http_boundary import FixtureHTTPS
 
 
 class ParseTests(unittest.TestCase):
@@ -1227,6 +1230,276 @@ class HealthFailureMemoryTests(unittest.TestCase):
         )
         self.assertEqual(project_sync.parse_health_failure_state(body), state)
         self.assertIn("Unresolved Scoped Failures", body)
+
+
+
+class RetiredProjectProjectionTests(unittest.TestCase):
+    def setUp(self):
+        from tests.test_repository_bootstrap import issue_body
+        self.repo = "kinoko34077/example-repo"
+        self.owner = {"id": 79015263, "login": "kinoko34077"}
+        self.bot = {"id": 41898282, "login": "github-actions[bot]"}
+        self.url = "https://github.com/kinoko34077/devflow/issues/314"
+        self.api_url = "https://api.github.com/repos/kinoko34077/devflow/issues/314"
+        provenance = {
+            "schema": "repository-bootstrap-control.v1",
+            "repository": self.repo,
+            "request_ref": "kinoko34077/devflow#313",
+            "request_url": "https://github.com/kinoko34077/devflow/issues/313",
+        }
+        self.issue = {
+            "number": 314, "id": 3140, "node_id": "retired-node",
+            "title": "[REPO] example-repo", "html_url": self.url,
+            "repository_url": "https://api.github.com/repos/kinoko34077/devflow",
+            "url": self.api_url, "user": self.bot, "closed_by": self.owner,
+            "state": "closed", "state_reason": "completed",
+            "closed_at": "2026-12-02T04:00:00Z",
+            "body": (
+                "## Repository\n\n" + self.repo
+                + "\n\n## Work Status\n\nDONE\n\n## Repository State\n\nDEPRECATED"
+                + "\n\n## Type\n\nFEATURE\n\n## Audit SHA\n\n" + "a"*40
+                + "\n\n## Audit Ref\n\nmain\n\n## Next Action\n\n[DONE / RETIRED] No work."
+                + "\n\n## Control Notes\n\n"
+                + "<!-- repository-bootstrap-control:v1:start -->\n"
+                + json.dumps(provenance) + "\n<!-- repository-bootstrap-control:v1:end -->"
+            ),
+            "labels": [{"name": "devflow:audit-freshness:current"}],
+        }
+        self.request = {
+            "number": 313, "title": "[REPO CREATE] example-repo",
+            "state": "closed", "state_reason": "completed", "user": self.owner,
+            "body": issue_body(),
+        }
+        self.done = {
+            "user": self.bot, "performed_via_github_app": {"slug": "github-actions"},
+            "body": "Repository-Bootstrap-State: DONE\nRepository: https://github.com/"
+                    + self.repo + "\nRepository-Control: " + self.url,
+        }
+        self.receipt = project_sync.retired_projection_receipt(self.issue, 9876)
+        self.comment = {
+            "user": self.owner, "issue_url": self.api_url,
+            "created_at": "2026-12-02T05:00:00Z",
+            "updated_at": "2026-12-02T05:00:00Z",
+            "body": project_sync.RETIRED_RECEIPT_BEGIN + "\n"
+                    + json.dumps(self.receipt) + "\n" + project_sync.RETIRED_RECEIPT_END,
+        }
+        self.reader = mock.Mock(spec=project_sync.devflow_mcp_core.GitHubReader)
+        self.reader.get_issue.side_effect = lambda repo, n: dict(self.issue if n == 314 else self.request)
+        self.reader.list_issue_comments.side_effect = lambda repo, n: [self.comment] if n == 314 else [self.done]
+        self.reader.repository_identity_unavailable.return_value = True
+        self.service = project_sync.devflow_mcp_core.DevflowService(self.reader)
+
+    def trusted(self, candidate=None):
+        return project_sync.is_trusted_sync_issue(
+            candidate if candidate is not None else self.issue, control_trust_service=self.service
+        )
+
+    def test_retired_display_accepted_but_active_resolver_not_widened(self):
+        self.assertTrue(self.trusted())
+        self.reader.repository_identity_unavailable.assert_called_once_with(self.repo, 9876)
+        self.reader.list_issues.return_value = []
+        self.assertEqual(self.service.list_managed_repositories(), [])
+        with self.assertRaises(project_sync.devflow_mcp_core.DevflowMCPError):
+            self.service.get_repository_control(self.repo)
+        self.assertEqual(project_sync.select_canonical_issues(
+            [self.issue], {}, control_trust_service=self.service), [])
+        self.assertEqual(project_sync.select_canonical_issues(
+            [self.issue], {"retired-node": object()}, control_trust_service=self.service), [self.issue])
+
+    def test_unrelated_closed_nonterminal_bot_remains_outside_retirement_scope(self):
+        self.issue["body"] = self.issue["body"].replace("DEPRECATED", "ACTIVE").replace("\nDONE\n", "\nWORK_ORDER_READY\n")
+        self.assertFalse(self.trusted())
+        self.assertEqual(project_sync.select_canonical_issues(
+            [self.issue], {"retired-node": object()}, control_trust_service=self.service), [])
+        rest = mock.Mock()
+        rest.get_issue.return_value = self.issue
+        self.assertEqual(project_sync.select_target_issue(rest,314,self.service), [])
+        self.reader.list_issue_comments.assert_not_called()
+
+    def test_retirement_receipt_denials(self):
+        scenarios = (
+            ("wrong_closer", lambda: self.issue.update(closed_by={"id": 123, "login": "intruder"})),
+            ("wrong_reason", lambda: self.issue.update(state_reason="not_planned")),
+            ("wrong_bot", lambda: self.issue.update(user={"id": 1, "login": "github-actions[bot]"})),
+            ("wrong_state", lambda: self.issue.update(body=self.issue["body"].replace("DEPRECATED","ACTIVE"))),
+            ("wrong_work_status", lambda: self.issue.update(body=self.issue["body"].replace("\nDONE\n","\nWAIT\n"))),
+            ("changed_projection", lambda: self.issue.update(body=self.issue["body"].replace("No work.","Resume work."))),
+            ("different_identity", lambda: self.issue.update(node_id="other")),
+            ("different_closure", lambda: self.issue.update(closed_at="2026-12-02T05:00:00Z")),
+            ("untrusted_comment", lambda: self.comment.update(user={"id": 123, "login": "intruder"})),
+            ("wrong_comment_issue", lambda: self.comment.update(issue_url=self.api_url+"0")),
+            ("edited_comment", lambda: self.comment.update(updated_at="2026-12-02T06:00:00Z")),
+            ("wrong_repository_id", lambda: self.comment.update(body=self.comment["body"].replace("9876","1234").replace(self.receipt["projection_sha256"],"0"*64))),
+            ("duplicate_comment", lambda: setattr(self.reader.list_issue_comments, "side_effect", lambda repo,n: [self.comment,self.comment] if n==314 else [self.done])),
+            ("malformed_receipt", lambda: self.comment.update(body=project_sync.RETIRED_RECEIPT_BEGIN+"{")),
+            ("request_reopened", lambda: self.request.update(state="open")),
+            ("request_untrusted", lambda: self.request.update(user={"id": 1,"login":"intruder"})),
+            ("receipt_wrong_control", lambda: self.done.update(body=self.done["body"].replace("/314","/315"))),
+            ("same_name_or_id_visible", lambda: setattr(self.reader.repository_identity_unavailable,"return_value",False)),
+            ("access_denied", lambda: setattr(self.reader.repository_identity_unavailable,"side_effect",project_sync.devflow_mcp_core.DevflowMCPError("403",reason_code="GITHUB_HTTP_403"))),
+        )
+        for name, change in scenarios:
+            with self.subTest(name=name):
+                self.setUp()
+                change()
+                # Wrong author on a closed issue falls back to the original open-only lookup.
+                self.reader.list_issues.return_value = []
+                self.assertFalse(self.trusted())
+
+    def test_targeted_missing_receipt_fails_and_missing_item_not_recreated(self):
+        self.comment["body"] = ""
+        rest = mock.Mock()
+        rest.get_issue.return_value = self.issue
+        with self.assertRaisesRegex(project_sync.ConfigError, "evidence"):
+            project_sync.select_target_issue(rest, 314, self.service)
+        with self.assertRaisesRegex(project_sync.ConfigError, "no verified retirement projection"):
+            project_sync.select_canonical_issues(
+                [self.issue], {"retired-node": object()}, control_trust_service=self.service)
+        self.assertEqual(project_sync.select_canonical_issues(
+            [self.issue], {}, control_trust_service=self.service), [])
+        snap = project_sync.ProjectSnapshot("P", "name", False, {}, {})
+        gql = mock.Mock()
+        with self.assertRaisesRegex(project_sync.ConfigError, "already be tracked"):
+            project_sync.sync_one_issue(self.issue, snap, gql, "reconcile")
+        gql.add_item.assert_not_called()
+
+    def test_selected_retirement_projects_unknown_without_resolving_reused_name(self):
+        self.assertTrue(self.trusted())
+        item = project_sync.ProjectItem("P-item", "retired-node", 314, "kinoko34077/devflow", {})
+        snap = project_sync.ProjectSnapshot("P", "name", False, {}, {"retired-node": item})
+        resolver = mock.Mock(side_effect=AssertionError("must not resolve historical ref"))
+        summary = project_sync.process_issues([self.issue], snap, mock.Mock(), "verify", resolver)
+        self.assertEqual(summary["results"][0]["fields"]["Audit Freshness"], "DRIFT")
+        self.assertEqual(summary["results"][0]["freshness_projection"], "DRIFT")
+        resolver.assert_not_called()
+
+    def test_retired_projection_reconcile_updates_only_existing_display_and_labels(self):
+        desired = project_sync.desired_project_fields(self.issue)
+        desired["Audit Freshness"] = "UNKNOWN"
+        fields = {
+            k: project_sync.ProjectField(k, k,
+                "single" if k in project_sync.SELECT_OPTIONS else "text",
+                {v:v} if k in project_sync.SELECT_OPTIONS else {})
+            for k,v in desired.items()
+        }
+        current = dict(desired, **{"Repository State":"ACTIVE", "Audit Freshness":"CURRENT",
+                                   "Next Action":"old action"})
+        item = project_sync.ProjectItem("P-item", "retired-node", 314, "kinoko34077/devflow", current)
+        snap = project_sync.ProjectSnapshot("P", "name", False, fields, {"retired-node":item})
+        gql, rest = mock.Mock(), mock.Mock()
+        resolver = mock.Mock(side_effect=AssertionError("must not resolve historical ref"))
+        result = project_sync.process_issues([self.issue], snap, gql, "reconcile", resolver, rest)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["mutations"], 5)
+        gql.update_single_select.assert_any_call("P","P-item","Repository State","DEPRECATED")
+        gql.update_single_select.assert_any_call("P","P-item","Audit Freshness","UNKNOWN")
+        gql.update_text.assert_called_once_with("P","P-item","Next Action",desired["Next Action"])
+        rest.remove_issue_label.assert_called_once_with(314,"devflow:audit-freshness:current")
+        rest.add_issue_labels.assert_called_once_with(314,["devflow:audit-freshness:unknown"])
+        gql.add_item.assert_not_called()
+        resolver.assert_not_called()
+        bad = project_sync.ProjectItem("P-item", "retired-node", 315, "kinoko34077/devflow", current)
+        wrong = project_sync.ProjectSnapshot("P","name",False,fields,{"retired-node":bad})
+        with self.assertRaisesRegex(project_sync.ConfigError,"identity mismatch"):
+            project_sync.sync_one_issue(self.issue,wrong,mock.Mock(),"reconcile")
+
+    def test_repository_identity_probe_is_exact_and_fails_closed(self):
+        import urllib.error
+        core = project_sync.devflow_mcp_core
+        calls = []
+        def transport(url, headers):
+            calls.append(url)
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        reader = core.GitHubReader(transport=transport)
+        self.assertTrue(reader.repository_identity_unavailable(self.repo, 9876))
+        self.assertEqual(calls, ["https://api.github.com/repos/"+self.repo,
+                                 "https://api.github.com/repositories/9876"])
+        reader = core.GitHubReader(transport=lambda url,headers: {"id": 777})
+        self.assertFalse(reader.repository_identity_unavailable(self.repo, 9876))
+        def renamed(url, headers):
+            if "/repos/" in url:
+                raise urllib.error.HTTPError(url,404,"Not Found",{},None)
+            return {"id":9876}
+        self.assertFalse(core.GitHubReader(transport=renamed).repository_identity_unavailable(self.repo,9876))
+        def forbidden(url,headers):
+            raise urllib.error.HTTPError(url,403,"Forbidden",{},None)
+        with self.assertRaises(core.DevflowMCPError):
+            core.GitHubReader(transport=forbidden).repository_identity_unavailable(self.repo,9876)
+        with self.assertRaises(core.DevflowMCPError):
+            reader.repository_identity_unavailable(self.repo,True)
+
+
+
+class ProjectSyncHTTPBoundaryTests(unittest.TestCase):
+    def test_native_redirects_are_not_followed_for_rest_or_graphql(self):
+        original_build = urllib.request.build_opener
+        headers = {"Authorization": "Bearer SYNTHETIC_ONLY"}
+        url = "https://api.github.com/graphql"
+        payload = {"query": "query { viewer { login } }"}
+        for kind, method in (("GraphQL", "POST"), ("REST", "GET"), ("REST", "POST"),
+                             ("REST", "PATCH"), ("REST", "DELETE")):
+            for status in (301, 302, 303, 307, 308):
+                for target in ("https://api.github.com/other", "https://synthetic.invalid/other"):
+                    with self.subTest(kind=kind, method=method, status=status, target=target):
+                        fixture = FixtureHTTPS(status, target)
+
+                        def build(*handlers):
+                            return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+                        body = payload if method in ("POST", "PATCH") else None
+                        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("legacy opener")), \
+                                mock.patch("urllib.request.build_opener", side_effect=build):
+                            with self.assertRaises(project_sync.APIError) as raised:
+                                if kind == "GraphQL":
+                                    project_sync._default_graphql_transport(url, headers, body)
+                                else:
+                                    project_sync._default_rest_transport(method, url, headers, body)
+                        self.assertNotIsInstance(raised.exception, project_sync.TransientAPIError)
+                        self.assertEqual(str(raised.exception), f"GitHub {kind} HTTP {status}: redirect rejected")
+                        encoded = None if body is None else json.dumps(body).encode("utf-8")
+                        self.assertEqual(fixture.calls, [(url, method, encoded, "Bearer SYNTHETIC_ONLY")])
+
+    def test_invalid_origin_rejected_before_send(self):
+        headers = {"Authorization": "Bearer SYNTHETIC_ONLY"}
+        for url in ("http://api.github.com/graphql", "https://synthetic.invalid/graphql",
+                    "https://api.github.com@synthetic.invalid/graphql",
+                    "https://api.github.com:444/graphql", "https://api.github.com/graphql#fragment"):
+            with self.subTest(url=url), mock.patch.object(project_sync, "open_no_redirect") as opener:
+                with self.assertRaisesRegex(project_sync.APIError, "^GitHub API destination rejected$"):
+                    project_sync._default_graphql_transport(url, headers, {})
+                with self.assertRaisesRegex(project_sync.APIError, "^GitHub API destination rejected$"):
+                    project_sync._default_rest_transport("GET", url, headers, None)
+                opener.assert_not_called()
+
+    def test_normal_json_headers_and_timeout_preserved(self):
+        url = "https://api.github.com/graphql"
+        headers = {"Authorization": "Bearer SYNTHETIC_ONLY"}
+        for kind in ("GraphQL", "REST"):
+            with self.subTest(kind=kind), mock.patch.object(
+                project_sync, "open_no_redirect", return_value=io.BytesIO(b'{"data":{}}')
+            ) as opener:
+                if kind == "GraphQL":
+                    result = project_sync._default_graphql_transport(url, headers, {"query": "query {}"})
+                else:
+                    result = project_sync._default_rest_transport("GET", url, headers, None)
+                self.assertEqual(result, {"data": {}})
+                request = opener.call_args.args[0]
+                self.assertEqual(request.full_url, url)
+                self.assertEqual(request.get_method(), "POST" if kind == "GraphQL" else "GET")
+                self.assertEqual(request.get_header("Authorization"), "Bearer SYNTHETIC_ONLY")
+                self.assertEqual(opener.call_args.kwargs, {"timeout": 30})
+
+    def test_graphql_transient_http_status_remains_distinct(self):
+        original_build = urllib.request.build_opener
+        fixture = FixtureHTTPS(503, "https://synthetic.invalid/other")
+
+        def build(*handlers):
+            return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+        with mock.patch("urllib.request.build_opener", side_effect=build):
+            with self.assertRaisesRegex(project_sync.TransientAPIError, "GitHub GraphQL HTTP 503"):
+                project_sync._default_graphql_transport("https://api.github.com/graphql", {}, {})
+        self.assertEqual(len(fixture.calls), 1)
 
 
 if __name__ == "__main__":

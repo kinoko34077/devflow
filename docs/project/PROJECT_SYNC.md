@@ -144,6 +144,42 @@ closed. A bot-authored `[REPO]` Control is accepted only when the existing
 devflow provenance verifier resolves that exact Issue as the canonical Control
 for its repository; bot ID or title alone is not authority.
 
+### Retired Bootstrap Control display
+
+The live canonical Control resolver remains open-only and must still verify
+the live repository's bootstrap provenance. A deleted source cannot satisfy
+that test. Closing a bot Control must not make its old Project state authoritative.
+
+For an already tracked closed bot Control only, Project Sync may project
+terminal DONE / DEPRECATED and UNKNOWN freshness after checking all of:
+native owner closure with completed reason, exact live Issue identity and
+bootstrap binding, the original completed owner Bootstrap request and its
+trusted DONE completion receipt, and exactly one authenticated owner comment
+containing the versioned retirement projection receipt. The receipt binds the
+old repository numeric ID, exact Control identity, closure time, bootstrap
+request and digest of the canonical display fields. It attests previously
+verified owner-authorized deletion; creation of a receipt requires that
+evidence, not merely a 404. Both repository name and historical ID must
+currently return HTTP 404; other failures or visible identities reject.
+A 404 may conceal a private repository, so it is not proof of deletion.
+No repository mutation, active Control authority, new item or reopen is
+authorized by this path. The display-only freshness is always UNKNOWN, never
+a lookup of the old audit SHA against a recreated name.
+
+Use the existing owner-authenticated comment API to store one receipt on the
+retired Control, using the exact markers and JSON from
+retired_projection_receipt after independent deletion verification. The
+receipt must be unedited (the REST author does not identify a later editor).
+If the canonical display changes, a new owner-authenticated receipt after
+re-verification is required. Older nonmatching receipts cannot authorize the
+new snapshot; duplicate matching receipts reject. Untrusted comments are not
+receipts. Targeted verification and full verification of already tracked
+terminal DONE / DEPRECATED closed bot Controls report missing/invalid
+evidence explicitly; unrelated closed nonterminal bot Controls retain their
+prior exclusion, and untracked retired Controls are never added. Normal active provenance,
+ordinary owner Issues, actor admission and Project field/label writer
+permissions are unchanged.
+
 When an allowlisted numeric principal has a supplied login mismatch, the
 no-secret admission job may report
 `EXPECTED_LOGIN_RECONCILIATION_REQUIRED` only for a supported event shape and

@@ -1,0 +1,34 @@
+name: Admitted central Base verification
+description: Run the existing central Base verification or supply its fixed Python package
+inputs:
+  mode:
+    description: verify (default) or package-path (legacy native verification)
+    required: false
+    default: verify
+outputs:
+  pythonpath:
+    description: Fixed remote action source root in package-path mode
+    value: ${{ steps.package-path.outputs.pythonpath }}
+runs:
+  using: composite
+  steps:
+    - name: Supply fixed Python package path
+      if: inputs.mode != 'verify'
+      id: package-path
+      shell: pwsh
+      env:
+        KNT_VERIFY_MODE: ${{ inputs.mode }}
+        KNT_VERIFY_SOURCE_SHA: ${{ github.action_ref }}
+        KNT_VERIFY_ACTION_PATH: ${{ github.action_path }}
+      run: '& (Join-Path $env:KNT_VERIFY_ACTION_PATH "package-path.ps1")'
+    - if: inputs.mode == 'verify'
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      with:
+        python-version: '3.11'
+    - name: Prepare admitted host and run verification
+      if: inputs.mode == 'verify'
+      shell: bash
+      env:
+        KNT_VERIFY_SOURCE_SHA: ${{ github.action_ref }}
+        KNT_VERIFY_ACTION_PATH: ${{ github.action_path }}
+      run: bash "$KNT_VERIFY_ACTION_PATH/run.sh"

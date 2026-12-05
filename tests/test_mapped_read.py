@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from urllib.parse import urlsplit, parse_qs
 
@@ -30,6 +31,18 @@ def query(dataset="github.issue", repos=None):
 
 
 class MappedReadTests(unittest.TestCase):
+    def test_installable_distribution_exposes_only_shared_package(self):
+        root = Path(__file__).resolve().parents[1]
+        with (root / "pyproject.toml").open("rb") as stream:
+            metadata = tomllib.load(stream)
+        self.assertEqual(metadata["project"]["name"], "devflow-mapped-read")
+        self.assertEqual(metadata["project"]["dependencies"], [])
+        self.assertEqual(metadata["project"]["requires-python"], ">=3.10")
+        self.assertEqual(metadata["tool"]["setuptools"]["packages"], ["devflow_mapped_read"])
+        self.assertNotIn("scripts", metadata["project"])
+        self.assertTrue((root / "devflow_mapped_read" / "__init__.py").is_file())
+        self.assertTrue((root / "devflow_mapped_read" / "github_pages.py").is_file())
+
     def reader(self, *, fail_repo=None):
         calls = []
         def transport(url, headers):

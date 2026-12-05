@@ -13,6 +13,7 @@ import sqlite3
 
 from tools.private_ci_billing_readonly import fetch_actions_summary_once
 from tools.private_ci_billing_store import LocalBillingObservationStore
+from tools.private_ci_billing_mcp_read import ACCOUNT, get_configured_billing_observation
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,19 @@ def observe_private_ci_on_demand(
                 "HOLD", "PRIVATE_HOSTED_SUPPRESSED",
                 "LOCAL_MONTH_BILLING_BLOCK_REQUIRES_TRUSTED_RECHECK",
             )
+        # The already-configured local UI observer can establish that its
+        # displayed included Compute is at its limit and additional usage blocked.
+        # REST summaries cannot establish that fact. Do not query them merely
+        # to repeat an inconclusive observation. This is a fresh advisory HOLD,
+        # not a persisted monthly flag, job-launch proof or dispatch authority.
+        if account == ACCOUNT:
+            observation = get_configured_billing_observation(now_utc=now_utc)
+            if (observation["status"] ==
+                    "INCLUDED_COMPUTE_AT_OR_ABOVE_LIMIT_AND_BUDGET_BLOCKED"
+                    and observation["verified_for_dispatch"] is False):
+                return PrivateCiObservation(
+                    "HOLD", "HOLD", "CURRENT_UI_COMPUTE_LIMIT_AND_BUDGET_BLOCKED",
+                )
         cached = store.read_daily(account, now_utc)
         if cached is not None:
             return PrivateCiObservation(

@@ -77,6 +77,21 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
                     f"operational source must match the main push filters: {operations_path}",
                 )
 
+        for reference_path in (
+            "actions/reference-verify/action.yml",
+            "actions/reference-verify/run.sh",
+            "actions/reference-verify/package-path.ps1",
+            "actions/reference-verify/reference-host-policy.toml",
+            "actions/reference-verify/reference-host-policy.sha256",
+            "templates/bootstrap/verify.yml",
+        ):
+            with self.subTest(reference_path=reference_path):
+                self.assertTrue((ROOT / reference_path).is_file())
+                self.assertTrue(
+                    any(fnmatch.fnmatchcase(reference_path, pattern) for pattern in patterns),
+                    f"central Verify source must trigger main verification: {reference_path}",
+                )
+
         jobs = re.search(
             r"(?ms)^jobs:\s*\n(?P<section>.*?)(?=^[A-Za-z_][A-Za-z0-9_-]*:|\Z)",
             workflow,
@@ -87,6 +102,25 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
             r"(?m)^  verify:\s*$",
             "Required verify job must remain present",
         )
+
+
+    def test_draft_pr_lifecycle_skips_only_advisory_runner(self) -> None:
+        source = (ROOT / ".github" / "workflows" / "review-readiness.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("types: [opened, reopened, synchronize, edited, ready_for_review]", source)
+        self.assertIn("  pull_request_review:\n    types: [submitted, edited, dismissed]", source)
+        self.assertIn("  issue_comment:\n    types: [created, edited]", source)
+        gate = re.search(r"(?ms)^    if: >-\n(?P<expr>.*?)^    runs-on:", source)
+        self.assertIsNotNone(gate)
+        self.assertEqual(
+            " ".join(gate.group("expr").split()),
+            "(github.event_name != 'pull_request' || github.event.pull_request.draft == false) && "
+            "(github.event_name != 'issue_comment' || "
+            "(github.event.issue.pull_request != null && github.event.comment.user.id == 199175422))",
+        )
+        self.assertIn("python tools/review_readiness.py", source)
+        self.assertNotIn("continue-on-error:", source)
 
 
 if __name__ == "__main__":

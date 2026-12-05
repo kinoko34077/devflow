@@ -95,6 +95,10 @@ The server exposes only read operations:
 - `assess_outcome_observation(repository, issue_number, evidence)`
 - `get_sync_health()`
 - `get_github_actions_billing_observation(include_amounts=False)` (local private-cache read, no browser collection or GitHub mutation)
+- `get_ci_pr_evidence(repository, pr_number)`
+- `get_ci_run_evidence(repository, run_id)`
+
+The two native CI reads share the existing CLI observation implementation ([CI contract](../spec/CI_VERIFICATION_PLAN.md)). PR metadata/candidate identity and run/job status are separate from tested-tree evidence. Strict positive integer targets; no receipt, log, arbitrary URL or execution/skip authority. Inspect `status`, candidate and coverage fields; an observed failure is not a success.
 
 ### Workspace recipient TASK-cohort status and entries
 
@@ -140,8 +144,10 @@ exactly the same `tools.devflow_mcp_core.default_service()` as the stdio MCP:
 
 ```sh
 python -m tools.devflow_read_cli bootstrap --repository kinoko34077/devflow
-python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep --include-published-supply
+python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep
 ```
+
+Add `--include-published-supply` only when the current decision needs published Control candidate evidence (see U3 below). Ordinary work/message check-in does not require this additional read. An omitted supply section means not requested, not an observed empty publication.
 
 ### Unresolved Issue discovery within Work View
 
@@ -150,9 +156,14 @@ python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --re
 identity- and schema-validated canonical Controls already present in the
 same devflow Open Issue listing. `role_review_issue_numbers` locates the
 remaining unresolved roles in that listing, including legacy, invalid and
-untrusted metadata. Resolve those numbers against the returned repository
-and inspect the originals only as needed. They are not TASKs, assignments
-or permissions. Controls may have independent Human/security/cross-repository
+untrusted metadata. `role_review_issue_titles` maps the same numbers (JSON
+string keys) to titles already observed in the same listing, so consumers can
+select relevant originals without fetching the full Projection or every Issue
+just to see its title. A repeated Issue number has a null title; an unavailable
+source has a null map. Titles are unverified discovery hints, not role or
+work-state evidence. Resolve numbers against the returned repository and
+inspect the originals only as needed. They are not TASKs, assignments or
+permissions. Controls may have independent Human/security/cross-repository
 attention; their verified role is not proof that no such attention exists.
 Bot-authored Controls that would require additional bootstrap-provenance
 reads and ambiguous or invalid identities remain unresolved. No title-only
@@ -288,7 +299,7 @@ unchanged. Runtime conflicts, reviewer/worker identity,
 work-source hash, and formal supply/Claim admission remain separate. The optional direct-source preflight may add up to 16 bounded GETs but never
 modifies an existing published Control or Issue.
 
-The Workspace command combines repository TASK observations, bounded recipient KAEP discovery and published Control candidate evidence. It does not prove there are no historical requests when `has_unknown_work=true`; a published candidate is not a currently claimable Task. The additional flags are optional; for smaller checks or old clients, `work-view` and `inbox` remain valid, and the manual Control/#503 fallback remains in force. Existing operating Codex processes are not silently migrated by updating this document; the new tool must be visible to that client's own MCP registry after its normal refresh. Portfolio-wide discovery starts with existing `get_portfolio_projection()`, which does not authorize widening repository-scoped work or selecting a runnable Task.
+The Workspace command combines repository TASK observations and bounded recipient KAEP discovery. Published Control candidate evidence is an independent opt-in observation. It does not prove there are no historical requests when `has_unknown_work=true`; a published candidate is not a currently claimable Task. The additional flags are optional; for smaller checks or old clients, `work-view` and `inbox` remain valid, and the manual Control/#503 fallback remains in force. Existing operating Codex processes are not silently migrated by updating this document; the new tool must be visible to that client's own MCP registry after its normal refresh. Portfolio-wide discovery starts with existing `get_portfolio_projection()`, which does not authorize widening repository-scoped work or selecting a runnable Task.
 
 For one Issue's source-linked effective Goal Context, both client paths call the
 same `DevflowService.get_issue_goal_context` method and return the same structured
@@ -619,7 +630,7 @@ Deployment/rollback: Clients must explicitly opt in; old MCP/CLI consumers are n
 
 ### U2 opt-in bounded indexed + recent KAEP discovery (devflow #869 / #872 / #881)
 
-Add `include_recent_kaep=true` to `get_agent_workspace`, or use `python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep`. The **same existing flag** now reuses B6 `kaep_live_union_cli.read_union`: the pinned **uncredentialed** public Pages candidate index and the latest authenticated GitHub updated-comment window are combined, then each deduplicated original Issue is checked by the existing canonical B6 verifier once. The entire public index is validated, but only the explicitly selected Workspace repository is queried or returned; no GitHub bearer token goes to Pages. Original Issue TASK classification is **not** required for KAEP discovery. Indexed old non-TASK requests and live unindexed recent requests may be visible together, without converting messages into task assignments.
+Add `include_recent_kaep=true` to `get_agent_workspace`, or use `python -m tools.devflow_read_cli workspace --repository kinoko34077/devflow --recipient codex --include-recent-kaep`. The **same existing flag** now reuses B6 `kaep_live_union_cli.read_union`: the pinned **uncredentialed** public Pages candidate index and the latest authenticated GitHub updated-comment window are combined, then each deduplicated original Issue is checked by the existing canonical B6 verifier once. The entire public index is validated, but only the explicitly selected Workspace repository is queried or returned; no GitHub bearer token goes to Pages. Original Issue TASK classification is **not** required for KAEP discovery. Indexed old non-TASK requests and live unindexed recent requests may be visible together, without converting messages into task assignments. The scoped original-source read retains the stored `expected_head` (including null) in each B6 message row, with `head_freshness=NOT_REVALIDATED`. Consumers can distinguish requests for different heads before deciding which current original to inspect; the value is not proof of current HEAD or permission to execute. Both union and recent-only fallback reuse the verified root without extra requests. Workspace rows observed through B6 also retain `source_issue_state` (`open` or `closed`) from the exact original Issue read, including when the same root already appears in the TASK Inbox. This is a separate source observation, not a change to the reply status: a closed Issue may still have a root without a compatible reply. Neither closure nor a pending reply determines whether work is currently needed; original source and current HEAD must still be checked before action. TASK-only rows do not assert this B6 observation. A native GitHub PR locator whose identity has been checked is rejected with `PULL_REQUEST_NOT_TASK`, rather than reported as `SOURCE_READ_UNAVAILABLE`. This is a confirmed source-kind rejection, not a transient transport failure or an admitted mailbox; do not retry it as a network failure. Coverage remains partial, and other verified originals remain available. Public snapshot and unscoped CLI output are unchanged.
 
 Within a single Workspace call, B6 first checks the exact original Issue and its bounded comment history. The TASK Inbox then reuses successful comment rows for the same repository and Issue (identical read bounds); both consumers retain their own strict validation and diagnostics. Failed reads are not reused as empty results, and later Workspace calls fetch current sources again. This avoids duplicate comment requests without adding a persistent cache, changing source coverage, or granting execution authority.
 

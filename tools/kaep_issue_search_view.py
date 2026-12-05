@@ -35,10 +35,10 @@ from tools.kaep_mailbox_codec import (
     verify_reply_chain,
 )
 from tools.kaep_mailbox_support import matching_actor
+from tools.kaep_repository_validation import SEARCH_PAGE_SIZE
 
 MAX_REPOSITORIES = 3
 MAX_CANDIDATES = 40
-SEARCH_PAGE_SIZE = 100
 RECIPIENTS = RECIPIENT_ORDER
 URL = ISSUE_URL_PATTERN
 
@@ -212,10 +212,23 @@ def _verify_candidate_mailbox(
     parsed = read_mailbox(trusted, task_ref=f"{repo}#{number}")
     verify_reply_chain([m for _, m in parsed])
     recipients = RECIPIENTS if recipient == "all" else (recipient,)
-    by_recipient, _warnings = agent_inbox._issue_messages_for_recipients(
-        trusted, repository=repo, issue_number=number,
-        recipients=recipients, expected_actor=expected_actor,
-    )
+    # The same strict original is already decoded and chain-verified. Keep
+    # the Inbox numeric actor gate independently checked on these source rows.
+    # Non-equivalent actor scopes retain the original Inbox read path.
+    trusted_ids = {
+        c["id"] for c in trusted
+        if agent_inbox._trusted_comment_actor(c, expected_actor)
+    }
+    if all(cid in trusted_ids for cid, _ in parsed):
+        by_recipient, _warnings = agent_inbox._project_parsed_messages_for_recipients(
+            parsed, repository=repo, issue_number=number,
+            recipients=recipients, trusted_actor_ids=trusted_ids, warnings=[],
+        )
+    else:
+        by_recipient, _warnings = agent_inbox._issue_messages_for_recipients(
+            trusted, repository=repo, issue_number=number,
+            recipients=recipients, expected_actor=expected_actor,
+        )
     return recipients, by_recipient, quarantined
 
 
@@ -224,6 +237,7 @@ def _project_candidate_roots(
     classified: Any, recipients: tuple[str, ...],
     by_recipient: dict[str, list[dict[str, Any]]],
     quarantined: list[dict[str, Any]],
+    include_expected_head: bool = False,
 ) -> list[dict[str, Any]]:
     """Build non-authoritative display rows from already verified root data.
 
@@ -245,6 +259,8 @@ def _project_candidate_roots(
                 "role_source": classified.source_kind,
                 "recipient": target,
                 "intent": root["intent"],
+                **({"expected_head": root["expected_head"]}
+                   if include_expected_head else {}),
                 "reply_observation": (
                     "UNVERIFIED_DUE_TO_SOURCE_QUARANTINE"
                     if quarantined else root["status"]
@@ -269,6 +285,7 @@ def build_search_list(
     recipient: str = "all",
     max_candidates: int = MAX_CANDIDATES,
     source_workers: int = 1,
+    include_expected_head: bool = False,
 ) -> dict[str, Any]:
     """Use real search *locators*, then revalidate each original source.
 
@@ -349,6 +366,7 @@ def build_search_list(
                     repo=repo, number=number, issue=issue,
                     classified=classified, recipients=recipients,
                     by_recipient=by_recipient, quarantined=quarantined,
+                    include_expected_head=include_expected_head,
                 )
                 if quarantined:
                     output["partial_source_issues"] += 1

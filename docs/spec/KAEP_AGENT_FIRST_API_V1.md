@@ -74,10 +74,16 @@ python -m tools.kaep_live_union_cli --recipient chatgpt
 受入範囲の区別:
 - `BOUNDED_UNION_READ`: 今回和集合に含めた原典Issueでの検証が成立。**現在の全件網羅や未処理ゼロではない**。終了0。
 - `PARTIAL_UNKNOWN`: もとの索引がPARTIAL、コメント窓上限・原典不正/取得失敗・索引原典未照合等。終了2。
-- `BLOCKED`: index/REST自体または入力が読めない。終了2、機密情報は表示しない。
+- `BLOCKED`: invalid explicit input or a validation error that cannot be safely isolated; see the shared bounded degradation contract below. Exit 2.
 - `has_unknown_work=true`、`complete_source_universe=false`、`absence_of_work_proven=false`、`recipient_pickup_proven=false`、`can_authorize_execution=false` は常に維持。
 
 **残余:** キャッシュにも直近更新窓にもない正当な原典や他の管理対象リポジトリ、GitHub側のAPIレート制限、厳密な秒単位通知SLA、ブラウザ実機でのライブ動作、完全なHTTP Agent API、実際に新規REQUEST→ACK→ANSWERが発生した陽性実測、無人モデル起床はいずれも未達。#531 B5、#503と手動Control、F10 #681を維持。新たなHost、cron、公開権限、認証、費用を増やさない。
+
+## RT4/P2 - shared bounded degradation (2026-12-02)
+
+The remote Pages index is an optional locator input for the live union CLI and scoped Workspace. If unavailable or rejected, discard its entire scope and rows; use the existing trusted default devflow repository plus explicit scope, or the exact scoped Workspace repository, and the existing opt-in verified public-owner discovery. Do not manufacture an index timestamp or use untrusted rejected locators. Emit PARTIAL_UNKNOWN (exit 2), PUBLIC_INDEX_UNAVAILABLE, index_status=UNAVAILABLE and null snapshot metadata; the same-run agent view retains the warning. Explicit offline input remains strict.
+
+A repository recent-window transport failure (LIVE_GITHUB_READ_FAILED or LIVE_GITHUB_UNAVAILABLE) discards the entire failed window including any earlier page prefix. Its observation/page counts are absent, not zero. RECENT_WINDOW_SOURCE_UNAVAILABLE identifies that repository. Other windows and known locators still undergo the same strict original verification once. Invalid explicit inputs, invalid time/filter, malformed window or locator validation remain rejected; no invalid source is accepted. The standalone delta reader's strict failure contract is unchanged. This replaces the earlier whole-union BLOCKED behavior for these optional input failures only. All bounds, original-source verification, unknown coverage, permission and HEAD gates remain unchanged; no automatic execution or new cache/scheduler.
 
 ## RT4 追跡可能な候補Issue診断（限定公開メタデータ）
 
@@ -260,3 +266,25 @@ python -m tools.kaep_source_roster_shadow --expect-notice-actor kinoko34077 --ex
 対象は従来通り、実際に署名やactorを検証した #503の正規pointerと、明示的に取得したM3の信頼済みTASK原典候補に限定。**任意Issueの全件探索ではない。** 指定値を超える候補は黙って捨てず `BLOCKED` とし、根拠のない「原典が全部取得できた」「依頼なし」を決して返さない。デフォルト20件はAPI・CLIの両方で維持、40件超も拒否する。既知の `INVALID_WRAPPER` や actor/recipient・reply-chain の検査、`has_unknown_work=true`、`can_authorize_execution=false`、B5 cursor rev17および #503/manual Control fallbackは維持。
 
 この変更は「前回20件の上限で止まった候補が、明示した範囲で同一原典検証を受けられる」という有限受入だけを目的とする。履歴に埋もれた未知Issue、モデル本人性、異時点パリティ、全Sourceの網羅性、動的HTTP/APIやGPT無人起動の完了を意味しない。有料Provider・Cloudflare D1/Authは使用しない。
+
+## 公開owner横断の新着候補発見（明示opt-in）
+
+既に稼働している受信者が、依頼元リポジトリ名を知らない場合に、次の既存CLI入口を使用できる。
+
+```sh
+python -m tools.kaep_live_union_cli --recipient codex --response-format agent-api --discover-public-repositories
+```
+
+GitHubの公開owner・open Issue・KAEPマーカー検索を更新順で1ページ取得する。検索結果は未信頼の位置候補に過ぎない。既存indexのリポジトリ範囲を維持し、最大3リポジトリの残り枠だけを追加する。追加先は既存の公開owner数値ID・公開可視性の検証に合格した場合のみ参照する。検索候補、既存index、直近コメント候補を既存unionに統合し、最大40原典を同じ厳格な検証器で読み取る。超過時は新着検索・直近コメント候補を優先し、未読件数と部分性を保持する。新規データベース、全履歴走査、別のKAEPデコーダは設けない。
+
+検索は網羅的・原子的ではない。常にPARTIAL_UNKNOWN・非権限状態を保持し、検索障害や未検証の追加repoは既存範囲を消さず警告する。既存の個別指定、Workspace scoped、過去report、marker scan、offsetとは混用しない。従来のCLI既定は不変。原典のactor・recipient・reply chainを厳格に再検証し、現HEAD・作業権限は別検証。公開ownerの発見許可は非公開原典の公開、Claim、モデル起動やスケジュール変更を許可しない。#680が本機構のOwner。
+
+### 公開owner検索の有限repo継続（2026-12-02）
+
+通常の新着優先は維持する。一定の候補集合で同じrepoだけを反復選択しないため、既存CLIに `--owner-repository-offset 0` を明示指定できる。公開owner検索の追加候補repoを名前順に並べ、基準repoを保持したまま既存の3repo枠の残りだけを試行する。次回は出力の `owner_repository_next_offset` を同じ引数へ渡す。nullは当該観測で次の位置がないことのみを示す。
+
+repoの位置と原典Issueの位置（`--source-offset`）は別物。取得失敗した追加repoは従来通り原典を読まず警告する。位置は試行した候補数で進め、未検証repo名を継続情報へ出さない。検索失敗・枠不足・候補超過・原典不明は全網羅を意味しない。検索結果の所属repo集合が変わる場合は位置がずれ得るため、`owner_repository_batch_snapshot_stable=false` とし、必要時は0から再確認する。同じ候補集合なら検索の更新順が変化しても選択順は一定。全Issueの網羅、未返信ゼロ、現在HEAD、実行権限は保証しない。既存の検索1ページ・3repo・40原典上限・厳格原典検証、既定経路、別宛先やprivate境界、手動fallbackは維持する。専用state-file・予約・常駐処理は追加しない。継続呼出の起動は呼出元の責務。
+
+### 明示的な追加repo限定の継続取得（F4）
+
+`--discover-public-repositories --owner-repository-offset N --owner-continuation-only`（N > 0）では、基準repoを従来の探索除外・枠計算にのみ使い、検証済みの追加repoが存在する場合は追加repoの原典だけを取得する。`repositories_checked` は今回の実取得対象、`owner_base_repositories_skipped` は今回原典を読まなかった基準repo。agent-api出力でも両者を区別する。過去の結果をfresh扱いせず、基準repoの新着・変更は本呼出では未観測。初回・通常check-inは従来通り基準repoを含める。追加repoが一つも検証できない場合は従来の基準repo読取へ縮退する。位置・候補の変動、部分失敗、未取得範囲を隠さず、PARTIAL_UNKNOWN・全件未知・原典/実行権限の独立再検証を維持する。永続cache・新取得器・予算拡大なし。通常のoffset呼出の挙動は変更しない。

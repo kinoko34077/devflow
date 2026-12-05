@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -81,6 +82,33 @@ class StableLauncherTests(unittest.TestCase):
             p = launch.parameters
             self.assertEqual(subprocess.run([p.command, *p.args], env=p.env,
                                             capture_output=True, timeout=10).returncode, 0)
+
+        manager.require_integrity(
+            self.root, SHA_A, manager.read_marker(self.root)["tree_sha256"]
+        )
+
+    def test_direct_cli_bytecode_suppression_and_extra_cache_rejection(self):
+        candidate = self._release(SHA_A)
+        candidate.with_name("__init__.py").write_text("", encoding="utf-8")
+        candidate.with_name("marker.py").write_text("VALUE = 1\n", encoding="utf-8")
+        self._marker(SHA_A)
+        digest = manager.read_marker(self.root)["tree_sha256"]
+        # Ignore inherited Python environment in this isolated fixture so the
+        # contrast depends on -B, not the caller's bytecode settings.
+        root = candidate.parent.parent
+        for flags in (["-E", "-B"], ["-E"]):
+            p = subprocess.run(
+                [sys.executable, *flags, "-m", "tools.marker"],
+                cwd=root, capture_output=True, timeout=10,
+            )
+            self.assertEqual(p.returncode, 0)
+            if "-B" in flags:
+                manager.require_integrity(self.root, SHA_A, digest)
+        self.assertTrue(list(root.rglob("*.pyc")))
+        with self.assertRaisesRegex(manager.ReleaseError, "differ"):
+            manager.require_integrity(self.root, SHA_A, digest)
+        with self.assertRaisesRegex(ValueError, "contents changed"):
+            launcher.selected_script(str(self.legacy), root=self.root)
 
     def test_invalid_release_never_requests_token(self):
         self._release(SHA_A)
@@ -185,6 +213,69 @@ class ReleaseManagerContractTests(unittest.TestCase):
             "repo": self.repo, "python": Path("/fake/python"),
             "gh": Path("/fake/gh"), "root": self.root, "fallback": self.legacy,
         }
+
+    def test_unchanged_active_sha_skips_fetch_but_retains_origin_and_ci(self):
+        self._release(SHA_A)
+        self._marker(SHA_A)
+        with (patch.object(manager, "run", return_value="https://github.com/kinoko34077/devflow.git") as git,
+              patch.object(manager, "gh_json", return_value={"commit": {"sha": SHA_A}}) as github,
+              patch.object(manager, "github_gate") as gate,
+              patch.object(manager, "source_archive") as archive,
+              patch.object(manager, "smoke") as smoke):
+            before = manager.read_marker(self.root)
+            self.assertEqual(manager.promote(**self._runner()), "UP_TO_DATE " + SHA_A)
+            git.assert_called_once()
+            self.assertEqual(git.call_args.args[0][-3:], ["config", "--get", "remote.origin.url"])
+            github.assert_called_once()
+            gate.assert_called_once_with(self._runner()["gh"], SHA_A)
+            archive.assert_not_called()
+            smoke.assert_not_called()
+            self.assertEqual(before, manager.read_marker(self.root))
+
+    def test_unchanged_active_sha_does_not_skip_failed_ci_gate(self):
+        self._release(SHA_A)
+        self._marker(SHA_A)
+        with (patch.object(manager, "run", return_value="https://github.com/kinoko34077/devflow.git") as git,
+              patch.object(manager, "gh_json", return_value={"commit": {"sha": SHA_A}}),
+              patch.object(manager, "github_gate", side_effect=manager.ReleaseError("CI unavailable")),
+              patch.object(manager, "source_archive") as archive):
+            before = manager.read_marker(self.root)
+            with self.assertRaisesRegex(manager.ReleaseError, "CI unavailable"):
+                manager.promote(**self._runner())
+            git.assert_called_once()
+            archive.assert_not_called()
+            self.assertEqual(before, manager.read_marker(self.root))
+
+    def test_changed_or_unselected_sha_requires_fresh_fetch_and_matching_ref(self):
+        for current in (None, SHA_A):
+            with (self.subTest(current=current),
+                patch.object(manager, "run", side_effect=[
+                    "https://github.com/kinoko34077/devflow.git", "", SHA_B,
+                ]) as git,
+                patch.object(manager, "gh_json", return_value={"commit": {"sha": SHA_B}}),
+                patch.object(manager, "github_gate") as gate,
+            ):
+                self.assertEqual(manager.trusted_latest(self.root, Path("/fake/gh"),
+                                                        active_sha=current), SHA_B)
+                self.assertEqual(git.call_count, 3)
+                self.assertIn("fetch", git.call_args_list[1].args[0])
+                gate.assert_called_once_with(Path("/fake/gh"), SHA_B)
+
+    def test_changed_sha_drift_refuses_before_ci_or_stage(self):
+        self._release(SHA_A)
+        self._marker(SHA_A)
+        with (patch.object(manager, "run", side_effect=[
+                  "https://github.com/kinoko34077/devflow.git", "", SHA_A,
+              ]),
+              patch.object(manager, "gh_json", return_value={"commit": {"sha": SHA_B}}),
+              patch.object(manager, "github_gate") as gate,
+              patch.object(manager, "source_archive") as archive):
+            before = manager.read_marker(self.root)
+            with self.assertRaisesRegex(manager.ReleaseError, "changed during source fetch"):
+                manager.promote(**self._runner())
+            gate.assert_not_called()
+            archive.assert_not_called()
+            self.assertEqual(before, manager.read_marker(self.root))
 
     def _marker(self, sha, previous=None):
         manager.write_marker(

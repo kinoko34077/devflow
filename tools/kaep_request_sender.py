@@ -6,19 +6,25 @@ Claim, work authorization, PR Review or Human approval. No auto agent wake.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from tools.kaep_inbox_reader import fetch_gh_pages, InvalidMessage, REPOSITORY
-from tools.kaep_mailbox_codec import fail, encode_comment, fingerprint, matches
+from tools.kaep_mailbox_codec import (
+    fail, encode_comment, fingerprint, matches, IMPLEMENTATION_RECIPIENTS,
+    is_exact_implementation_request, request_identity_digest, implementation_previous_generation,
+    IMPLEMENTATION_GENERATION_KEY,
+)
 from tools.kaep_mailbox_support import (
     ACTOR, mailbox_snapshot, matching_actor, post_and_verify, post_comment,
 )
 
 INTENTS = {"PING", "ANALYZE", "TEST", "REPORT"}
+PREVIEW_INTENTS = INTENTS | {"IMPLEMENT"}
 RECIPIENTS = {"claude-code", "chatgpt", "codex"}
 
 
@@ -30,7 +36,10 @@ def make_request(
 ) -> tuple[dict[str, Any], int | None]:
     if not REPOSITORY.fullmatch(repository) or type(issue) is not int or issue < 1:
         fail("INVALID_TARGET")
-    if recipient not in RECIPIENTS or intent not in INTENTS:
+    if recipient not in RECIPIENTS or intent not in PREVIEW_INTENTS:
+        fail("UNSUPPORTED_REQUEST")
+    implementation = intent == "IMPLEMENT"
+    if implementation and (recipient not in IMPLEMENTATION_RECIPIENTS or expected_head is None):
         fail("UNSUPPORTED_REQUEST")
     if type(request_text) is not str or not request_text.strip():
         fail("INVALID_REQUEST_TEXT")
@@ -38,10 +47,11 @@ def make_request(
         fail("INVALID_ACTOR")
     if expected_head is not None and not matches(r"[0-9a-f]{40}", expected_head):
         fail("INVALID_EXPECTED_HEAD")
+    if implementation and expect_existing_actor.casefold() != "kinoko34077":
+        fail("INVALID_ACTOR")
     # Codec owns exact syntax validation for request_key and bounded content.
-    digest = hashlib.sha256((f"{repository}#{issue}\n" + request_key).encode("utf-8")).hexdigest()[:32] \
-             if type(request_key) is str else ""
     task_ref = f"{repository}#{issue}"
+    digest = request_identity_digest(task_ref, request_key) if type(request_key) is str else ""
     req = {
         "schema_version": "kaep.message.v0.2",
         "exchange_id": "ex_" + digest,
@@ -53,11 +63,13 @@ def make_request(
         "intent": intent,
         "idempotency_key": request_key,
         "scope": {"repository": repository, "expected_head": expected_head,
-                  "effect": "READ_ONLY"},
+                  "effect": "WRITE_INTENT" if implementation else "READ_ONLY"},
         "payload": {"text": request_text},
         "evidence_refs": [],
     }
     encode_comment(req)
+    if implementation and not is_exact_implementation_request(req):
+        fail("UNSUPPORTED_REQUEST")
     comments, items, all_items = mailbox_snapshot(
         text, repository=repository, issue=issue,
     )
@@ -83,14 +95,79 @@ def make_request(
     return req, None
 
 
+def _new_implementation_key(
+    *, repository: str, issue: int, expected_head: str,
+) -> tuple[str, str]:
+    """One fresh, non-authorizing observation; never used for a fixed-key retry."""
+    try:
+        from tools.agent_inbox import read_exact_implementation_issue
+        from tools.devflow_mcp_core import GitHubReader, load_coordinator_state
+        from execution_coordinator.model import CoordinatorState, Role
+        from execution_coordinator.query import StateReadResult
+
+        reader = GitHubReader.from_env()
+        read_exact_implementation_issue(reader, repository=repository, issue_number=issue)
+        if reader.get_branch_head(repository, "main") != expected_head:
+            fail("IMPLEMENTATION_HEAD_CHANGED")
+        result = load_coordinator_state(reader, require_persisted_snapshot=True)
+        if (not isinstance(result, StateReadResult)
+                or not isinstance(result.state, CoordinatorState)
+                or not isinstance(result.state.generations, dict)
+                or not isinstance(result.source_updated_at, str)
+                or not result.source_updated_at.endswith("Z")):
+            fail("IMPLEMENTATION_GENERATION_UNAVAILABLE")
+        updated_at = datetime.fromisoformat(result.source_updated_at[:-1] + "+00:00")
+        if updated_at > datetime.now(timezone.utc):
+            fail("IMPLEMENTATION_GENERATION_UNAVAILABLE")
+        generations = result.state.generations
+        boundary = f"{repository}#{issue}|{Role.IMPLEMENTER.value}"
+        # Never treat an alternate spelling of the same boundary as absence.
+        if any(not isinstance(key, str) or
+               (key.casefold() == boundary.casefold() and key != boundary)
+               for key in generations):
+            fail("IMPLEMENTATION_GENERATION_UNAVAILABLE")
+        generation = generations.get(boundary, 0)
+        if type(generation) is not int or not 0 <= generation < 10**18:
+            fail("IMPLEMENTATION_GENERATION_UNAVAILABLE")
+        key = f"kaep.impl.g{generation}.{uuid4().hex}"
+        if IMPLEMENTATION_GENERATION_KEY.fullmatch(key) is None:
+            fail("IMPLEMENTATION_GENERATION_UNAVAILABLE")
+        return key, result.source_updated_at
+    except InvalidMessage:
+        raise
+    except Exception:
+        # Do not expose raw transport/dependency errors or fall back to zero.
+        fail("IMPLEMENTATION_GENERATION_UNAVAILABLE")
+
+
 def send_request(
     *, repository: str, issue: int, recipient: str, intent: str,
-    request_key: str, request_text: str, expect_existing_actor: str,
+    request_key: str | None = None, request_text: str, expect_existing_actor: str,
     expected_head: str | None = None,
     do_send: bool = False, offline_pages: str | None = None,
+    new_implementation: bool = False,
 ) -> dict[str, Any]:
     if do_send and offline_pages is not None:
         fail("OFFLINE_POST_FORBIDDEN")
+    if intent == "IMPLEMENT" and do_send:
+        fail("IMPLEMENTATION_POST_NOT_ENABLED")
+    source_updated_at = None
+    if new_implementation:
+        if (intent != "IMPLEMENT" or request_key is not None
+                or offline_pages is not None or do_send
+                or type(repository) is not str or not REPOSITORY.fullmatch(repository)
+                or type(issue) is not int or issue < 1
+                or recipient not in IMPLEMENTATION_RECIPIENTS
+                or not matches(r"[0-9a-f]{40}", expected_head)
+                or type(request_text) is not str or not request_text.strip()
+                or type(expect_existing_actor) is not str
+                or expect_existing_actor.casefold() != "kinoko34077"):
+            fail("INVALID_NEW_IMPLEMENTATION_REQUEST")
+        request_key, source_updated_at = _new_implementation_key(
+            repository=repository, issue=issue, expected_head=expected_head,
+        )
+    elif request_key is None:
+        fail("INVALID_IDEMPOTENCY")
     source = offline_pages if offline_pages is not None else fetch_gh_pages(repository, issue)
     req, existing_id = make_request(
         source, repository=repository, issue=issue, recipient=recipient,
@@ -108,7 +185,13 @@ def send_request(
         "intent": intent,
         "expected_head": req["scope"]["expected_head"],
         "posted_comment_id": existing_id,
-        "read_only_request": True,
+        "read_only_request": req["scope"]["effect"] == "READ_ONLY",
+        **({"preview_only": True, "can_authorize_execution": False,
+            "expected_previous_generation": implementation_previous_generation(req),
+            "request_key": request_key,
+            "generation_source": "PERSISTED_SNAPSHOT" if new_implementation else "FIXED_REQUEST_KEY",
+            **({"generation_source_updated_at": source_updated_at} if new_implementation else {})}
+           if intent == "IMPLEMENT" else {}),
         "agent_woken": False,
         "worker_identity_verified": False,
     }
@@ -129,9 +212,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--issue", type=int, required=True)
     parser.add_argument("--recipient", required=True, choices=sorted(RECIPIENTS))
-    parser.add_argument("--intent", required=True, choices=sorted(INTENTS))
-    parser.add_argument("--request-key", required=True,
-                        help="Stable unique key; reused keys must keep exactly the same message")
+    parser.add_argument("--intent", required=True, choices=sorted(PREVIEW_INTENTS))
+    key_mode = parser.add_mutually_exclusive_group(required=True)
+    key_mode.add_argument("--request-key",
+                          help="Stable key; reuse the returned key for the same original")
+    key_mode.add_argument("--new-implementation", action="store_true",
+                          help="Preview a deliberately new implementation original with an observed generation; never use for retries")
     parser.add_argument("--text-file", type=Path, required=True,
                         help="Non-secret UTF-8 text to send; never put secrets in Issue comments")
     parser.add_argument("--expect-existing-actor", required=True,
@@ -152,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
             request_text=args.text_file.read_text(encoding="utf-8"),
             expect_existing_actor=args.expect_existing_actor,
             expected_head=args.expected_head,
-            do_send=args.send,
+            do_send=args.send, new_implementation=args.new_implementation,
             offline_pages=args.offline_pages.read_text(encoding="utf-8")
             if args.offline_pages is not None else None,
         )

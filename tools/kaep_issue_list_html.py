@@ -203,6 +203,22 @@ def _hash(source: str) -> str:
     return base64.b64encode(hashlib.sha256(source.encode("utf-8")).digest()).decode("ascii")
 
 
+# APP-ICON-1: Site Kit固定版の静的head。public_liveの公開入口だけに適用する。
+_PUBLIC_ICON_BLOCK = """<!-- kinotch-app-icons:start -->
+<link rel="icon" type="image/svg+xml" href="../kaep-icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
+<link rel="manifest" href="./manifest.webmanifest">
+<meta property="og:image" content="https://kinoko34077.github.io/devflow/kaep/icon-512.png">
+<!-- kinotch-app-icons:end -->"""
+_PUBLIC_ASSET_ROOT = "https://kinoko34077.github.io/devflow/"
+_PUBLIC_ICON_CSP = (
+    "img-src " + " ".join(_PUBLIC_ASSET_ROOT + path for path in (
+        "kaep-icon.svg", "kaep/apple-touch-icon.png", "kaep/icon-192.png", "kaep/icon-512.png"
+    ))
+    + "; manifest-src " + _PUBLIC_ASSET_ROOT + "kaep/manifest.webmanifest; "
+)
+
+
 def to_html(result: dict[str, Any], *, public_live: bool = False) -> str:
     """Render a local interactive table; all source data remains inert text."""
     rows = result.get("rows", [])
@@ -310,15 +326,17 @@ def to_html(result: dict[str, Any], *, public_live: bool = False) -> str:
         '<p>ページ表示時・前面復帰時・表示中約5分ごとに更新。'
         'GitHub API制限・通信失敗時は過去の保存一覧を保持します。</p></section>'
     ) if public_live else ""
+    icon_policy = _PUBLIC_ICON_CSP if public_live else "img-src 'none'; "
     csp = (
         "default-src 'none'; base-uri 'none'; object-src 'none'; "
-        f"connect-src {connection}; img-src 'none'; form-action 'none'; "
+        f"connect-src {connection}; {icon_policy}form-action 'none'; "
         f"script-src 'sha256-{_hash(script)}'; style-src 'sha256-{_hash(stylesheet)}'"
     )
     document = (
         '<!doctype html><html lang="ja"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<meta http-equiv="Content-Security-Policy" content="{_esc(csp)}">'
+        f'{_PUBLIC_ICON_BLOCK if public_live else ""}'
         '<title>KAEP依頼一覧｜AI向け候補索引</title>'
         f'<style>{stylesheet}</style></head><body><main data-source-status="{_esc(result.get("status", "BLOCKED"))}">'
         '<h1>KAEP依頼一覧</h1><p>AIが依頼の原典Issueを探すための候補索引です。表示情報だけでは作業の開始・返信はできません。</p>'

@@ -15,6 +15,11 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+try:
+    from .github_http_boundary import open_no_redirect, require_github_api_url
+except ImportError:  # direct script execution
+    from github_http_boundary import open_no_redirect, require_github_api_url
+
 API_ROOT = "https://api.github.com/repos/kinoko34077/devflow"
 ISSUE_PATH = "/issues/554"
 RUNS_PATH = "/actions/workflows/gpt-liveness-f8-manual.yml/runs?per_page=5"
@@ -111,8 +116,8 @@ def github_get(path: str, token: str) -> object:
         "User-Agent": "kinotch-mobile-actions-snapshot",
         "Authorization": "Bearer " + token,
     }
-    request = urllib.request.Request(API_ROOT + path, headers=headers, method="GET")
-    with urllib.request.urlopen(request, timeout=12) as response:
+    request = urllib.request.Request(require_github_api_url(API_ROOT + path), headers=headers, method="GET")
+    with open_no_redirect(request, timeout=12) as response:
         return json.load(response)
 
 

@@ -15,6 +15,7 @@ from execution_coordinator.github_state import IssueBodyRead
 from execution_coordinator.query import StateReadResult
 from execution_coordinator.snapshot import render_issue_body
 from tools import agent_inbox, devflow_mcp_core, maintenance_supply, maintenance_sync_check, repository_projection
+from tools import kaep_live_candidate_cli
 from tools.kaep_inbox_reader import InvalidMessage
 from tools.kaep_mailbox_codec import encode_comment
 from tools.kaep_request_sender import make_request
@@ -76,6 +77,20 @@ def message(issue=21):
 def issue_comment(cid, msg, login=OWNER):
     return {"id": cid, "body": encode_comment(msg),
             "user": {"id": 79015263 if login == OWNER else 123456789, "login": login}}
+
+
+def cancellation(parent, *, ack=False):
+    suffix = "ack" if ack else "request"
+    return {
+        **parent,
+        "message_id": f"msg_cancel_{suffix}_{parent['message_id'][4:]}",
+        "in_reply_to": parent["message_id"],
+        "kind": "CANCEL_ACK" if ack else "CANCEL_REQUEST",
+        "intent": "CANCEL",
+        "recipient": "chatgpt" if ack else parent["recipient"],
+        "idempotency_key": f"kaep.cancel.{suffix}.{parent['message_id']}",
+        "payload": {"text": "cooperative cancellation only"},
+    }
 
 
 def fixture_reader(issues, comments=None, recent_comments=None):
@@ -162,7 +177,7 @@ def demo_index(*entries, other_repo=None):
 class AgentWorkspaceProjectionTests(unittest.TestCase):
     def setUp(self):
         self.index_patcher = patch.object(
-            devflow_mcp_core.kaep_live_candidate_cli,
+            kaep_live_candidate_cli,
             "fetch_public_json", return_value=demo_index(),
         )
         self.index_mock = self.index_patcher.start()
@@ -258,6 +273,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
                 "recipient": "claude-code",
                 "message_id": message_id,
                 "reply_observation": "PENDING_REPLY",
+                "issue_state": "open",
                 "source_validation": "STRICT_COMPLETE_FOR_CANDIDATE",
                 "issue_role": "UNCLASSIFIED",
                 "source_origin": "PUBLIC_INDEX_AND_LIVE_ORIGINAL_UNION",
@@ -418,6 +434,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(result["sections"]["known_tasks"]["unresolved_issue_discovery"], {
             "status": "AVAILABLE", "verified_control_issue_numbers": [],
             "role_review_issue_numbers": [],
+            "role_review_issue_titles": {},
         })
         self.assertEqual(reader.calls.count((REPO, "open")), 1)
         self.assertEqual(reader.calls.count((REPO, "comments", 21)), 1)
@@ -489,6 +506,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(result["sections"]["known_tasks"]["unresolved_issue_discovery"], {
             "status": "AVAILABLE", "verified_control_issue_numbers": [],
             "role_review_issue_numbers": [22],
+            "role_review_issue_titles": {"22": "Untyped discussion"},
         })
         self.assertEqual(reader.calls.count((REPO, "open")), 1)
         self.assertEqual(result["sections"]["known_tasks"]["scoped_read_precedence"], "LIVE_SOURCE_FOR_EXACT_KNOWN_TASKS")
@@ -517,6 +535,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(result["sections"]["known_tasks"]["unresolved_issue_discovery"], {
             "status": "SOURCE_UNAVAILABLE", "verified_control_issue_numbers": None,
             "role_review_issue_numbers": None,
+            "role_review_issue_titles": None,
         })
         self.assertIsNone(result["sections"]["messages"]["entries"])
         self.assertTrue(result["has_unknown_work"])
@@ -635,6 +654,28 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertTrue(section["has_unknown_work"])
         self.assertFalse(result["can_authorize_execution"])
 
+    def test_workspace_b6_observes_cancellation_on_non_task_original(self):
+        root = message(issue=22)
+        cancel = cancellation(root)
+        receipt = cancellation(cancel, ack=True)
+        self.index_mock.return_value = demo_index((22, 31, root))
+        reader = fixture_reader(
+            [unclassified_issue(22)],
+            comments={(REPO, 22): [
+                issue_comment(31, root), issue_comment(32, cancel),
+                issue_comment(33, receipt),
+            ]},
+            recent_comments={REPO: [recent_marker(issue=22, cid=32, msg=cancel)]},
+        )
+        result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+            "demo", recipient="claude-code", include_recent_kaep=True)
+        entries = result["sections"]["messages"]["entries"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["source_message_id"], root["message_id"])
+        self.assertEqual(entries[0]["observed_state"], "CANCEL_ACK_OBSERVED")
+        self.assertTrue(result["has_unknown_work"])
+        self.assertFalse(result["can_authorize_execution"])
+
     def test_workspace_b6_same_task_root_is_not_delivered_twice(self):
         # A strict request visible through both the TASK Inbox and the B6
         # original-source union is a single request, not two assignments.
@@ -653,12 +694,88 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(section["recent_discovery"]["status"], "BOUNDED_UNION_READ")
         self.assertEqual(len(section["entries"]), 1)
         self.assertEqual(section["entries"][0]["source_message_id"], root["message_id"])
+        self.assertEqual(section["entries"][0]["source_issue_state"], "open")
         self.assertEqual(
             section["entries"][0]["source_ref"],
             f"https://github.com/{REPO}/issues/21#issuecomment-11",
         )
         self.assertTrue(result["has_unknown_work"])
         self.assertFalse(result["can_authorize_execution"])
+
+    def test_workspace_b6_retains_closed_original_without_promoting_pending_reply(self):
+        old = message(issue=22)
+        old["kind"] = "REVIEW_REQUEST"
+        old["intent"] = "REVIEW"
+        old["scope"]["effect"] = "WRITE_INTENT"
+        old["evidence_refs"] = [f"https://github.com/{REPO}/pull/54"]
+        # A legacy reply can name the root yet fail the exact scope contract.
+        reply = {
+            **old,
+            "message_id": "msg_closed_legacy_ack",
+            "idempotency_key": "closed.legacy.ack",
+            "in_reply_to": old["message_id"],
+            "kind": "ACK",
+            "recipient": "chatgpt",
+            "scope": {**old["scope"], "effect": "READ_ONLY"},
+        }
+        closed = {**unclassified_issue(22), "state": "closed"}
+        reader = fixture_reader(
+            [closed],
+            comments={(REPO, 22): [issue_comment(31, old), issue_comment(32, reply)]},
+            recent_comments={REPO: [recent_marker(issue=22, cid=32, msg=reply)]},
+        )
+        for index_available in (True, False):
+            with self.subTest(index_available=index_available):
+                self.index_mock.side_effect = (
+                    None if index_available else InvalidMessage("PUBLIC_INDEX_READ_UNAVAILABLE")
+                )
+                self.index_mock.return_value = demo_index((22, 31, old))
+                result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+                    "demo", recipient="claude-code", include_recent_kaep=True,
+                )
+                rows = result["sections"]["messages"]["entries"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["source_message_id"], old["message_id"])
+                self.assertEqual(rows[0]["source_issue_state"], "closed")
+                self.assertEqual(rows[0]["observed_state"], "PENDING_REPLY")
+                self.assertEqual(rows[0]["source_validation"], "STRICT_COMPLETE_FOR_CANDIDATE")
+                self.assertEqual(result["sections"]["known_tasks"]["entries"], [])
+                self.assertTrue(result["has_unknown_work"])
+                self.assertFalse(result["can_authorize_execution"])
+        self.assertEqual(reader.calls.count((REPO, 22)), 2)
+        self.assertEqual(reader.calls.count((REPO, "comments", 22)), 2)
+
+    def test_workspace_b6_preserves_later_closed_state_for_same_task_root(self):
+        root = message(issue=21)
+        open_task = task()
+        reader = fixture_reader(
+            [open_task],
+            comments={(REPO, 21): [issue_comment(11, root)]},
+            recent_comments={REPO: [recent_marker(issue=21, cid=11, msg=root)]},
+        )
+        self.index_mock.return_value = demo_index((21, 11, root))
+        get_issue = reader.get_issue
+
+        def observe_closed(repo, number):
+            row = get_issue(repo, number)
+            return {**row, "state": "closed"} if (repo, number) == (REPO, 21) else row
+
+        reader.get_issue = observe_closed
+        service = devflow_mcp_core.DevflowService(reader)
+        task_only = service.get_agent_workspace("demo", recipient="claude-code")
+        self.assertNotIn("source_issue_state", task_only["sections"]["messages"]["entries"][0])
+        combined = service.get_agent_workspace(
+            "demo", recipient="claude-code", include_recent_kaep=True,
+        )
+        rows = combined["sections"]["messages"]["entries"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source_issue_state"], "closed")
+        self.assertEqual(rows[0]["observed_state"], "PENDING_REPLY")
+        self.assertEqual(rows[0]["source_message_id"], root["message_id"])
+        self.assertEqual(len(combined["sections"]["known_tasks"]["entries"]), 1)
+        self.assertFalse(combined["can_authorize_execution"])
+        self.assertEqual(reader.calls.count((REPO, 21)), 1)
+        self.assertEqual(reader.calls.count((REPO, "comments", 21)), 2)
 
     def test_workspace_reuses_successful_b6_comment_read_only_within_one_call(self):
         root = message(issue=21)
@@ -804,6 +921,36 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertTrue(all(r["issue_role"] is None for r in rows))
         self.assertFalse(result["can_authorize_execution"])
 
+    def test_workspace_b6_preserves_distinct_original_review_heads(self):
+        old = message(issue=22)
+        old["kind"] = "REVIEW_REQUEST"
+        old["intent"] = "REVIEW"
+        old["scope"]["effect"] = "WRITE_INTENT"
+        old["evidence_refs"] = [f"https://github.com/{REPO}/pull/54"]
+        newer = {
+            **old,
+            "message_id": "msg_review_new_head",
+            "exchange_id": "ex_review_new_head",
+            "idempotency_key": "review.new.head",
+            "scope": {**old["scope"], "expected_head": "b" * 40},
+        }
+        self.index_mock.return_value = demo_index((22, 31, old))
+        reader = fixture_reader(
+            [unclassified_issue(22)],
+            comments={(REPO, 22): [issue_comment(31, old), issue_comment(32, newer)]},
+            recent_comments={REPO: [recent_marker(issue=22, cid=32, msg=newer)]},
+        )
+        result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+            "demo", recipient="claude-code", include_recent_kaep=True)
+        rows = result["sections"]["messages"]["entries"]
+        self.assertEqual({r["source_message_id"]: r["expected_head"] for r in rows},
+                         {old["message_id"]: "a" * 40, newer["message_id"]: "b" * 40})
+        self.assertTrue(all(r["head_freshness"] == "NOT_REVALIDATED" for r in rows))
+        self.assertTrue(all(r["observed_state"] == "PENDING_REPLY" for r in rows))
+        self.assertEqual(reader.calls.count((REPO, "comments", 22)), 1)
+        self.assertFalse(result["can_authorize_execution"])
+        self.assertTrue(result["has_unknown_work"])
+
     def test_workspace_b6_overflow_retains_index_and_reports_unchecked_sources(self):
         old = {n: message(issue=n) for n in range(100, 141)}
         newer = message(issue=900)
@@ -864,7 +1011,10 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(d["status"], "PARTIAL_UNKNOWN")
         self.assertEqual(d["index_status"], "UNAVAILABLE")
         self.assertEqual(d["warnings"][-1]["reason_code"], "PUBLIC_INDEX_UNAVAILABLE")
-        self.assertEqual(len(result["sections"]["messages"]["entries"]), 1)
+        rows = result["sections"]["messages"]["entries"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["expected_head"], "a" * 40)
+        self.assertEqual(rows[0]["head_freshness"], "NOT_REVALIDATED")
         self.assertTrue(result["has_unknown_work"])
 
     def test_workspace_indexed_original_failure_preserves_independent_recent_request(self):
@@ -894,6 +1044,53 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertTrue(d["errors"])
         self.assertTrue(result["has_unknown_work"])
         self.assertFalse(result["can_authorize_execution"])
+
+    def test_workspace_native_pr_rejection_is_not_a_transport_failure(self):
+        pr_root, valid_root, unavailable_root = (message(issue=n) for n in (22, 23, 24))
+        pr = {**unclassified_issue(22), "state": "closed",
+              "repository_url": f"https://api.github.com/repos/{REPO}",
+              "url": f"https://api.github.com/repos/{REPO}/issues/22",
+              "html_url": f"https://github.com/{REPO}/pull/22", "pull_request": {}}
+        for indexed in (True, False):
+            with self.subTest(indexed=indexed):
+                self.index_mock.side_effect = None if indexed else InvalidMessage("PUBLIC_INDEX_READ_UNAVAILABLE")
+                self.index_mock.return_value = demo_index((22, 31, pr_root))
+                reader = fixture_reader(
+                    [unclassified_issue(23)],
+                    comments={(REPO, 23): [issue_comment(41, valid_root)]},
+                    recent_comments={REPO: [
+                        recent_marker(issue=n, cid=cid, msg=root)
+                        for n, cid, root in ((22, 31, pr_root), (23, 41, valid_root),
+                                             (24, 51, unavailable_root))
+                    ]},
+                )
+                original_get = reader.get_issue
+
+                def get_issue(repository, number):
+                    if repository == REPO and number == 22:
+                        reader.calls.append((repository, number))
+                        devflow_mcp_core.verify_observed_issue_identity(pr, repository, number)
+                        self.fail("PR must be rejected")
+                    if repository == REPO and number == 24:
+                        raise devflow_mcp_core.DevflowMCPError(
+                            "GitHub source unavailable", reason_code="GITHUB_HTTP_404",
+                        )
+                    return original_get(repository, number)
+
+                reader.get_issue = get_issue
+                result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+                    "demo", recipient="claude-code", include_recent_kaep=True,
+                )
+                messages = result["sections"]["messages"]
+                self.assertEqual([r["source_message_id"] for r in messages["entries"]],
+                                 [valid_root["message_id"]])
+                discovery = messages["recent_discovery"]
+                self.assertEqual(discovery["status"], "PARTIAL_UNKNOWN")
+                self.assertEqual({e["reason_code"] for e in discovery["errors"]},
+                                 {"PULL_REQUEST_NOT_TASK", "SOURCE_READ_UNAVAILABLE"})
+                self.assertNotIn((REPO, "comments", 22), reader.calls)
+                self.assertTrue(result["has_unknown_work"])
+                self.assertFalse(result["can_authorize_execution"])
 
     def test_workspace_stale_index_is_explicitly_partial_after_original_verification(self):
         from datetime import timedelta
@@ -1542,6 +1739,131 @@ class AgentInboxProjectionTests(unittest.TestCase):
         self.assertNotIn("review this real work", json.dumps(res))
         self.assertNotIn("audit complete", json.dumps(res))
         self.assertIn((REPO, "comments", 21), reader.calls)
+
+    def test_reverse_origin_chatgpt_consultation_reply_observation(self):
+        # M1-R: a Claude-origin consultation addressed to ChatGPT, with a
+        # correlated response to Claude. A stored route is not model identity.
+        root = dict(message(), recipient="chatgpt")
+
+        def reply(kind="ANSWER", recipient="claude-code", **changes):
+            result = dict(root, message_id="msg_reverse_inbox_reply21",
+                          in_reply_to=root["message_id"], kind=kind,
+                          recipient=recipient,
+                          idempotency_key="kaep.agentinbox.reverse.reply21",
+                          payload={"text": "bounded observation"})
+            result.update(changes)
+            return result
+
+        def observed(response=None, login=OWNER, recipient="chatgpt"):
+            comments = [issue_comment(11, root)]
+            if response is not None:
+                comments.append(issue_comment(12, response, login))
+            result = agent_inbox.build_agent_inbox(
+                fake_work_view([task()]), recipient=recipient,
+                comments_by_issue={21: comments})
+            self.assertFalse(result["can_authorize_execution"])
+            self.assertFalse(result["is_authoritative_assignment"])
+            return result["issues"][0]["requests"]
+
+        self.assertEqual(observed()[0]["status"], "PENDING_REPLY")
+        for kind, status in (("ANSWER", "ANSWER_OBSERVED"),
+                             ("ACK", "ACK_OBSERVED"),
+                             ("BLOCKED", "BLOCKED_OBSERVED")):
+            with self.subTest(kind=kind):
+                row = observed(reply(kind))[0]
+                self.assertEqual(row["status"], status)
+                self.assertEqual(row["reply_kinds_observed"], [kind])
+                self.assertEqual(row["expected_head"], "a" * 40)
+        self.assertEqual(observed(reply(), recipient="claude-code"), [])
+        for response, login in (
+            (reply(recipient="chatgpt"), OWNER),
+            (reply(recipient="codex"), OWNER),
+            (reply(recipient="coordinator"), OWNER),
+            (reply(scope=dict(root["scope"], expected_head="b" * 40)), OWNER),
+            (reply(intent="REPORT"), OWNER),
+            (reply(), "outsider"),
+        ):
+            with self.subTest(response=response["recipient"], login=login,
+                              intent=response["intent"], scope=response["scope"]):
+                row = observed(response, login)[0]
+                self.assertEqual(row["status"], "PENDING_REPLY")
+                self.assertEqual(row["reply_kinds_observed"], [])
+
+    def test_cooperative_cancel_request_and_receipt_are_not_task_completion(self):
+        root = message()
+        cancel = cancellation(root)
+        receipt = cancellation(cancel, ack=True)
+        rows = [issue_comment(11, root), issue_comment(12, cancel)]
+        reader = fixture_reader([task()], {(REPO, 21): rows})
+        service = devflow_mcp_core.DevflowService(reader)
+        before = service.get_agent_inbox("demo")
+        self.assertEqual(before["issues"][0]["requests"][0]["status"],
+                         "CANCEL_REQUEST_OBSERVED")
+        rows.append(issue_comment(13, receipt))
+        after = service.get_agent_inbox("demo")
+        req = after["issues"][0]["requests"][0]
+        self.assertEqual(req["status"], "CANCEL_ACK_OBSERVED")
+        self.assertEqual(req["cancellation_observation"], "CANCEL_ACK_OBSERVED")
+        self.assertEqual(req["reply_kinds_observed"], [])
+        self.assertEqual(after["issues"][0]["work_status"], "AWAITING_REVIEW")
+        self.assertFalse(after["can_authorize_execution"])
+
+    def test_unmatched_or_untrusted_cancellation_never_hides_original(self):
+        root = message()
+        cancel = cancellation(root)
+        for label, rows in (
+            ("other recipient", [issue_comment(12, {**cancel, "recipient": "codex"})]),
+            ("other scope", [issue_comment(12, {**cancel, "scope": {
+                **cancel["scope"], "expected_head": "b" * 40}})]),
+            ("other exchange", [issue_comment(12, {**cancel, "exchange_id": "ex_wrong"})]),
+            ("other intent", [issue_comment(12, {**cancel, "intent": "REPORT"})]),
+            ("outsider", [issue_comment(12, cancel, login="outsider")]),
+            ("future parent", [issue_comment(10, cancel)]),
+            ("receipt without cancellation", [issue_comment(12, {
+                **cancellation(cancel, ack=True), "in_reply_to": root["message_id"]})]),
+            ("prose", [{"id": 12, "body": "旧依頼には応答不要",
+                       "user": {"id": 79015263, "login": OWNER}}]),
+        ):
+            with self.subTest(label=label):
+                reader = fixture_reader([task()], {
+                    (REPO, 21): [issue_comment(11, root), *rows]})
+                result = devflow_mcp_core.DevflowService(reader).get_agent_inbox("demo")
+                req = result["issues"][0]["requests"][0]
+                self.assertEqual(req["status"], "PENDING_REPLY")
+                self.assertNotIn("cancellation_observation", req)
+
+    def test_wrong_cancellation_receipt_does_not_ack_and_existing_answer_remains(self):
+        root = message()
+        cancel = cancellation(root)
+        receipt = cancellation(cancel, ack=True)
+        wrong = {**receipt, "recipient": root["recipient"]}
+        rows = [issue_comment(11, root), issue_comment(12, cancel), issue_comment(13, wrong)]
+        reader = fixture_reader([task()], {(REPO, 21): rows})
+        service = devflow_mcp_core.DevflowService(reader)
+        req = service.get_agent_inbox("demo")["issues"][0]["requests"][0]
+        self.assertEqual(req["status"], "CANCEL_REQUEST_OBSERVED")
+        answer = {**root, "message_id": "msg_answer_after_cancel",
+                  "kind": "ANSWER", "recipient": "chatgpt",
+                  "in_reply_to": root["message_id"],
+                  "idempotency_key": "kaep.answer.after.cancel"}
+        rows.append(issue_comment(14, answer))
+        req = service.get_agent_inbox("demo")["issues"][0]["requests"][0]
+        self.assertEqual(req["status"], "ANSWER_OBSERVED")
+        self.assertEqual(req["cancellation_observation"], "CANCEL_REQUEST_OBSERVED")
+        self.assertEqual(req["reply_kinds_observed"], ["ANSWER"])
+
+    def test_cancellation_does_not_affect_write_intent_or_other_root(self):
+        root = message()
+        review = {**root, "message_id": "msg_other_review",
+                  "idempotency_key": "kaep.other.review", "kind": "REVIEW_REQUEST",
+                  "intent": "REVIEW", "scope": {**root["scope"], "effect": "WRITE_INTENT"}}
+        cancel = cancellation(review)
+        reader = fixture_reader([task()], {(REPO, 21): [
+            issue_comment(11, root), issue_comment(12, review),
+            issue_comment(13, cancel)]})
+        requests = devflow_mcp_core.DevflowService(reader).get_agent_inbox(
+            "demo")["issues"][0]["requests"]
+        self.assertEqual([x["status"] for x in requests], ["PENDING_REPLY", "PENDING_REPLY"])
 
     def test_reply_correlation_scans_decoded_mailbox_once_for_many_roots(self):
         # Multiple legitimate roots share one Issue mailbox. Unrelated

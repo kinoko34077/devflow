@@ -11,12 +11,18 @@ from __future__ import annotations
 
 import argparse
 from functools import partial
+import http.client
+import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
+from time import monotonic
 from typing import Any
 
+from devflow_mapped_read import MappedReadError
+from devflow_mapped_read.github_pages import iter_linked_pages
 from tools.kaep_mailbox_codec import (
     fail,
     InvalidMessage,
@@ -38,10 +44,10 @@ _no_duplicate_json_keys = partial(
 
 
 def parse_pages(text: str, *, repository: str, issue: int) -> list[dict[str, Any]]:
-    """Flatten a complete gh api --paginate --slurp result (pages-of-comments).
+    """Flatten a complete GitHub result preserving native comment pages.
 
     Fail closed on malformed, oversize, unordered or duplicate pages. Caller
-    must still require gh exit code zero to establish transport completion.
+    must still establish transport completion before using the result.
     """
     if type(text) is not str or len(text.encode("utf-8")) > MAX_RESPONSE_BYTES:
         fail("MAILBOX_TOO_LARGE")
@@ -142,24 +148,88 @@ def inspect_pages(
 
 
 def fetch_gh_pages(repository: str, issue: int) -> str:
+    """Read real REST pages with the existing authenticated gh GET transport.
+
+    Preserve the historical pages-of-comments return shape without depending
+    on gh's version-specific --paginate/--slurp output aggregation. The
+    shared iterator owns page progression; never follow a URL from Link.
+    """
     if not REPOSITORY.fullmatch(repository) or type(issue) is not int or issue < 1:
         fail("INVALID_TARGET")
-    api_path = f"/repos/{repository}/issues/{issue}/comments?per_page={PAGE_SIZE}"
+    deadline = monotonic() + 30
+    bodies: list[str] = []
+    body_bytes = 2  # outer JSON array brackets
+
+    def get_page(path: str) -> tuple[Any, str]:
+        nonlocal body_bytes
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            fail("GITHUB_READ_UNAVAILABLE")
+        try:
+            response = subprocess.run(
+                ["gh", "api", "--method", "GET", "--include",
+                 "-H", "Accept: application/vnd.github+json", path],
+                capture_output=True, timeout=remaining, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise InvalidMessage("GITHUB_READ_UNAVAILABLE") from None
+        # Never expose stderr or response headers/body on failure.
+        if response.returncode != 0:
+            fail("GITHUB_READ_FAILED")
+        raw = response.stdout
+        if not isinstance(raw, bytes):
+            fail("GITHUB_READ_FAILED")
+        boundary = re.search(br"\r?\n\r?\n", raw)
+        if boundary is None:
+            fail("GITHUB_READ_FAILED")
+        status, sep, header_bytes = raw[:boundary.start()].partition(b"\n")
+        if not sep or not re.fullmatch(br"HTTP/\S+ 200(?:[ \t][^\r\n]*)?\r?", status):
+            fail("GITHUB_READ_FAILED")
+        try:
+            headers = http.client.parse_headers(io.BytesIO(header_bytes + b"\r\n\r\n"))
+        except (http.client.HTTPException, UnicodeError, ValueError):
+            raise InvalidMessage("GITHUB_READ_FAILED") from None
+        if headers.defects:
+            fail("GITHUB_READ_FAILED")
+        links = headers.get_all("Link", [])
+        if len(links) > 1:
+            fail("GITHUB_READ_FAILED")
+        link = links[0] if links else ""
+        if links:
+            # GitHub's native pagination links have one known rel per URL.
+            # Reject ambiguous/malformed completion evidence, not just bad JSON.
+            pattern = r'\s*<[^<>\s]+>\s*;\s*rel="(next|prev|first|last)"\s*'
+            rels = [re.fullmatch(pattern, part) for part in link.split(",")]
+            if any(match is None for match in rels):
+                fail("GITHUB_READ_FAILED")
+            names = [match.group(1) for match in rels if match is not None]
+            if len(names) != len(set(names)):
+                fail("GITHUB_READ_FAILED")
+        body = raw[boundary.end():].strip()
+        body_bytes += len(body) + bool(bodies)
+        if body_bytes > MAX_RESPONSE_BYTES:
+            fail("MAILBOX_TOO_LARGE")
+        try:
+            text = body.decode("utf-8", errors="strict")
+            rows = json.loads(text, object_pairs_hook=_no_duplicate_json_keys)
+        except (UnicodeError, json.JSONDecodeError, RecursionError):
+            raise InvalidMessage("INVALID_GITHUB_JSON") from None
+        if type(rows) is not list:
+            fail("INVALID_PAGE")
+        if 'rel="next"' in link and len(rows) != PAGE_SIZE:
+            fail("INCOMPLETE_PAGE")
+        bodies.append(text)
+        return rows, link
+
     try:
-        response = subprocess.run(
-            ["gh", "api", "--paginate", "--slurp",
-             "-H", "Accept: application/vnd.github+json", api_path],
-            capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=30, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise InvalidMessage("GITHUB_READ_UNAVAILABLE") from exc
-    # Never include gh stderr: it may contain sensitive provider context.
-    if response.returncode != 0:
-        fail("GITHUB_READ_FAILED")
-    if len(response.stdout.encode("utf-8")) > MAX_RESPONSE_BYTES:
-        fail("MAILBOX_TOO_LARGE")
-    return response.stdout
+        for _ in iter_linked_pages(
+            lambda page: f"/repos/{repository}/issues/{issue}/comments?per_page={PAGE_SIZE}&page={page}",
+            get_page, per_page=PAGE_SIZE, max_pages=MAX_COMMENT_PAGES,
+        ):
+            pass
+    except MappedReadError as exc:
+        raise InvalidMessage("INVALID_PAGES" if str(exc) == "PAGE_LIMIT" else "INVALID_PAGE") from None
+    return "[" + ",".join(bodies) + "]"
 
 
 def main(argv: list[str] | None = None) -> int:

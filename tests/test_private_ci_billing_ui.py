@@ -1,6 +1,9 @@
 """Regression cases for GitHub Billing UI observation. Synthetic data only."""
 from datetime import datetime, timedelta, timezone
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -195,6 +198,69 @@ class BillingUiTests(unittest.TestCase):
                 self.assertEqual(observer.main(["--account", ACCOUNT, "--cache", str(target), "--status-only"]), 2)
             self.assertEqual(json.loads(target.read_text())["status"], "UNKNOWN")
 
+
+
+class PowerShellBudgetRowTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell.exe"),
+                         "PowerShell is unavailable")
+    def test_budget_row_readiness_uses_exact_account_and_complete_fields(self):
+        # Execute the production pure parser, not a Python copy or a browser.
+        # A header-only snapshot must not qualify; the later full snapshot may.
+        executable = shutil.which("pwsh") or shutil.which("powershell.exe")
+        adapter = Path(observer.__file__).with_suffix(".ps1").resolve()
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    $env:BILLING_FIXTURE_ADAPTER, [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw 'ADAPTER_SYNTAX_INVALID' }
+$funcs = @($ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -ceq 'Get-ActionsAccountBudgetRow'
+}, $false))
+if ($funcs.Count -ne 1) { throw 'PARSER_NOT_UNIQUE' }
+. ([scriptblock]::Create($funcs[0].Extent.Text))
+$account = 'fixture-user'
+$header = @('Budget table')
+$row = 'Account fixture-user : Actions'
+$amount = '$0.00 / $1.00 spent'
+$state = '0% of budget limit used 0%'
+$complete = @('Budget table', $row, $amount, $state)
+$missing = 'ACTIONS_ACCOUNT_BUDGET_ROW_NOT_VERIFIED'
+$layout = 'ACTIONS_BUDGET_LAYOUT_CHANGED'
+function Assert-Failure([string[]]$names, [string]$expected) {
+    $result = Get-ActionsAccountBudgetRow $names $account
+    if ($result.Failure -cne $expected -or $result.ContainsKey('Amount') -or
+        $result.ContainsKey('State')) { throw 'INVALID_FAILURE_CLASSIFICATION' }
+}
+Assert-Failure $header $missing
+Assert-Failure @('Budget table', $row, $amount) $missing
+Assert-Failure @('Budget table', 'Account other-user : Actions', $amount, $state) $missing
+Assert-Failure @($row, $amount, $state, $row, $amount, $state) $missing
+Assert-Failure @($row, 'invalid', $state) $layout
+Assert-Failure @($row, $amount, 'invalid') $layout
+$ready = Get-ActionsAccountBudgetRow $complete $account
+if ($ready.Failure -or $ready.Amount -cne $amount -or $ready.State -cne $state) {
+    throw 'COMPLETE_ROW_NOT_ACCEPTED'
+}
+$neighbor = Get-ActionsAccountBudgetRow @(
+    'Account other-user : Actions', '$9 / $9 spent', $state,
+    $row, $amount, $state) $account
+if ($neighbor.Failure -or $neighbor.Amount -cne $amount) { throw 'WRONG_ROW_SELECTED' }
+'BUDGET_ROW_CONTRACT_PASS'
+"""
+        with tempfile.TemporaryDirectory() as root:
+            probe = Path(root) / "budget_row_contract.ps1"
+            probe.write_text(script, encoding="utf-8")
+            response = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-File", str(probe)],
+                env={**os.environ, "BILLING_FIXTURE_ADAPTER": str(adapter)},
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+        self.assertEqual(response.returncode, 0, response.stderr)
+        self.assertIn("BUDGET_ROW_CONTRACT_PASS", response.stdout)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,12 @@
 import unittest
 import json
 import io
+import urllib.error
+import urllib.request
 from unittest import mock
 
 from tools import review_readiness
+from tests.test_github_http_boundary import FixtureHTTPS
 
 
 HEAD = "a" * 40
@@ -466,8 +469,8 @@ class CodexReviewEvidenceTests(unittest.TestCase):
             with mock.patch.dict(review_readiness.os.environ,
                                  {"GH_TOKEN": "fixture", "GH_API_URL": "https://api.github.com"},
                                  clear=True):
-                with mock.patch.object(review_readiness.urllib.request,
-                                       "urlopen", side_effect=api):
+                with mock.patch.object(review_readiness,
+                                       "open_no_redirect", side_effect=api):
                     return review_readiness._github_review_packet(
                         "kinoko34077/devflow", 42
                     )
@@ -479,6 +482,50 @@ class CodexReviewEvidenceTests(unittest.TestCase):
             verified_codex_ids=verified,
         ).ready)
         self.assertEqual(exercise("USER_wrong")[3], set())
+
+    def test_ineligible_latest_summary_needs_no_editor_history_request(self):
+        old = codex_summary()
+        for latest in (
+            codex_summary(status="running", comment_id=802),
+            codex_summary(head=OTHER, comment_id=802),
+            codex_summary(unresolved=True, has_findings=True, comment_id=802),
+            codex_summary(has_findings=None, comment_id=802),
+            codex_summary(user_type="User", comment_id=802),
+            dict(codex_summary(comment_id=802), body=(
+                "<!-- codex-pull-request-review-summary -->\\n"
+                "<!-- codex-review-state:v1 {invalid} -->"
+            )),
+        ):
+            latest["node_id"] = "IC_latest"
+            latest["user"]["node_id"] = "BOT_authoritative"
+            with self.subTest(latest=latest):
+                for native in ([], [review()]):
+                    def api(request, timeout=20):
+                        url = request.full_url
+                        if url.endswith("/pulls/42"):
+                            payload = pr()
+                        elif "pulls/42/reviews?" in url:
+                            payload = native
+                        elif "issues/42/comments?" in url:
+                            payload = [old, latest]
+                        else:
+                            self.fail("Unexpected editor-history read: " + url)
+                        return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+                    with mock.patch.dict(review_readiness.os.environ,
+                                         {"GH_TOKEN": "fixture"}, clear=True):
+                        with mock.patch.object(review_readiness, "open_no_redirect",
+                                               side_effect=api) as reader:
+                            source, reviews, comments, verified = (
+                                review_readiness._github_review_packet("kinoko34077/devflow", 42)
+                            )
+                    self.assertEqual(reader.call_count, 3)
+                    self.assertEqual(verified, set())
+                    self.assertEqual(
+                        review_readiness.evaluate(source, reviews, comments,
+                                                  verified_codex_ids=verified).ready,
+                        bool(native),
+                    )
 
     def test_existing_gh_cli_is_used_without_new_credentials(self):
         comment = codex_summary()
@@ -524,6 +571,76 @@ class CodexReviewEvidenceTests(unittest.TestCase):
         self.assertTrue(review_readiness.evaluate(
             pr_data, review_data, comments, verified_codex_ids=verified
         ).ready)
+
+    def test_direct_rest_and_graphql_do_not_follow_redirects(self):
+        original_build = urllib.request.build_opener
+        comment = codex_summary()
+        comment["node_id"] = "IC_fixture"
+        comment["user"]["node_id"] = "BOT_fixture"
+        for status in (301, 302, 303, 307, 308):
+            for destination in ("https://api.github.com/next", "https://synthetic.invalid/next"):
+                for graphql in (False, True):
+                    with self.subTest(status=status, destination=destination, graphql=graphql):
+                        fixture = FixtureHTTPS(status, destination)
+
+                        def build(*handlers):
+                            return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+                        def api(request, *, timeout):
+                            self.assertEqual(timeout, 20)
+                            if graphql and request.get_method() == "GET":
+                                url = request.full_url
+                                if url.endswith("/pulls/42"):
+                                    data = {"head": {"sha": HEAD}, "body": pr_body()}
+                                elif "pulls/42/reviews?" in url:
+                                    data = []
+                                elif "issues/42/comments?" in url:
+                                    data = [comment]
+                                else:
+                                    raise AssertionError("unexpected REST request")
+                                return io.BytesIO(json.dumps(data).encode("utf-8"))
+                            return real_open(request, timeout=timeout)
+
+                        real_open = review_readiness.open_no_redirect
+                        with mock.patch.dict(review_readiness.os.environ,
+                                             {"GH_TOKEN": "SYNTHETIC_ONLY"}, clear=True):
+                            with mock.patch("urllib.request.urlopen", side_effect=AssertionError("legacy opener")), \
+                                    mock.patch("urllib.request.build_opener", side_effect=build), \
+                                    mock.patch.object(review_readiness, "open_no_redirect", side_effect=api):
+                                if graphql:
+                                    result = review_readiness._github_review_packet("kinoko34077/devflow", 42)
+                                    self.assertEqual(result[3], set())
+                                else:
+                                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                                        review_readiness._github_review_packet("kinoko34077/devflow", 42)
+                                    self.assertEqual(caught.exception.code, status)
+                                    caught.exception.close()
+                        self.assertEqual(len(fixture.calls), 1)
+                        url, method, data, auth = fixture.calls[0]
+                        self.assertEqual(url, "https://api.github.com/graphql" if graphql else
+                                         "https://api.github.com/repos/kinoko34077/devflow/pulls/42")
+                        self.assertEqual(method, "POST" if graphql else "GET")
+                        self.assertEqual(auth, "Bearer SYNTHETIC_ONLY")
+                        if graphql:
+                            self.assertEqual(json.loads(data)["variables"], {"id": "IC_fixture"})
+                        else:
+                            self.assertIsNone(data)
+
+    def test_invalid_api_base_rejected_before_any_transport(self):
+        for api in ("http://api.github.com", "https://api.github.com:444",
+                    "https://fixture@api.github.com", "https://api.github.com/other",
+                    "https://api.github.com?", "https://api.github.com#",
+                    "https://api.github.com/\n", "https://api.github.com\\other"):
+            for token in ("", "SYNTHETIC_ONLY"):
+                with self.subTest(api=api, authenticated=bool(token)):
+                    with mock.patch.dict(review_readiness.os.environ,
+                                         {"GH_TOKEN": token, "GH_API_URL": api}, clear=True):
+                        with mock.patch.object(review_readiness, "open_no_redirect") as opener, \
+                                mock.patch.object(review_readiness.subprocess, "run") as runner:
+                            with self.assertRaisesRegex(ValueError, "^GH_API_URL must be https://api.github.com$"):
+                                review_readiness._github_review_packet("kinoko34077/devflow", 42)
+                            opener.assert_not_called()
+                            runner.assert_not_called()
 
     def test_live_read_uses_existing_auth_only_and_fails_closed(self):
         with mock.patch.dict(review_readiness.os.environ, {}, clear=True):

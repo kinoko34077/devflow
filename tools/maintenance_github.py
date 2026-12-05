@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 
 try:
     from tools import devflow_mcp_core, github_issue_trust, workflow_contract
+    from tools.github_http_boundary import open_no_redirect, require_github_api_url
     from tools.maintenance_catalog import (
         MaintenanceCatalogError,
         canonical_catalog_digest,
@@ -37,6 +38,7 @@ try:
     )
 except ImportError:  # direct module execution
     import devflow_mcp_core
+    from github_http_boundary import open_no_redirect, require_github_api_url
     import github_issue_trust
     import workflow_contract
     from maintenance_catalog import (
@@ -116,22 +118,36 @@ class GitHubReadTransport:
         token: str,
         api_base: str = API_BASE,
         *,
-        opener: Callable[..., Any] = urllib.request.urlopen,
+        opener: Callable[..., Any] = open_no_redirect,
         timeout: float = 30.0,
     ) -> None:
         if not isinstance(token, str):
             raise TypeError("token must be a string")
         self._token = token
-        self.api_base = api_base.rstrip("/")
+        self.api_base = self._admit_url(api_base.rstrip("/"))
         self._opener = opener
         self._timeout = timeout
 
+    @staticmethod
+    def _admit_url(url: str) -> str:
+        try:
+            return require_github_api_url(url)
+        except ValueError:
+            raise GitHubReadError("GitHub API destination rejected") from None
+
     def _url(self, path_or_url: str) -> str:
-        if path_or_url.startswith("https://"):
-            return path_or_url
+        # The same check applies to initial requests and Link pagination.
+        if not isinstance(path_or_url, str) or path_or_url.startswith("//"):
+            raise GitHubReadError("GitHub API destination rejected")
+        try:
+            parts = urllib.parse.urlsplit(path_or_url)
+        except ValueError:
+            raise GitHubReadError("GitHub API destination rejected") from None
+        if parts.scheme or parts.netloc:
+            return self._admit_url(path_or_url)
         if not path_or_url.startswith("/"):
             path_or_url = "/" + path_or_url
-        return self.api_base + path_or_url
+        return self._admit_url(self.api_base + path_or_url)
 
     def _request(
         self,

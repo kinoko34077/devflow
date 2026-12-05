@@ -1,11 +1,17 @@
 import copy
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from tools.ci_github_evidence import (
-    ExecutionInputs, FixedSourceRequirement, TrustedExecutionReceipt,
+    ExecutionInputs, ExecutionMeasurementError, FixedSourceRequirement, TrustedExecutionReceipt,
+    TrustedLocalExecutionReceipt, assess_local_execution_verification,
+    measure_execution_input_files,
     read_execution_verification, read_fixed_source_verification,
     read_pr_verification, read_run_verification,
 )
@@ -246,6 +252,90 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertEqual(f.calls, [])
 
 
+class ExecutionInputMeasurementTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.groups = {}
+        for group in ("recipe", "environment", "dependencies", "policy"):
+            path = self.root / group
+            path.write_bytes(group.encode("ascii"))
+            self.groups[group] = {group: path}
+
+    def measure(self):
+        return measure_execution_input_files(TREE, **self.groups)
+
+    def test_actual_file_bytes_and_logical_names_determine_identity(self):
+        initial = self.measure()
+        self.assertTrue(initial.valid())
+        dep = self.groups["dependencies"]["dependencies"]
+        moved = self.root / "other-location"
+        moved.write_bytes(dep.read_bytes())
+        moved.chmod(dep.stat().st_mode & 0o777)
+        self.groups["dependencies"]["dependencies"] = moved
+        self.assertEqual(initial, self.measure())
+        moved.write_bytes(b"Dependencies")  # same size, different actual bytes
+        changed = self.measure()
+        self.assertNotEqual(changed.dependencies_sha256, initial.dependencies_sha256)
+        self.assertEqual(changed.recipe_sha256, initial.recipe_sha256)
+        self.assertEqual(changed.environment_sha256, initial.environment_sha256)
+        self.assertEqual(changed.policy_sha256, initial.policy_sha256)
+        moved.write_bytes(dep.read_bytes())
+        self.groups["dependencies"] = {"renamed-input": moved}
+        self.assertNotEqual(self.measure().dependencies_sha256, initial.dependencies_sha256)
+
+    def test_each_group_changes_independently_and_order_is_irrelevant(self):
+        initial = self.measure()
+        for group, files in self.groups.items():
+            path = files[group]
+            raw = path.read_bytes()
+            path.write_bytes(raw + b"!")
+            with self.subTest(group=group):
+                self.assertEqual(self.measure(), replace(
+                    initial, **{group + "_sha256": getattr(self.measure(), group + "_sha256")}
+                ))
+                self.assertNotEqual(self.measure(), initial)
+            path.write_bytes(raw)
+        files = self.groups["recipe"]
+        files["second"] = self.groups["policy"]["policy"]
+        first = self.measure()
+        self.groups["recipe"] = dict(reversed(list(files.items())))
+        self.assertEqual(self.measure(), first)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file mode semantics")
+    def test_executable_mode_changes_identity(self):
+        original = self.measure()
+        path = self.groups["recipe"]["recipe"]
+        path.chmod((path.stat().st_mode & 0o777) ^ 0o100)
+        self.assertNotEqual(self.measure().recipe_sha256, original.recipe_sha256)
+
+    def test_missing_relative_directory_and_empty_input_are_rejected(self):
+        for invalid in ({}, {" ": self.root / "recipe"},
+                        {"file": Path("relative")}, {"file": self.root},
+                        {"file": self.root / "missing"}):
+            self.groups["recipe"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ExecutionMeasurementError):
+                self.measure()
+        with self.assertRaises(ExecutionMeasurementError):
+            measure_execution_input_files("invalid", **self.groups)
+
+    @unittest.skipUnless(os.name == "posix", "portable symlink creation")
+    def test_symlink_is_not_a_measured_regular_file(self):
+        link = self.root / "link"
+        link.symlink_to(self.root / "recipe")
+        self.groups["recipe"] = {"file": link}
+        with self.assertRaises(ExecutionMeasurementError):
+            self.measure()
+
+    def test_file_identity_change_during_measurement_is_rejected(self):
+        actual = (self.root / "recipe").stat()
+        other = (self.root / "policy").stat()
+        with patch("tools.ci_github_evidence.os.fstat", side_effect=[actual, other]):
+            with self.assertRaisesRegex(ExecutionMeasurementError, "EXECUTION_INPUT_CHANGED"):
+                self.measure()
+
+
 class ExecutionEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.f = ReaderFixture()
@@ -338,6 +428,57 @@ class ExecutionEvidenceTests(unittest.TestCase):
         self.assertEqual(self.read()["decision"]["action"], "RUN")
 
 
+class LocalExecutionEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026,12,5,tzinfo=timezone.utc)
+        self.inputs = ExecutionInputs(TREE, *("a"*64,"b"*64,"c"*64,"d"*64))
+        self.receipt = TrustedLocalExecutionReceipt(
+            REPO,1234,7,"fixed-local-python",HEAD,BASE,self.inputs,
+            "success","protected-local:attempt-1",self.now+timedelta(hours=1),
+        )
+
+    def assess(self, receipt, **changes):
+        args = dict(repository=REPO,repository_id=1234,pr_number=7,
+                    guarantee="fixed-local-python",required=self.inputs,
+                    receipt=receipt,now=self.now)
+        args.update(changes)
+        return assess_local_execution_verification(**args)
+
+    def test_same_complete_inputs_reuse_candidate_not_native_authority(self):
+        result=self.assess(self.receipt)
+        self.assertEqual(result["decision"]["action"],"REUSE_CANDIDATE")
+        self.assertEqual(result["tested_tree"],TREE)
+        self.assertFalse(result["native_ci"])
+        self.assertFalse(result["can_authorize_merge"])
+        self.assertTrue(result["requires_source_revalidation"])
+        # A different historical commit identifier alone is not the identity
+        # of a guarantee when the protected current inputs remain equal.
+        self.assertEqual(self.assess(replace(self.receipt,head_sha=MERGE))["decision"]["action"],
+                         "REUSE_CANDIDATE")
+
+    def test_missing_raw_or_wrong_scope_holds(self):
+        for receipt in (None, {"trusted_collector":True,"measurement":{"all_steps_success":True}},
+                        replace(self.receipt,repository_id=1235),
+                        replace(self.receipt,pr_number=8),
+                        replace(self.receipt,guarantee="different"),
+                        replace(self.receipt,head_sha="main"),
+                        replace(self.receipt,outcome="skipped")):
+            with self.subTest(receipt=receipt):
+                result=self.assess(receipt)
+                self.assertEqual(result["decision"]["action"],"HOLD")
+                self.assertFalse(result["can_authorize_merge"])
+
+    def test_each_relevant_input_change_failure_expiry_needs_verification(self):
+        for field in ("tree_sha","recipe_sha256","environment_sha256",
+                      "dependencies_sha256","policy_sha256"):
+            length=40 if field=="tree_sha" else 64
+            changed=replace(self.inputs,**{field:"f"*length})
+            self.assertEqual(self.assess(self.receipt,required=changed)["decision"]["action"],"RUN")
+        for receipt in (replace(self.receipt,outcome="failure"),
+                        replace(self.receipt,valid_until=self.now)):
+            self.assertEqual(self.assess(receipt)["decision"]["action"],"RUN")
+
+
 class FixedSourceEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.f = ReaderFixture()
@@ -370,7 +511,12 @@ class FixedSourceEvidenceTests(unittest.TestCase):
         self.assertFalse(r["can_authorize_execution"])
         self.assertIsNone(r["tested_tree"])
         self.assertTrue(r["requires_source_revalidation"])
-        self.assertEqual(len(self.f.calls), 5)
+        self.assertEqual(self.f.calls, [
+            f"/repos/{REPO}/actions/workflows/13/runs",
+            f"/repos/{REPO}/actions/runs/42/jobs",
+            f"/repos/{REPO}/actions/runs/42",
+            f"/repos/{REPO}/git/commits/{MERGE}",
+        ])
         self.assertIn("head_sha=" + MERGE, self.f.fixed_query)
         self.assertIn("event=push", self.f.fixed_query)
         self.assertIn("branch=main", self.f.fixed_query)
@@ -417,6 +563,17 @@ class FixedSourceEvidenceTests(unittest.TestCase):
         self.f.workflow_runs = None
         self.f.jobs["total_count"] = 2
         self.assertEqual(self.read()["reason"], "FIXED_SOURCE_RUN_CHANGED_OR_INCOMPLETE")
+
+    def test_final_exact_run_read_is_required(self):
+        self.f.failed.add(f"/repos/{REPO}/actions/runs/42")
+        result = self.read()
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["reason"], "FIXED_SOURCE_RUN_CHANGED_OR_INCOMPLETE")
+        self.assertEqual(self.f.calls, [
+            f"/repos/{REPO}/actions/workflows/13/runs",
+            f"/repos/{REPO}/actions/runs/42/jobs",
+            f"/repos/{REPO}/actions/runs/42",
+        ])
 
     def test_missing_duplicate_or_unsuccessful_required_job(self):
         self.assertEqual(self.read(replace(self.required, required_jobs=("missing",)))
@@ -488,7 +645,7 @@ required_jobs = ["verify"]
             self.assertEqual(result["commit"], MERGE)
             self.assertEqual(result["tree_sha"], TREE)
             self.assertTrue(result["requires_source_revalidation"])
-        self.assertEqual(len(self.f.calls), 10)
+        self.assertEqual(len(self.f.calls), 8)
 
     def test_policy_identity_and_request_scope_rejected_before_read(self):
         cases = [

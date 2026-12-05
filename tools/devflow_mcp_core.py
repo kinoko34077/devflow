@@ -28,7 +28,6 @@ try:
         human_portfolio,
         agent_inbox,
         kaep_live_delta_view,
-        kaep_live_candidate_cli,
         kaep_live_union_cli,
         kaep_route_notice,
         issue_goal_context,
@@ -61,7 +60,6 @@ except ImportError:  # direct script execution
     import human_portfolio
     import agent_inbox
     import kaep_live_delta_view
-    import kaep_live_candidate_cli
     import kaep_live_union_cli
     import kaep_route_notice
     import issue_goal_context
@@ -170,9 +168,27 @@ def normalize_repository(repository: str) -> str:
     return value
 
 
+class _RejectGitHubRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The identity check after a request cannot protect credentials that
+        # have already been forwarded. Refuse before a second request.
+        return None
+
+
 def _default_transport(url: str, headers: dict[str, str]) -> Any:
     request = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(request, timeout=30) as response:
+    opener = urllib.request.build_opener(_RejectGitHubRedirect())
+    try:
+        response = opener.open(request, timeout=30)
+    except urllib.error.HTTPError as exc:
+        if exc.code in {301, 302, 303, 307, 308}:
+            exc.close()
+            raise DevflowMCPError(
+                "GitHub read was redirected; refusing to follow the redirect.",
+                reason_code="GITHUB_REDIRECTED_READ",
+            ) from None
+        raise
+    with response:
         final_url = response.geturl()
         if final_url != url:
             # A redirect means the observed object may not be the requested
@@ -529,6 +545,28 @@ class GitHubReader:
             raise DevflowMCPError("Invalid Actions jobs response.")
         return result
 
+    def repository_identity_unavailable(self, repository: str, repository_id: int) -> bool:
+        """Observe name AND historical numeric identity as HTTP 404.
+
+        Visibility and deletion cannot be distinguished by 404 alone. This
+        read is not a deletion receipt or an authorization decision.
+        """
+        if type(repository_id) is not int or repository_id <= 0:
+            raise DevflowMCPError("Invalid historical repository ID.")
+        urls = (
+            self._repository_url(repository, "").rstrip("/"),
+            f"{self._api_base}/repositories/{repository_id}",
+        )
+        for url in urls:
+            try:
+                self._read(url)
+            except DevflowMCPError as exc:
+                if exc.reason_code == "GITHUB_HTTP_404":
+                    continue
+                raise
+            return False
+        return True
+
     def get_file(self, repository: str, path: str) -> dict[str, Any] | None:
         if not isinstance(path, str) or not path.strip():
             raise DevflowMCPError("Repository file path is required.")
@@ -564,7 +602,9 @@ TRUSTED_GITHUB_API_HOSTS = frozenset({"api.github.com"})
 TRUSTED_GITHUB_WEB_HOSTS = frozenset({"github.com", "www.github.com"})
 
 
-def _parse_issue_identity_url(value: Any, *, field: str) -> tuple[str, int | None] | None:
+def _parse_issue_identity_url(
+    value: Any, *, field: str, rejecting_pr: bool = False,
+) -> tuple[str, int | None] | None:
     if not isinstance(value, str) or not value.strip():
         return None
     try:
@@ -608,7 +648,7 @@ def _parse_issue_identity_url(value: Any, *, field: str) -> tuple[str, int | Non
             if (
                 host not in TRUSTED_GITHUB_WEB_HOSTS
                 or len(segments) != 4
-                or segments[2] != "issues"
+                or segments[2] not in (("issues", "pull") if rejecting_pr else ("issues",))
                 or not segments[3].isdigit()
             ):
                 return None
@@ -641,7 +681,11 @@ def verify_observed_issue_identity(issue: dict[str, Any], repository: str, issue
             if field == "repository_url":
                 raise _identity_mismatch(requested, "repository <missing>")
             continue
-        parsed = _parse_issue_identity_url(issue.get(field), field=field)
+        # Recognize the native PR URL only while verifying identity before
+        # the unconditional PR rejection below; never admit it as an Issue.
+        parsed = _parse_issue_identity_url(
+            issue.get(field), field=field, rejecting_pr="pull_request" in issue,
+        )
         if parsed is None:
             raise _identity_mismatch(requested, f"field {field!r} is invalid")
         observed_repository, observed_issue_number = parsed
@@ -815,26 +859,32 @@ class DevflowService:
             if target_provenance != expected_provenance:
                 return False
 
-            comments = self.reader.list_issue_comments(self.devflow_repository, request_number)
-            states: list[tuple[str, bool]] = []
-            done_comments: list[dict[str, str]] = []
-            for comment in comments:
-                fields = _comment_fields(comment.get("body")) if isinstance(comment, dict) else {}
-                state = fields.get("Repository-Bootstrap-State")
-                if state:
-                    states.append((state, _is_bootstrap_executor_comment(comment)))
-                if state == "DONE" and _is_bootstrap_executor_comment(comment):
-                    done_comments.append(fields)
-            if not states or states[-1] != ("DONE", True):
-                return False
-            expected_repository_url = f"https://github.com/{target_repository}"
-            return any(
-                fields.get("Repository") == expected_repository_url
-                and fields.get("Repository-Control") == expected_control_url
-                for fields in done_comments
-            )
+            return self.has_bootstrap_completion_binding(request_number, target_repository, expected_control_url)
         except (BootstrapError, DevflowMCPError, KeyError, TypeError, ValueError):
             return False
+
+    def has_bootstrap_completion_binding(
+        self, request_number: int, target_repository: str, expected_control_url: str,
+    ) -> bool:
+        """Historical DONE receipt binding only, not live Control authority."""
+        comments = self.reader.list_issue_comments(self.devflow_repository, request_number)
+        states: list[tuple[str, bool]] = []
+        done_comments: list[dict[str, str]] = []
+        for comment in comments:
+            fields = _comment_fields(comment.get("body")) if isinstance(comment, dict) else {}
+            state = fields.get("Repository-Bootstrap-State")
+            if state:
+                states.append((state, _is_bootstrap_executor_comment(comment)))
+            if state == "DONE" and _is_bootstrap_executor_comment(comment):
+                done_comments.append(fields)
+        if not states or states[-1] != ("DONE", True):
+            return False
+        expected_repository_url = f"https://github.com/{target_repository}"
+        return any(
+            fields.get("Repository") == expected_repository_url
+            and fields.get("Repository-Control") == expected_control_url
+            for fields in done_comments
+        )
 
     def _is_accepted_control(self, issue: dict[str, Any], target_repository: str) -> bool:
         if is_trusted_control_author(issue):
@@ -1088,6 +1138,7 @@ class DevflowService:
                 "status": "SOURCE_UNAVAILABLE",
                 "verified_control_issue_numbers": None,
                 "role_review_issue_numbers": None,
+                "role_review_issue_titles": None,
             }
         unresolved = {
             record.number for record in projection.records
@@ -1136,10 +1187,20 @@ class DevflowService:
                 except (DevflowMCPError, TypeError, ValueError):
                     continue
                 verified.add(number)
+        role_review = unresolved - verified
+        # Reuse titles already parsed from the same Open listing. A repeated
+        # number may represent a changed row during pagination; never select
+        # one of those observations as the title of that locator.
+        titles: dict[str, str | None] = {}
+        for record in projection.records:
+            if record.number in role_review:
+                key = str(record.number)
+                titles[key] = None if key in titles else record.title
         return {
             "status": "AVAILABLE",
             "verified_control_issue_numbers": sorted(verified),
-            "role_review_issue_numbers": sorted(unresolved - verified),
+            "role_review_issue_numbers": sorted(role_review),
+            "role_review_issue_titles": titles,
         }
 
     def get_repository_projection(self, repository: str) -> dict[str, Any]:
@@ -1616,63 +1677,39 @@ class DevflowService:
                 return self.reader.get_issue(repo, number)
             except DevflowMCPError as exc:
                 raise kaep_live_delta_view.InvalidMessage(
-                    "SOURCE_READ_UNAVAILABLE"
+                    "PULL_REQUEST_NOT_TASK"
+                    if exc.reason_code == "PULL_REQUEST_NOT_TASK"
+                    else "SOURCE_READ_UNAVAILABLE"
                 ) from exc
 
-        recent_window_unavailable = False
-
         def recent_reader(repo: str, since: str | None = None) -> list[dict[str, Any]]:
-            nonlocal recent_window_unavailable
             try:
                 return self.reader.list_recent_repository_comments(repo)
-            except DevflowMCPError:
-                # The recent source is independent of the public index.
-                # Missing hints are NOT proof of an empty recent window.
-                recent_window_unavailable = True
-                return []
+            except DevflowMCPError as exc:
+                raise kaep_live_delta_view.InvalidMessage(
+                    "LIVE_GITHUB_READ_FAILED"
+                ) from exc
 
-        def recent_warning() -> list[dict[str, str]]:
-            return (
-                [{"repository": repository, "reason_code": "RECENT_WINDOW_SOURCE_UNAVAILABLE"}]
-                if recent_window_unavailable else []
-            )
-
-        try:
-            public_index = kaep_live_candidate_cli.fetch_public_json()
-            union = kaep_live_union_cli.read_union(
-                public_index, recipient=recipient,
-                scoped_repository=repository,
-                recent_read=recent_reader, issue_read=original_issue,
-                comments_read=original_comments,
-            )
-        except kaep_live_delta_view.InvalidMessage:
-            # The public index is an optional untrusted locator, not a source
-            # of truth. Preserve actual recent original-source observation.
-            recent = kaep_live_delta_view.read_live_candidates(
-                [repository], recipient=recipient, expected_actor=DEFAULT_OWNER,
-                recent_read=recent_reader, issue_read=original_issue,
-                comments_read=original_comments,
-            )
-            recent["status"] = "PARTIAL_UNKNOWN"
-            recent["index_status"] = "UNAVAILABLE"
-            recent["indexed_source_issues"] = None
-            recent["warnings"] = list(recent["warnings"]) + [
-                {"repository": repository, "reason_code": "PUBLIC_INDEX_UNAVAILABLE"}
-            ] + recent_warning()
-            for row in recent["rows"]:
-                row["source_origin"] = "LATEST_COMMENT_SOURCE"
-            return recent
+        union = kaep_live_union_cli.read_union(
+            kaep_live_union_cli.fetch_optional_index(), recipient=recipient,
+            optional_index=True, scoped_repository=repository,
+            recent_read=recent_reader, issue_read=original_issue,
+            comments_read=original_comments,
+        )
         rows = union["live_rows"]
         index_stale = union["snapshot_stale"]
         return {
             "status": (
                 "PARTIAL_UNKNOWN"
-                if index_stale or recent_window_unavailable
+                if index_stale
                 else union["status"]
             ),
             "rows": rows,
-            "source_coverage": union["source_coverage"],
-            "observation_basis": "PUBLIC_INDEX_AND_LIVE_ORIGINAL_UNION",
+            "source_coverage": (union["source_coverage"] if union["index_status"] == "AVAILABLE"
+                                else "RECENT_COMMENT_WINDOW_NOT_COMPLETE"),
+            "observation_basis": ("PUBLIC_INDEX_AND_LIVE_ORIGINAL_UNION"
+                                  if union["index_status"] == "AVAILABLE"
+                                  else "GITHUB_REPOSITORY_ISSUE_COMMENTS_UPDATED_DESC"),
             "searched_candidates": union["source_issue_count"],
             "source_candidate_total_count": union["source_candidate_total_count"],
             "source_candidates_not_checked": union["source_candidates_not_checked"],
@@ -1684,11 +1721,12 @@ class DevflowService:
             "warnings": list(union["warnings"]) + (
                 [{"repository": repository, "reason_code": "PUBLIC_INDEX_STALE"}]
                 if index_stale else []
-            ) + recent_warning(),
-            "index_status": "AVAILABLE",
+            ),
+            "index_status": union["index_status"],
             "index_snapshot_stale": index_stale,
             "index_snapshot_age_seconds": union["snapshot_age_seconds"],
-            "indexed_source_issues": union["indexed_issue_count"],
+            "indexed_source_issues": (union["indexed_issue_count"]
+                                      if union["index_status"] == "AVAILABLE" else None),
         }
 
     def _workspace_published_supply(
@@ -2104,6 +2142,9 @@ class DevflowService:
                         "source_message_id": row["message_id"],
                         "observed_state": row["reply_observation"],
                         "source_validation": row["source_validation"],
+                        "source_issue_state": row["issue_state"],
+                        "expected_head": row.get("expected_head"),
+                        "head_freshness": "NOT_REVALIDATED",
                         "issue_role": row.get("issue_role"),
                         "discovery_basis": (
                             row.get("source_origin") or "B6_RECENT_COMMENT_ORIGINAL"
@@ -2113,7 +2154,7 @@ class DevflowService:
                     if row["issue_url"] != successor_index_url
                 ]
                 known = {
-                    (item["source_ref"], item["source_message_id"])
+                    (item["source_ref"], item["source_message_id"]): item
                     for item in (messages or [])
                 }
                 if messages is None and extra_rows:
@@ -2122,7 +2163,12 @@ class DevflowService:
                     key = (row["source_ref"], row["source_message_id"])
                     if key not in known:
                         messages.append(row)
-                        known.add(key)
+                        known[key] = row
+                    else:
+                        # Retain the original Issue state independently of
+                        # the TASK Inbox reply/status observation. The B6
+                        # Issue GET can observe a later close than the list.
+                        known[key]["source_issue_state"] = row["source_issue_state"]
             except (DevflowMCPError, kaep_live_delta_view.InvalidMessage,
                     TypeError, ValueError, KeyError):
                 # Source errors are local to B6. Never erase valid TASK roots,
@@ -2591,27 +2637,31 @@ class DevflowService:
         }
 
 
+def load_coordinator_state(
+    reader: GitHubReader, *, require_persisted_snapshot: bool = False,
+) -> Any:
+    # Reuse the accepted package's identity-bound GET path. Import lazily so
+    # unrelated Devflow readers remain usable without the optional package.
+    from execution_coordinator.github_state import GitHubStateStore
+    from execution_coordinator.query import get_state_result
+
+    store = GitHubStateStore(
+        token=reader._token,
+        repository=COORDINATOR_STATE_REPOSITORY,
+        issue_number=COORDINATOR_STATE_ISSUE,
+        api_base_url=reader._api_base,
+    )
+    if require_persisted_snapshot:
+        return get_state_result(store, require_persisted_snapshot=True)
+    return get_state_result(store)
+
+
 def default_service() -> DevflowService:
     repository = os.environ.get("DEVFLOW_REPOSITORY", DEVFLOW_REPOSITORY).strip() or DEVFLOW_REPOSITORY
     reader = GitHubReader.from_env()
 
-    def load_coordinator_state() -> Any:
-        # Reuse the accepted package's identity-bound GET path. Import lazily so
-        # unrelated Devflow readers remain usable if the optional MCP runtime
-        # dependencies have not been installed in a local checkout.
-        from execution_coordinator.github_state import GitHubStateStore
-        from execution_coordinator.query import get_state_result
-
-        store = GitHubStateStore(
-            token=reader._token,
-            repository=COORDINATOR_STATE_REPOSITORY,
-            issue_number=COORDINATOR_STATE_ISSUE,
-            api_base_url=reader._api_base,
-        )
-        return get_state_result(store)
-
     return DevflowService(
         reader,
         devflow_repository=repository,
-        coordinator_state_loader=load_coordinator_state,
+        coordinator_state_loader=lambda: load_coordinator_state(reader),
     )

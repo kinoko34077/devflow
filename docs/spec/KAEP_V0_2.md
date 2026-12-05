@@ -46,13 +46,37 @@ A Claude, Codex or ChatGPT worker may perform a native GitHub Formal Review unde
 
 No new wire schema, public discovery index entries, agent auto-wake, private-data publication, or extra credential is authorized by this correction.
 
+### Exact implementation message preparation (owner #885; preview only)
+
+The existing envelope can express a root `REQUEST / IMPLEMENT / WRITE_INTENT` with a non-null full lowercase expected HEAD and exact owning Issue task_ref. The initial preview recipient subset is Codex or Claude Code; `dev_agent` is not added to the wire. Reuse the canonical request composer, complete-mailbox identity reservation and numeric owner actor verification for existing roots. The shared semantic predicate operates on an already validated envelope and is not authentication.
+
+Only `ACK` (fixed receipt text), `BLOCKED` and `RESULT` may be prepared for that exact parent, to `chatgpt`, preserving the original correlation, scope, expected HEAD and intent. Existing actor/collision checks apply, with numeric owner identity for the original and existing reply. An ACK is not a Claim; a RESULT is not execution, verified CI, Review or completion. An expected HEAD is an assertion, not a live HEAD read.
+
+These are preparation-only utilities: `send_request` and `send_reply` reject implementation POST with `IMPLEMENTATION_POST_NOT_ENABLED`. Preview results explicitly state `preview_only: true` and `can_authorize_execution: false`. Legacy consultation/review behavior remains unchanged. Do not paste preview wire into a live mailbox as a substitute for the disabled sender. No automatic Inbox routing, live implementation delivery, provider launch, authority, Claim or execution is enabled. Enabling actual transport requires the separately reviewed original/recipient/authority and exact TASK/HEAD/Claim boundary, including failure and recovery. No new wire schema or store is introduced.
+
+For the generation-bound implementation admission candidate, the existing `idempotency_key` uses `kaep.impl.g<previous-generation>.<nonce>` (canonical decimal 0 or 1–18 digits without leading zeros; nonce 1–80 ASCII alphanumeric/underscore/hyphen). The original producer pins the independently observed implementer generation for the exact TASK before composition, including zero when no generation exists. The existing canonical task/key digest must match both root message_id and exchange_id. The preview observer exposes expected_previous_generation (null for legacy or noncanonical roots); such null roots must not be admitted by the generation-bound Claim path. Never replace the original value with a newer generation at pickup. The existing serialized Coordinator generation table compares and increments in one Claim transition, not in a new database. Release/expiry/idempotency eviction do not reset this generation. A different intervening implementer Claim invalidates the old original even if no work completed; a new deliberate original is needed. No execution rights are conveyed. Old readers that discard the new precondition cannot be used for live admission. This is an internal preparation contract, not enabled POST or dispatch.
+
+The existing REQUEST sender's explicit `--new-implementation` preview mode independently reads the canonical open target Issue, exact main HEAD and the Coordinator's persisted metadata-bearing snapshot before generating the nonce and composing the original. It uses the same identity-bound snapshot read as Workspace, with strict persisted-generation evidence enabled: missing marker/metadata, malformed or duplicate JSON, non-integer/negative generation, alternate spelling of the same TASK/role boundary, invalid source identity or future timestamp fail closed. An absent exact implementer entry in a verified explicit snapshot yields zero; a reviewer entry does not substitute for it. The key grammar bounds the representable generation. No nonce is generated on failed observation. The source timestamp is evidence of the snapshot's last update, not a freshness guarantee or a Claim.
+
+The mode returns the fixed `request_key` and `generation_source=PERSISTED_SNAPSHOT` with source update timestamp. It requires an explicit deliberate new original, is mutually exclusive with `--request-key`, and cannot be combined with offline pages or POST. Retrying the same original uses the returned fixed `--request-key` and the same payload/recipient/HEAD; this does not re-read or rebind generation (`generation_source=FIXED_REQUEST_KEY`, not an independent generation proof). Do not invoke new mode to retry an existing intent. Legacy preview/consultation semantics remain. The old-writer/reset/rollback, caller authority and effectful send/Claim gates remain separate; a valid persisted snapshot does not prove continuity across a rollback.
+
 ### Delivery and recovery
 
 - Before sending, read the owning Issue's complete mailbox for the stable idempotency key. On an ambiguous write result, **read before retry** to prevent duplicate posts. Identical replay is deduplicated; conflicting reuse is rejected.
 - For each response, require the matching `exchange_id`, `task_ref`, and known prior `in_reply_to`, independently check its GitHub actor and actual head/authority. Cursor is an optimization; pagination gaps or incomplete history fail closed.
 - Malformed wrappers, duplicate JSON keys, unknown fields, forged actors, missing owner evidence and stale heads fail closed. Do not echo untrusted raw text into logs.
 - Cancellation is cooperative messaging only; Claim is changed only by the existing serialized runtime path.
+
 - No automatic ChatGPT wakeup from a GitHub comment. GPT reads/replies while a user-initiated chat is running, or through a *separately* authorized future Codex/GPT API worker.
+
+### 取消・訂正の限定読取契約（#503）
+
+既存の `CANCEL_REQUEST` / `CANCEL_ACK` を使用する。新規wire形式・別台帳は作らない。対象は既存の非chatgpt宛 READ_ONLY 相談REQUEST（PING / ANALYZE / TEST / REPORT）に限定する。
+
+- 取消要求は、同一原典mailboxに先行するroot REQUESTを `in_reply_to` で直接指し、kind=CANCEL_REQUEST、intent=CANCEL、rootと同じexchange_id / task_ref / scope / recipientを持つ。双方のGitHub transport actorを既存の数値ID信頼規則で独立に検証する。モデル・セッション本人性を証明するものではない。
+- 取消受領は先行する有効な取消要求を直接指し、kind=CANCEL_ACK、intent=CANCEL、同じexchange_id / task_ref / scope、recipient=chatgptとする。これも同じactor検査を行う。取消受領は実処理停止を証明しない。
+- Inbox/B6/Workspaceでは `CANCEL_REQUEST_OBSERVED`（元依頼を再処理せず取消を確認）／`CANCEL_ACK_OBSERVED`（取消受領を観測）を通常の未回答・受領済みと区別する。既存のANSWERを消さない。pending-onlyは未回答rootの未受領取消要求を保持する。既にANSWERを観測したrootの回答状態は維持する。dual pointer Readerは同じ原典観測を `cancellation_observation` として添える。既存の索引・返信・完全性・source unknown判定を維持する。
+- 不一致・将来のparent・未信頼actor・本文の訂正文だけから取消を認定しない。過去原典を編集せず、既存の明示取消がなければ機械的に終端化しない。WRITE_INTENT、Review、Claim、実行中処理の停止・送信コマンド拡張は別受入。今回のread-only契約は取消送信の許可を与えない。
 
 ## Narrow cross-exchange containment (2026-11-01)
 

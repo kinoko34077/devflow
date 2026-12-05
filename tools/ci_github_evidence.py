@@ -10,7 +10,10 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import stat
 from typing import Any
 
 from tools.ci_verification_plan import Observation, Requirement, assess_verification
@@ -178,6 +181,12 @@ def read_run_verification(reader: GitHubReader, repository: str, run_id: int) ->
     identity = _run_identity(run, repository, run_id)
     if identity is None:
         return _read_failure("RUN_IDENTITY_UNPROVEN")
+    return _read_run_jobs(reader, repository, run_id, run, identity)
+
+
+def _read_run_jobs(reader: GitHubReader, repository: str, run_id: int,
+                   run: dict, identity: dict) -> dict:
+    """Use a validated native run observation; re-read the exact run after jobs."""
     source = f"https://github.com/{repository}/actions/runs/{run_id}"
     result = {
         "status": "OBSERVED",
@@ -254,6 +263,23 @@ def read_run_verification(reader: GitHubReader, repository: str, run_id: int) ->
     return result
 
 
+def read_native_ci_observation(
+    reader: GitHubReader, repository: str, *,
+    pr_number: int | None = None, run_id: int | None = None,
+) -> dict:
+    """Shared CLI/MCP read-only observation, never a receipt or skip grant."""
+    if _id(pr_number) and run_id is None:
+        result = read_pr_verification(reader, repository, pr_number)
+    elif _id(run_id) and pr_number is None:
+        result = read_run_verification(reader, repository, run_id)
+    else:
+        raise ValueError("INVALID_CI_TARGET")
+    return result | {
+        "can_authorize_execution": False, "can_skip_verification": False,
+        "requires_source_revalidation": True,
+    }
+
+
 # This is a specific code-execution identity, not a mandatory dimension set
 # for metadata or external-state guarantees. Only a trusted host may supply
 # these measurements; a PR artifact, log line or user JSON is not a receipt.
@@ -271,6 +297,76 @@ class ExecutionInputs:
             for v in (self.recipe_sha256, self.environment_sha256,
                       self.dependencies_sha256, self.policy_sha256)
         )
+
+
+class ExecutionMeasurementError(ValueError):
+    """A protected input could not be measured; no usable identity."""
+
+
+def _file_stat_identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def measure_input_group(files: dict[str, Path]) -> str:
+    """Measure owner-selected regular files by logical name, not host path.
+
+    The caller owns the complete input set and protects it against concurrent
+    mutation and redirection. These checks are not an isolation mechanism.
+    """
+    if (type(files) is not dict or not files
+            or not all(_text(name) and isinstance(path, Path)
+                       for name, path in files.items())):
+        raise ExecutionMeasurementError("EXECUTION_INPUT_GROUP_INVALID")
+    entries = {}
+    for name, path in sorted(files.items()):
+        try:
+            if not path.is_absolute() or path.resolve(strict=True) != path:
+                raise ExecutionMeasurementError("EXECUTION_INPUT_PATH_NOT_CANONICAL")
+            initial = path.lstat()
+            if not stat.S_ISREG(initial.st_mode):
+                raise ExecutionMeasurementError("EXECUTION_INPUT_NOT_REGULAR_FILE")
+            digest = hashlib.sha256()
+            size = 0
+            # Only an independently protected host may supply these paths.
+            with path.open("rb") as stream:
+                if _file_stat_identity(os.fstat(stream.fileno())) != _file_stat_identity(initial):
+                    raise ExecutionMeasurementError("EXECUTION_INPUT_CHANGED")
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    size += len(chunk)
+                final = os.fstat(stream.fileno())
+            if (size != initial.st_size
+                    or _file_stat_identity(final) != _file_stat_identity(initial)
+                    or _file_stat_identity(path.lstat()) != _file_stat_identity(initial)):
+                raise ExecutionMeasurementError("EXECUTION_INPUT_CHANGED")
+        except (OSError, RuntimeError) as error:
+            raise ExecutionMeasurementError("EXECUTION_INPUT_UNAVAILABLE") from error
+        entries[name] = {
+            "sha256": digest.hexdigest(), "size": size,
+            "mode": stat.S_IMODE(initial.st_mode),
+        }
+    return _digest({"schema": "execution-input-files.v1", "files": entries})
+
+
+def measure_execution_input_files(
+    tree_sha: str, *, recipe: dict[str, Path], environment: dict[str, Path],
+    dependencies: dict[str, Path], policy: dict[str, Path],
+) -> ExecutionInputs:
+    """Measure actual bytes for the four complete, protected input groups.
+
+    The owner independently verifies the tested checkout tree and selects
+    every relevant file, including runtime/command/config inputs represented
+    by protected manifests if necessary. No dependency discovery, checkout
+    proof, execution, receipt authentication or skip authorization here.
+    Missing or unmeasurable groups fail rather than producing a partial hash.
+    """
+    if not _sha(tree_sha):
+        raise ExecutionMeasurementError("EXECUTION_TREE_IDENTITY_INVALID")
+    return ExecutionInputs(
+        tree_sha, measure_input_group(recipe), measure_input_group(environment),
+        measure_input_group(dependencies), measure_input_group(policy),
+    )
 
 
 @dataclass(frozen=True)
@@ -374,6 +470,86 @@ def read_execution_verification(
 
 
 @dataclass(frozen=True)
+class TrustedLocalExecutionReceipt:
+    """Internal evidence from an independently authenticated protected collector.
+
+    Construct only after verifying the actual local execution, immutable policy,
+    source tree, full input measurement and receipt provenance. A Python type,
+    a host filename or a candidate-written JSON record does not authenticate it.
+    LocalVerification/local-ci-measurement.v2 are not this trusted type.
+    """
+    repository: str
+    repository_id: int
+    pr_number: int
+    guarantee: str
+    head_sha: str
+    base_sha: str
+    inputs: ExecutionInputs
+    outcome: str
+    source_ref: str
+    valid_until: datetime | None
+
+
+def assess_local_execution_verification(
+    repository: str, repository_id: int, pr_number: int, guarantee: str,
+    required: ExecutionInputs, receipt: TrustedLocalExecutionReceipt | None,
+    *, now: datetime,
+) -> dict:
+    """Compare authenticated local evidence without fabricating a native run.
+
+    The protected caller establishes the current required inputs and approval
+    scope, authenticates the local collector and resolves the current attempt.
+    The receipt's head/base are provenance, not a substitute for actual tree
+    identity or the complete input comparison. Never expose this as a raw
+    receipt-ingestion API. Native required checks, formal Review, merge and
+    policy admission remain separate, even if the comparator suggests reuse.
+    """
+    def unknown(reason: str) -> dict:
+        return {
+            "status": "UNKNOWN", "reason": reason, "tested_tree": None,
+            "decision": {"action": "HOLD", "reason": reason, "evidence_refs": ()},
+            "native_ci": False, "can_authorize_merge": False,
+            "requires_source_revalidation": True,
+        }
+
+    try:
+        repository = normalize_repository(repository)
+    except DevflowMCPError:
+        return unknown("EXECUTION_REQUIREMENT_UNKNOWN")
+    if (not _id(repository_id) or not _id(pr_number) or not _text(guarantee)
+            or type(required) is not ExecutionInputs or not required.valid()
+            or not isinstance(now, datetime) or now.utcoffset() is None):
+        return unknown("EXECUTION_REQUIREMENT_UNKNOWN")
+    if receipt is None:
+        return unknown("TRUSTED_LOCAL_RECEIPT_UNAVAILABLE")
+    if (type(receipt) is not TrustedLocalExecutionReceipt
+            or receipt.repository != repository or receipt.repository_id != repository_id
+            or not _id(receipt.repository_id) or not _id(receipt.pr_number)
+            or receipt.pr_number != pr_number or receipt.guarantee != guarantee
+            or not _sha(receipt.head_sha) or not _sha(receipt.base_sha)
+            or type(receipt.inputs) is not ExecutionInputs or not receipt.inputs.valid()
+            or receipt.outcome not in ("success", "failure")
+            or not _text(receipt.source_ref)
+            or (receipt.valid_until is not None and (
+                not isinstance(receipt.valid_until, datetime)
+                or receipt.valid_until.utcoffset() is None))):
+        return unknown("LOCAL_EXECUTION_RECEIPT_INVALID")
+    required_identity = Requirement(repository, guarantee, asdict(required))
+    observed_identity = Requirement(repository, guarantee, asdict(receipt.inputs))
+    decision = assess_verification(required_identity, (
+        Observation(observed_identity, receipt.outcome, receipt.source_ref,
+                    receipt.valid_until),
+    ), now=now)
+    return {
+        "status": "OBSERVED", "tested_tree": receipt.inputs.tree_sha,
+        "head_sha": receipt.head_sha, "base_sha": receipt.base_sha,
+        "receipt_source_ref": receipt.source_ref, "decision": asdict(decision),
+        "native_ci": False, "can_authorize_merge": False,
+        "requires_source_revalidation": True,
+    }
+
+
+@dataclass(frozen=True)
 class FixedSourceRequirement:
     """Explicit pin selected by the trusted policy owner, not a client request."""
     repository: str
@@ -446,8 +622,9 @@ def read_fixed_source_verification(
         required.commit, required.workflow_id, required.workflow_path, "push"
     ):
         return result("UNKNOWN", "FIXED_SOURCE_RUN_IDENTITY_UNPROVEN")
-    # Reuse the original observer, including latest jobs and run revalidation.
-    native = read_run_verification(reader, repository, run_id)
+    # The unique, identity-checked workflow listing is already a native
+    # observation. Reuse it, retaining the exact run GET after latest jobs.
+    native = _read_run_jobs(reader, repository, run_id, record, identity)
     if (native.get("status") != "OBSERVED" or native.get("job_coverage") != "COMPLETE_PAGE"
             or native.get("run") != identity):
         return result("UNKNOWN", "FIXED_SOURCE_RUN_CHANGED_OR_INCOMPLETE")

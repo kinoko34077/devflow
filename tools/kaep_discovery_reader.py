@@ -13,6 +13,8 @@ import json
 import sys
 from typing import Callable, Any
 
+from tools.agent_inbox import RequestCancellationObservation
+from tools.github_issue_trust import is_trusted_principal
 from tools.kaep_link_validation import ISSUE_URL as ISSUE_URL_PATTERN
 from tools.kaep_inbox_reader import InvalidMessage, fetch_gh_pages, parse_pages
 from tools.kaep_mailbox_codec import (
@@ -83,18 +85,27 @@ def _source_context(
         fail("SOURCE_MESSAGE_NOT_UNIQUE")
     _, root = matches_found[0]
     actors = {comment["id"]: comment for comment in comments}
-    replies = sorted({
-        msg["kind"] for cid, msg in items
-        if msg["in_reply_to"] == message_id
-        and msg["exchange_id"] == root["exchange_id"]
-        and msg["recipient"] == "chatgpt"
-        and msg["intent"] == root["intent"]
-        and msg["scope"] == root["scope"]
-        and msg["kind"] in REPLY_KINDS
-        and _matching_actor(actors[cid], expected_actor)
-    })
+    replies = set()
+    cancellation_reader = RequestCancellationObservation()
+    for cid, msg in items:
+        actor = actors[cid]
+        if not _matching_actor(actor, expected_actor):
+            continue
+        if is_trusted_principal({"user": {
+            "id": actor.get("actor_id"), "login": actor.get("actor_login"),
+        }}):
+            cancellation_reader.observe(msg)
+        if (msg["in_reply_to"] == message_id
+                and msg["exchange_id"] == root["exchange_id"]
+                and msg["recipient"] == "chatgpt"
+                and msg["intent"] == root["intent"]
+                and msg["scope"] == root["scope"]
+                and msg["kind"] in REPLY_KINDS):
+            replies.add(msg["kind"])
+    cancellation = cancellation_reader.observations.get(message_id)
     return {"expected_head": root["scope"]["expected_head"],
-            "observed_reply_kinds": replies}
+            "observed_reply_kinds": sorted(replies),
+            **({"cancellation_observation": cancellation} if cancellation else {})}
 
 
 def _verified_source_pointer(
@@ -157,6 +168,8 @@ def _verified_pointer_hint(
         "source_message_id": verified["message_id"],
         "expected_head": context["expected_head"],
         "observed_reply_kinds": list(context["observed_reply_kinds"]),
+        **({"cancellation_observation": context["cancellation_observation"]}
+           if "cancellation_observation" in context else {}),
         "status": "POINTER_SOURCE_VERIFIED_ONLY",
     }
 
@@ -521,6 +534,8 @@ def discover_dual_index_shadow(
                     "source_comment_id": key[2],
                     "expected_head": hint["expected_head"],
                     "observed_reply_kinds": hint["observed_reply_kinds"],
+                    **({"cancellation_observation": hint["cancellation_observation"]}
+                       if "cancellation_observation" in hint else {}),
                     "index_origins": [origin],
                     "index_comment_ids": {origin: hint["index_comment_id"]},
                     "status": "POINTER_SOURCE_VERIFIED_ONLY",
@@ -528,7 +543,9 @@ def discover_dual_index_shadow(
             else:
                 current = by_root[key]
                 if (current["expected_head"] != hint["expected_head"]
-                        or current["observed_reply_kinds"] != hint["observed_reply_kinds"]):
+                        or current["observed_reply_kinds"] != hint["observed_reply_kinds"]
+                        or current.get("cancellation_observation")
+                        != hint.get("cancellation_observation")):
                     conflict_roots.add(key)
                     continue
                 duplicate_count += 1

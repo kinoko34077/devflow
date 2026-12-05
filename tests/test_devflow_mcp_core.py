@@ -560,8 +560,10 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
         pr = {**self._task_issue(7),
               "repository_url": "https://api.github.com/repos/kinoko34077/demo",
               "pull_request": {"url": "https://api.github.com/repos/kinoko34077/demo/pulls/7"}}
+        native = {**pr, "html_url": "https://github.com/kinoko34077/demo/pull/7"}
         wrong = {**pr, "html_url": "https://github.com/kinoko34077/other/pull/7"}
         for issue, expected in ((pr, "NOT_A_VERIFIED_OPEN_TASK"),
+                                (native, "NOT_A_VERIFIED_OPEN_TASK"),
                                 (wrong, "SOURCE_UNAVAILABLE")):
             with self.subTest(expected=expected):
                 reader = FakeReader([], issues_by_repository={
@@ -1304,6 +1306,12 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "status": "AVAILABLE",
             "verified_control_issue_numbers": [16, 17],
             "role_review_issue_numbers": [18, 19, 20, 21, 22, 23, 24],
+            "role_review_issue_titles": {
+                "18": "[REPO] other", "19": "[REPO] bot",
+                "20": "[REPO] duplicate", "21": "[REPO] duplicate",
+                "22": "[REPO] wrong", "23": "[REPO] marker",
+                "24": "[WORK ORDER] genuine legacy work",
+            },
         })
         self.assertEqual(view["coverage_status"], "INCOMPLETE")
         self.assertEqual(view["observed_task_view"]["unresolved_open_issue_count"], 9)
@@ -1334,6 +1342,7 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "status": "AVAILABLE",
             "verified_control_issue_numbers": [],
             "role_review_issue_numbers": [16],
+            "role_review_issue_titles": {"16": None},
         })
         self.assertEqual(view["coverage_status"], "INCOMPLETE")
         self.assertFalse(view["observed_task_view"]["can_authorize_execution"])
@@ -1354,6 +1363,7 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "status": "AVAILABLE",
             "verified_control_issue_numbers": [],
             "role_review_issue_numbers": [2],
+            "role_review_issue_titles": {"2": "[REPO] spoof"},
         })
         self.assertEqual(view["coverage_status"], "INCOMPLETE")
 
@@ -1428,6 +1438,7 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "status": "SOURCE_UNAVAILABLE",
             "verified_control_issue_numbers": None,
             "role_review_issue_numbers": None,
+            "role_review_issue_titles": None,
         })
         self.assertFalse(view["can_replace_manual_active_work"])
 
@@ -2408,6 +2419,22 @@ class ObservedIssueIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(devflow_mcp_core.DevflowMCPError, "pull request"):
             self._reader(issue).get_issue("kinoko34077/SynTrail-LM", 7)
 
+    def test_native_pr_identity_is_verified_only_to_reject_it(self):
+        url = "https://github.com/kinoko34077/SynTrail-LM/pull/7"
+        pr = self._issue(html_url=url, pull_request={},
+                         url="https://api.github.com/repos/kinoko34077/SynTrail-LM/issues/7")
+        cases = (
+            (pr, "PULL_REQUEST_NOT_TASK"),
+            ({**pr, "html_url": url.replace("/7", "/8")}, "DEVFLOW_READ_UNAVAILABLE"),
+            ({**pr, "html_url": url.replace("SynTrail-LM", "other")}, "DEVFLOW_READ_UNAVAILABLE"),
+            (self._issue(html_url=url), "DEVFLOW_READ_UNAVAILABLE"),
+        )
+        for source, expected in cases:
+            with self.subTest(expected=expected, url=source["html_url"]):
+                with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
+                    self._reader(source).get_issue("kinoko34077/SynTrail-LM", 7)
+                self.assertEqual(ctx.exception.reason_code, expected)
+
     def test_service_checks_identity_even_with_custom_reader(self):
         class Reader:
             def get_issue(self, repository, issue_number):
@@ -2432,7 +2459,8 @@ class ObservedIssueIdentityTests(unittest.TestCase):
             def read(self):
                 raise AssertionError("body must not be consumed after a redirect")
 
-        with mock.patch("urllib.request.urlopen", return_value=Response()):
+        with mock.patch("urllib.request.build_opener") as build:
+            build.return_value.open.return_value = Response()
             with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
                 devflow_mcp_core._default_transport(
                     "https://api.github.com/repos/kinoko34077/devflow/issues/7",
@@ -2442,6 +2470,58 @@ class ObservedIssueIdentityTests(unittest.TestCase):
         self.assertIn("redirected", message)
         self.assertNotIn("leak", message)
         self.assertNotIn("secret", message)
+
+
+    def test_default_transport_rejects_before_following_any_redirect(self):
+        import email.message
+        import io
+        import urllib.request
+        import urllib.response
+
+        start = "https://api.github.com/fixture"
+        headers = {"Authorization": "Bearer SYNTHETIC_ONLY"}
+        original_build = urllib.request.build_opener
+
+        class FixtureHTTPS(urllib.request.HTTPSHandler):
+            def __init__(self, status, target):
+                super().__init__()
+                self.status = status
+                self.target = target
+                self.calls = []
+
+            def https_open(self, request):
+                self.calls.append((request.full_url, request.get_header("Authorization")))
+                first = len(self.calls) == 1
+                fields = email.message.Message()
+                status = self.status if first else 200
+                if status != 200:
+                    fields["Location"] = self.target
+                response = urllib.response.addinfourl(
+                    io.BytesIO(b'{"fixture": true}'), fields, request.full_url, status
+                )
+                response.msg = "fixture"
+                return response
+
+        for status in (200, 301, 302, 303, 307, 308):
+            for target in ("https://api.github.com/next", "https://synthetic.invalid/next?marker=NOT_FOR_LOGS"):
+                with self.subTest(status=status, target=target):
+                    fixture = FixtureHTTPS(status, target)
+
+                    def build(*handlers):
+                        # No socket is opened: use the actual opener and
+                        # redirect machinery with synthetic HTTPS responses.
+                        return original_build(urllib.request.ProxyHandler({}), fixture, *handlers)
+
+                    with patch("urllib.request.build_opener", side_effect=build):
+                        if status == 200:
+                            self.assertEqual(devflow_mcp_core._default_transport(start, headers), {"fixture": True})
+                        else:
+                            with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
+                                devflow_mcp_core._default_transport(start, headers)
+                            self.assertEqual(ctx.exception.reason_code, "GITHUB_REDIRECTED_READ")
+                            self.assertNotIn("NOT_FOR_LOGS", str(ctx.exception))
+                            self.assertNotIn("SYNTHETIC_ONLY", str(ctx.exception))
+                    self.assertEqual(fixture.calls, [(start, "Bearer SYNTHETIC_ONLY")])
 
 
 class SyncHealthTrustTests(unittest.TestCase):

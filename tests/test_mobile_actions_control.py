@@ -29,6 +29,18 @@ class MobileActionsContractTests(unittest.TestCase):
         self.assertIn('href="./style.css"', self.html)
         self.assertIn('src="./control.js" defer', self.html)
         self.assertIn('href="./manifest.webmanifest"', self.html)
+        self.assertIn('href="./icon.svg"', self.html)
+        self.assertIn('href="./apple-touch-icon.png"', self.html)
+        for name, size in (('apple-touch-icon.png', 180), ('icon-192.png', 192), ('icon-512.png', 512)):
+            self.assertFalse((ROOT / name).is_symlink())
+            data = (ROOT / name).read_bytes()
+            self.assertEqual(data[:8], b'\x89PNG\r\n\x1a\n')
+            self.assertEqual(int.from_bytes(data[16:20], 'big'), size)
+            self.assertEqual(int.from_bytes(data[20:24], 'big'), size)
+        for name in ('icon.svg', 'kaep-icon.svg'):
+            self.assertTrue((ROOT / name).is_file())
+            self.assertFalse((ROOT / name).is_symlink())
+            self.assertIn(b'<svg', (ROOT / name).read_bytes())
         self.assertIn("env(safe-area-inset-top)", self.css)
         self.assertIn("env(safe-area-inset-bottom)", self.css)
         self.assertIn("@media(max-width:450px)", self.css)
@@ -78,6 +90,11 @@ class MobileActionsContractTests(unittest.TestCase):
         self.assertEqual(self.manifest["display"], "standalone")
         self.assertEqual(self.manifest["lang"], "ja")
         self.assertNotIn("shortcuts", self.manifest)
+        self.assertEqual(self.manifest["icons"], [
+            {"src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+            {"src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        ])
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
     def test_javascript_syntax_and_live_enrollment_parser(self):

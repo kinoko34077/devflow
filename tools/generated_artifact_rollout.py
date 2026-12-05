@@ -78,22 +78,7 @@ _TESTAPP = FixedRecipe(
     max_archive_bytes=128 * 1024,
 )
 
-_BOOTSTRAP_E2E = FixedRecipe(
-    repository="kinoko34077/devflow-writeback-bootstrap-e2e-20261118",
-    recipe_id="bootstrap-writeback-e2e-v1",
-    version="1",
-    branch_prefix="artifact/writeback-bootstrap-e2e/",
-    outputs=("data/writeback-e2e/generated.json",),
-    node_version="22",
-    generate_npm_script="generate:writeback-e2e",
-    verify_npm_script="verify:writeback-e2e",
-    max_file_bytes=64 * 1024,
-    max_total_bytes=64 * 1024,
-    max_archive_bytes=128 * 1024,
-    caller_path=".github/workflows/bootstrap-writeback-e2e.yml",
-)
-
-_RECIPES: tuple[FixedRecipe, ...] = (_IDS, _TESTAPP, _BOOTSTRAP_E2E)
+_RECIPES: tuple[FixedRecipe, ...] = (_IDS, _TESTAPP)
 
 
 def select_fixed_recipe(repository: str, recipe_id: str) -> FixedRecipe:

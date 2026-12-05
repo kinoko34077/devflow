@@ -23,9 +23,6 @@ STANDARD_TEMPLATE = pathlib.Path(__file__).resolve().parents[1] / "templates/boo
 _TEMPLATES = {
     "kinoko34077/IDS-Composit": TEMPLATE,
     "kinoko34077/testapp": _TEMPLATE_ROOT / "verified-artifacts-rollout-testapp.yml",
-    "kinoko34077/devflow-writeback-bootstrap-e2e-20261118": (
-        _TEMPLATE_ROOT / "verified-artifacts-rollout-bootstrap-e2e.yml"
-    ),
 }
 PLACEHOLDER = "<DEVFLOW_SHA>"
 MAX_CALLER_BYTES = 16384

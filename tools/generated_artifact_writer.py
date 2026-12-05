@@ -20,10 +20,12 @@ from collections.abc import Mapping
 from typing import Any
 
 try:
+    from .github_http_boundary import open_no_redirect, require_github_api_url
     from .generated_artifact_contract import (
         ArtifactRejected, manifest_digest, validate_and_plan,
     )
 except ImportError:
+    from github_http_boundary import open_no_redirect, require_github_api_url
     from generated_artifact_contract import ArtifactRejected, manifest_digest, validate_and_plan
 
 
@@ -39,17 +41,29 @@ class GitHubWriteApi:
             raise WritebackRejected("invalid repository identity")
         if not token:
             raise WritebackRejected("a job-scoped GitHub token is required")
+        base = api_base.rstrip("/") if isinstance(api_base, str) else api_base
+        try:
+            base = require_github_api_url(base)
+            if urllib.parse.urlsplit(base).path or "?" in base:
+                raise ValueError("GitHub API destination rejected")
+        except ValueError:
+            raise WritebackRejected("GitHub API destination rejected") from None
         self.repository = repository
         self.token = token
-        self.opener = opener or urllib.request.urlopen
-        self.api_base = api_base.rstrip("/")
+        self.opener = opener or open_no_redirect
+        self.api_base = base
 
     def _request(self, method: str, path: str, payload: Any = None) -> Any:
-        if method not in ("GET", "POST", "PATCH") or (path and not path.startswith("/")):
+        if (method not in ("GET", "POST", "PATCH") or not isinstance(path, str)
+                or (path and not path.startswith("/"))):
             raise WritebackRejected("unsupported GitHub API operation")
+        try:
+            url = require_github_api_url(self.api_base + "/repos/" + self.repository + path)
+        except ValueError:
+            raise WritebackRejected("GitHub API destination rejected") from None
         data = json.dumps(payload, separators=(",", ":")).encode() if payload is not None else None
         request = urllib.request.Request(
-            self.api_base + "/repos/" + self.repository + path,
+            url,
             method=method, data=data,
             headers={
                 "Authorization": "Bearer " + self.token,

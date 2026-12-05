@@ -152,6 +152,7 @@ def read_live_candidates(
     issue_read: Callable[[str, int], dict[str, Any]] = search.fetch_issue,
     comments_read: Callable[[str, int], str] = search.fetch_gh_pages,
     since: str | None = None,
+    include_expected_head: bool = False,
 ) -> dict[str, Any]:
     """One live REST comment-window read per repo plus canonical source reads.
 
@@ -191,6 +192,7 @@ def read_live_candidates(
         repositories, source_results, fetch_original_issue=issue_read,
         fetch_comments=comments_read, expected_actor=expected_actor,
         recipient=recipient, max_candidates=MAX_SOURCE_ISSUES,
+        include_expected_head=include_expected_head,
     )
     result["schema_version"] = "kaep.live-recent-candidates.v0.1"
     result["kind"] = "REQUEST_TIME_LIVE_GITHUB_READ"

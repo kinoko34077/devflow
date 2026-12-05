@@ -24,6 +24,10 @@ on:
       - 'docs/spec/**'
       - '.devflow/maintenance.yaml'
       - 'requirements-mcp.txt'
+      - 'pyproject.toml'
+      - 'devflow_mapped_read/**'
+      - 'actions/reference-verify/**'
+      - 'templates/bootstrap/verify.yml'
 
 permissions:
   contents: read

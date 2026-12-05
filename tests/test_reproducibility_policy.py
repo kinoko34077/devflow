@@ -40,7 +40,7 @@ class ReproducibilityPolicyTests(unittest.TestCase):
         self.assertEqual(
             "kinotch-execution-coordinator @ "
             "git+https://github.com/kinoko34077/execution-coordinator.git@"
-            "00fb0a76268b45d13c0d6fe5598fa961f3298d7d",
+            "6cac74376fcf1f59adf073640a1d368307f57ba9",
             requirements[1],
         )
         self.assertEqual(2, len(requirements))

@@ -1,0 +1,180 @@
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tomllib
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tools.reference_host_policy import resolve_fixed_reference
+from tools.reference_host_stage import ReferenceHostStageError, render_reference_verify_caller
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTION = ROOT / "actions/reference-verify"
+
+
+class ReferenceVerifyCallerTests(unittest.TestCase):
+    def test_existing_native_verify_job_and_checks_are_preserved(self):
+        legacy = (ROOT / "templates/bootstrap/verify.yml").read_bytes()
+        sha = "a" * 40
+        generated = render_reference_verify_caller(sha)
+        self.assertTrue(generated.startswith(legacy.rstrip(b"\r\n") + b"\n"))
+        self.assertEqual(generated.count(b"kinoko34077/devflow/actions/reference-verify@"), 1)
+        self.assertTrue(generated.endswith(sha.encode("ascii") + b"\n"))
+        self.assertEqual(re.findall(rb"(?m)^  ([a-zA-Z0-9_-]+):\s*$", generated.split(b"\njobs:\n")[1]), [b"verify"])
+        self.assertNotIn(b"pull_request_target", generated)
+        self.assertNotIn(b"secrets.", generated)
+
+    def test_only_immutable_approved_source_input_shape(self):
+        for bad in ("main", "stable-v1", "a"*39, "a"*40+"\n", "A"*40, "../a", None):
+            with self.subTest(bad=bad), self.assertRaises(ReferenceHostStageError):
+                render_reference_verify_caller(bad)
+
+    def test_packaged_policy_digest_and_independent_channel_resolution(self):
+        policy = (ACTION / "reference-host-policy.toml").read_bytes()
+        digest = (ACTION / "reference-host-policy.sha256").read_text().strip()
+        self.assertEqual(hashlib.sha256(policy).hexdigest(), digest)
+        sources = tomllib.loads(policy.decode("utf-8"))["sources"]
+        repository = "kinoko34077/kinotch-repository-base"
+        for channel in ("stable-v1", "host-entry-v1"):
+            with self.subTest(channel=channel):
+                entries = [entry for entry in sources
+                           if entry["repository"] == repository and entry["channel"] == channel]
+                self.assertEqual(len(entries), 1)
+                entry = entries[0]
+                with patch("tools.reference_host_policy.read_fixed_source_verification",
+                           return_value={"status": "NATIVE_SOURCE_CANDIDATE",
+                                         "tree_sha": entry["tree_sha"],
+                                         "source_ref": "fixture"}) as native:
+                    reader = object()
+                    result = resolve_fixed_reference(
+                        reader, policy, digest, repository=repository,
+                        channel=channel, policy_revision=digest,
+                    )
+                    self.assertEqual(result["status"], "RESOLVED")
+                    self.assertEqual(result["mode"], "CURRENT")
+                    for key in ("repository", "repository_id", "channel", "commit", "tree_sha"):
+                        self.assertEqual(result[key], entry[key])
+                    native.assert_called_once()
+                    actual_reader, required = native.call_args.args
+                    self.assertIs(actual_reader, reader)
+                    for key in ("repository", "repository_id", "channel", "commit",
+                                "branch", "workflow_id", "workflow_path"):
+                        self.assertEqual(getattr(required, key), entry[key])
+                    self.assertEqual(required.required_jobs, tuple(entry["required_jobs"]))
+                    self.assertEqual(required.policy_revision, digest)
+
+    def test_unapproved_host_fixture_and_wrong_pin_fail_before_native_read(self):
+        policy = (ACTION / "reference-host-policy.toml").read_bytes()
+        digest = (ACTION / "reference-host-policy.sha256").read_text().strip()
+        repository = "kinoko34077/kinotch-repository-base"
+        # A policy with only the existing stable source is not an approved host.
+        stable_only = (b'schema_version = 1\n\n[[sources]]\n'
+                       b'repository = "kinoko34077/kinotch-repository-base"\n'
+                       b'repository_id = 1380962239\nchannel = "stable-v1"\n'
+                       b'commit = "' + b'a' * 40 + b'"\ntree_sha = "' + b'b' * 40 +
+                       b'"\nbranch = "main"\nworkflow_id = 1\n'
+                       b'workflow_path = ".github/workflows/verify.yml"\nrequired_jobs = ["verify"]\n')
+        fixture_digest = hashlib.sha256(stable_only).hexdigest()
+
+        class NoReader:
+            def __getattr__(self, name):
+                raise AssertionError("Unapproved host must not query native evidence")
+
+        result = resolve_fixed_reference(
+            NoReader(), stable_only, fixture_digest, repository=repository,
+            channel="host-entry-v1", policy_revision=fixture_digest,
+        )
+        self.assertEqual(result, {"status": "BLOCKED", "reason": "REFERENCE_SOURCE_NOT_APPROVED"})
+        host = next(entry for entry in tomllib.loads(policy.decode("utf-8"))["sources"]
+                    if entry["repository"] == repository and entry["channel"] == "host-entry-v1")
+        bad_pin = ("1" if host["commit"][0] == "0" else "0") + host["commit"][1:]
+        self.assertEqual(resolve_fixed_reference(
+            NoReader(), policy, digest, repository=repository, channel="host-entry-v1",
+            policy_revision=digest, pinned_commit=bad_pin,
+        ), {"status": "BLOCKED", "reason": "REFERENCE_PIN_NOT_APPROVED"})
+
+    def test_mapper_supply_uses_only_the_fixed_host_for_verification(self):
+        script = (ACTION / "run.sh").read_text()
+        self.assertIn('[[ -f "$host/devflow-source/devflow_mapped_read/__init__.py" ]]', script)
+        self.assertEqual(script.count("PYTHONPATH="), 1)
+        self.assertEqual(script.count("PYTHONDONTWRITEBYTECODE=1"), 1)
+        self.assertIn(
+            '"${clean_env[@]}" "PYTHONPATH=$host/devflow-source" PYTHONDONTWRITEBYTECODE=1',
+            script,
+        )
+        prefix, invocation = script.split('[[ -f "$host/devflow-source/devflow_mapped_read/__init__.py" ]]')
+        self.assertIn("tools/reference_host_policy.py", prefix)
+        self.assertIn("tools/reference_host_stage.py", prefix)
+        self.assertNotIn("PYTHONPATH=", prefix)
+        self.assertIn('"$base/project/src/reference-cli.ps1" "$consumer" verification', invocation)
+
+    def test_legacy_package_path_mode_preserves_default_verify(self):
+        action = (ACTION / "action.yml").read_text()
+        self.assertIn("default: verify", action)
+        self.assertIn("if: inputs.mode != 'verify'", action)
+        self.assertEqual(action.count("if: inputs.mode == 'verify'"), 2)
+        self.assertIn("steps.package-path.outputs.pythonpath", action)
+        self.assertIn("package-path.ps1", action)
+
+    def test_package_path_native_powershell_contract(self):
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh unavailable")
+        with tempfile.TemporaryDirectory(prefix="reference package ") as tmp:
+            root = Path(tmp).resolve()
+            action = root / "actions/reference-verify"
+            action.mkdir(parents=True)
+            script = action / "package-path.ps1"
+            shutil.copyfile(ACTION / script.name, script)
+            package = root / "devflow_mapped_read"
+            package.mkdir()
+            for name in ("__init__.py", "github_pages.py"):
+                (package / name).write_bytes(b"# fixture")
+            output = root / "output"
+            env = dict(os.environ, KNT_VERIFY_MODE="package-path",
+                       KNT_VERIFY_SOURCE_SHA="a" * 40,
+                       GITHUB_OUTPUT=str(output))
+            def invoke(**changes):
+                output.write_bytes(b"")
+                return subprocess.run(
+                    [pwsh, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                    env=dict(env, **changes), capture_output=True, text=True,
+                    # Hosted runner cold-start latency is not the script contract.
+                    timeout=60,
+                )
+            self.assertEqual(invoke().returncode, 0)
+            self.assertEqual(output.read_text(), f"pythonpath={root}\n")
+            for changes in ({"KNT_VERIFY_MODE": "other"}, {"KNT_VERIFY_SOURCE_SHA": "main"}):
+                self.assertNotEqual(invoke(**changes).returncode, 0)
+                self.assertEqual(output.read_bytes(), b"")
+            (package / "github_pages.py").unlink()
+            self.assertNotEqual(invoke().returncode, 0)
+            self.assertEqual(output.read_bytes(), b"")
+
+    def test_action_delegates_existing_owner_implementations(self):
+        action = (ACTION / "action.yml").read_text()
+        script = (ACTION / "run.sh").read_text()
+        self.assertIn("using: composite", action)
+        self.assertNotIn("secrets.", action)
+        self.assertIn("github.action_ref", action)
+        self.assertIn("tools/reference_host_policy.py", script)
+        self.assertIn("tools/reference_host_stage.py", script)
+        self.assertIn("reference-cli.ps1", script)
+        self.assertIn('"$consumer" verification', script)
+        self.assertIn("--channel host-entry-v1", script)
+        self.assertIn("--channel stable-v1", script)
+        self.assertIn("env -i", script)
+        self.assertIn("mktemp -d", script)
+        for ref in re.findall(r"uses:\s*[^@\s]+@([^\s#]+)", action):
+            self.assertRegex(ref, r"^[0-9a-f]{40}$")
+        bash = shutil.which("bash")
+        if bash:
+            subprocess.run([bash, "-n", str(ACTION / "run.sh")], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

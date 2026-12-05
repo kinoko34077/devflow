@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -16,9 +17,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 try:
-    from tools import devflow_mcp_core, github_issue_trust, workflow_contract
+    from tools import devflow_mcp_core, github_issue_trust, workflow_contract, marker_json, project_sync_event_admission
     from tools.markdown_scalar import strip_scalar as _strip_scalar
     from tools.markdown_sections import iter_h2_sections
+    from tools.github_http_boundary import open_no_redirect, require_github_api_url
 except ImportError:  # direct script execution
     _TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
     if str(_TOOLS_DIR) not in sys.path:
@@ -26,8 +28,11 @@ except ImportError:  # direct script execution
     import devflow_mcp_core
     import github_issue_trust
     import workflow_contract
+    import marker_json
+    import project_sync_event_admission
     from markdown_scalar import strip_scalar as _strip_scalar
     from markdown_sections import iter_h2_sections
+    from github_http_boundary import open_no_redirect, require_github_api_url
 
 WORKFLOW_CONTRACT = workflow_contract.WORKFLOW_CONTRACT
 
@@ -37,6 +42,8 @@ PROJECT_TITLE = "KiNoTch. Development Control"
 DEFAULT_REPOSITORY = "kinoko34077/devflow"
 HEALTH_TITLE = "[SYSTEM] GitHub Project Sync Health"
 HEALTH_FAILURE_STATE_MARKER = "<!-- devflow-project-sync-health-state:v1 -->"
+RETIRED_RECEIPT_BEGIN = "<!-- devflow-retired-project-projection:v1:start -->"
+RETIRED_RECEIPT_END = "<!-- devflow-retired-project-projection:v1:end -->"
 EXCLUDED_REPOSITORIES = set(WORKFLOW_CONTRACT.excluded_repositories)
 
 FIELD_MAP = {
@@ -411,6 +418,147 @@ def _repository_from_control(issue: dict[str, Any]) -> str | None:
         return None
 
 
+def _closed_bot_control(issue: dict[str, Any]) -> bool:
+    user = issue.get("user")
+    return (
+        issue.get("state") == "closed"
+        and _is_repository_control(issue)
+        and isinstance(user, dict)
+        and user.get("id") == project_sync_event_admission.BOT_ID
+        and user.get("login") == project_sync_event_admission.BOT_LOGIN
+    )
+
+
+def _retired_control_candidate(issue: dict[str, Any]) -> bool:
+    if not _closed_bot_control(issue):
+        return False
+    sections = parse_sections(str(issue.get("body") or ""))
+    return sections.get("Work Status") == "DONE" and sections.get("Repository State") == "DEPRECATED"
+
+
+def retired_projection_receipt(issue: dict[str, Any], repository_id: int) -> dict[str, Any]:
+    """Exact display-only attestation payload; producing it grants no authority."""
+    number = issue.get("number")
+    issue_id = issue.get("id")
+    node_id = issue.get("node_id")
+    closed_at = issue.get("closed_at")
+    if (
+        not _closed_bot_control(issue)
+        or issue.get("state_reason") != "completed"
+        or github_issue_trust.assess_principal(issue.get("closed_by"))
+            != github_issue_trust.PRINCIPAL_TRUSTED
+        or type(number) is not int or number <= 0
+        or type(issue_id) is not int or issue_id <= 0
+        or type(repository_id) is not int or repository_id <= 0
+        or not isinstance(node_id, str) or not node_id
+        or not isinstance(closed_at, str) or not closed_at
+    ):
+        raise ConfigError("Invalid retired Control identity or owner closure")
+    devflow_mcp_core.verify_observed_issue_identity(issue, DEFAULT_REPOSITORY, number)
+    sections = parse_sections(str(issue.get("body") or ""), reject_duplicates=set(FIELD_MAP))
+    repo = _repository_from_control(issue)
+    if (
+        not repo or issue.get("title") != f"[REPO] {repo.split('/', 1)[1]}"
+        or sections.get("Work Status") != "DONE"
+        or sections.get("Repository State") != "DEPRECATED"
+    ):
+        raise ConfigError("Retirement projection requires exact terminal Control")
+    provenance = devflow_mcp_core.parse_control_provenance(str(issue.get("body") or ""))
+    request_ref = provenance["request_ref"]
+    m = re.fullmatch(re.escape(DEFAULT_REPOSITORY) + r"#([1-9][0-9]*)", request_ref)
+    if (
+        not m or provenance["repository"] != repo
+        or provenance["request_url"] != f"https://github.com/{DEFAULT_REPOSITORY}/issues/{m.group(1)}"
+    ):
+        raise ConfigError("Invalid retired Control bootstrap binding")
+    fields = desired_project_fields(issue)
+    if (not re.fullmatch(r"[0-9a-fA-F]{40}", fields.get("Audit SHA", ""))
+            or not fields.get("Next Action")):
+        raise ConfigError("Retired Control must preserve its audit and terminal action")
+    digest = hashlib.sha256(json.dumps(
+        fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    return {
+        "schema": "devflow-retired-project-projection.v1",
+        "repository": repo, "repository_id": repository_id,
+        "control_number": number, "control_id": issue_id, "control_node_id": node_id,
+        "closed_at": closed_at, "request_ref": request_ref, "projection_sha256": digest,
+    }
+
+
+def _trusted_retired_projection(issue: dict[str, Any], service: Any) -> bool:
+    """Owner-attested historical projection, NEVER canonical active Control trust."""
+    try:
+        number = issue.get("number")
+        if type(number) is not int or number <= 0 or not _closed_bot_control(issue):
+            return False
+        reader = service.reader
+        live = reader.get_issue(DEFAULT_REPOSITORY, number)
+        if any(live.get(k) != issue.get(k) for k in (
+            "id", "node_id", "number", "title", "state", "state_reason", "closed_at"
+        )) or not _closed_bot_control(live) or desired_project_fields(live) != desired_project_fields(issue):
+            return False
+        # The comment's authenticated owner identity binds the exact terminal
+        # projection and old repository ID. Missing source metadata is not trust.
+        receipts = []
+        for comment in reader.list_issue_comments(DEFAULT_REPOSITORY, number):
+            if (
+                not github_issue_trust.is_trusted_issue_author(comment)
+                or comment.get("issue_url") != f"https://api.github.com/repos/{DEFAULT_REPOSITORY}/issues/{number}"
+            ):
+                continue
+            receipt = marker_json.parse_json_object_block(
+                str(comment.get("body") or ""), RETIRED_RECEIPT_BEGIN,
+                RETIRED_RECEIPT_END, label="retired Project projection receipt",
+            )
+            if receipt is None:
+                continue
+            # GitHub REST exposes the original author, not the last editor.
+            # Do not treat a modified owner comment as a new owner attestation.
+            created = comment.get("created_at")
+            if not isinstance(created, str) or not created or comment.get("updated_at") != created:
+                continue
+            if any(type(receipt.get(k)) is not int for k in (
+                "repository_id", "control_number", "control_id"
+            )):
+                return False
+            expected = retired_projection_receipt(live, receipt["repository_id"])
+            if receipt == expected:
+                receipts.append(receipt)
+        if len(receipts) != 1:
+            return False
+        expected = receipts[0]
+        repo_id = expected["repository_id"]
+        repo = expected["repository"]
+        request_number = int(expected["request_ref"].split("#", 1)[1])
+        request = reader.get_issue(DEFAULT_REPOSITORY, request_number)
+        if (
+            request.get("state") != "closed" or request.get("state_reason") != "completed"
+            or not github_issue_trust.is_trusted_issue_author(request)
+            or request.get("title") != f"[REPO CREATE] {repo.split('/', 1)[1]}"
+        ):
+            return False
+        normalized = devflow_mcp_core.normalize_request(
+            devflow_mcp_core.parse_request_body(str(request.get("body") or "")),
+            request["title"],
+        )
+        if (
+            not normalized.devflow_managed or not normalized.create_control
+            or normalized.repository.full_name != repo
+            or not service.has_bootstrap_completion_binding(
+                request_number, repo, live["html_url"]
+            )
+        ):
+            return False
+        # Even with the owner deletion receipt, a visible same-name or old-ID
+        # repository (including recreation/rename) denies this path. 404 alone
+        # cannot distinguish absence from restricted visibility.
+        return reader.repository_identity_unavailable(repo, repo_id)
+    except (SyncError, devflow_mcp_core.DevflowMCPError, devflow_mcp_core.BootstrapError,
+            marker_json.MarkerJSONError, AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def is_trusted_sync_issue(
     issue: dict[str, Any],
     *,
@@ -427,6 +575,8 @@ def is_trusted_sync_issue(
     repository = _repository_from_control(issue)
     if repository is None or control_trust_service is None:
         return False
+    if _closed_bot_control(issue):
+        return _retired_control_candidate(issue) and _trusted_retired_projection(issue, control_trust_service)
     try:
         canonical = control_trust_service.get_repository_control(repository)
         candidate_number = int(issue.get("number") or 0)
@@ -452,15 +602,13 @@ def select_target_issue(
     control_trust_service: Any | None = None,
 ) -> list[dict[str, Any]]:
     issue = rest.get_issue(issue_number)
-    return (
-        []
-        if is_health_issue(issue)
-        or not is_trusted_sync_issue(
-            issue,
-            control_trust_service=control_trust_service,
-        )
-        else [issue]
-    )
+    if is_health_issue(issue):
+        return []
+    if not is_trusted_sync_issue(issue, control_trust_service=control_trust_service):
+        if _retired_control_candidate(issue):
+            raise ConfigError("Retired Control projection evidence is not verified")
+        return []
+    return [issue]
 
 
 def _redact(text: str, secrets: Iterable[str]) -> str:
@@ -661,13 +809,23 @@ def _graphql_retry_safe(document: str) -> bool:
     )
 
 
+def _validated_api_url(url: str) -> str:
+    try:
+        return require_github_api_url(url)
+    except ValueError:
+        raise APIError("GitHub API destination rejected") from None
+
+
 def _default_graphql_transport(url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    req = urllib.request.Request(_validated_api_url(url), data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_no_redirect(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            raise APIError(f"GitHub GraphQL HTTP {exc.code}: redirect rejected") from None
         body = exc.read().decode("utf-8", errors="replace")
         error_type = TransientAPIError if exc.code in {502, 503, 504} else APIError
         raise error_type(f"GitHub GraphQL HTTP {exc.code}: {body[:500]}") from None
@@ -680,12 +838,15 @@ def _default_graphql_transport(url: str, headers: dict[str, str], payload: dict[
 
 def _default_rest_transport(method: str, url: str, headers: dict[str, str], payload: dict[str, Any] | None) -> Any:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req = urllib.request.Request(_validated_api_url(url), data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_no_redirect(req, timeout=30) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            raise APIError(f"GitHub REST HTTP {exc.code}: redirect rejected") from None
         body = exc.read().decode("utf-8", errors="replace")
         raise APIError(f"GitHub REST HTTP {exc.code}: {body[:500]}") from None
     except urllib.error.URLError as exc:
@@ -1107,19 +1268,24 @@ def select_canonical_issues(
     for issue in issues:
         if is_health_issue(issue):
             continue
+        node_id = issue.get("node_id") or issue.get("id")
+        state = str(issue.get("state") or "").lower()
+        if state != "open" and not (node_id and node_id in tracked_items):
+            continue
         if not is_trusted_sync_issue(
             issue,
             control_trust_service=control_trust_service,
         ):
+            if _retired_control_candidate(issue):
+                raise ConfigError(
+                    f"Tracked closed bot Control #{issue.get('number')} has no verified retirement projection"
+                )
             continue
-        node_id = issue.get("node_id") or issue.get("id")
-        state = str(issue.get("state") or "").lower()
-        if state == "open" or (node_id and node_id in tracked_items):
-            desired = desired_project_fields(issue)
-            managed = desired.get("Managed Repository", "")
-            if any(managed == name or managed.endswith("/" + name) for name in EXCLUDED_REPOSITORIES):
-                continue
-            selected.append(issue)
+        desired = desired_project_fields(issue)
+        managed = desired.get("Managed Repository", "")
+        if any(managed == name or managed.endswith("/" + name) for name in EXCLUDED_REPOSITORIES):
+            continue
+        selected.append(issue)
     selected.sort(key=lambda issue: int(issue.get("number") or 0))
     return selected
 
@@ -1140,6 +1306,11 @@ def sync_one_issue(
     item = snapshot.items_by_content_id.get(content_id)
     membership = compare_membership(item is not None, mode)
     mutations = 0
+    if _retired_control_candidate(issue):
+        if item is None:
+            raise ConfigError("Retired Control must already be tracked; no Project item is created")
+        if item.content_id != content_id or item.number != issue.get("number") or item.repository != DEFAULT_REPOSITORY:
+            raise ConfigError("Retired Control Project item identity mismatch")
     if item is None and should_add_missing_item(False, mode):
         item_id = gql.add_item(snapshot.id, content_id)
         item = ProjectItem(item_id, content_id, issue.get("number"), None, {})
@@ -1254,7 +1425,13 @@ def process_issues(
     for issue in issues:
         try:
             extra_fields: dict[str, str] = {}
-            freshness = derive_audit_freshness(issue, freshness_resolver)
+            # Selected closed bot Controls have passed the display-only
+            # retirement receipt gate. Never resolve a historical SHA against
+            # a later repository with the same name.
+            freshness = (
+                "UNKNOWN" if _retired_control_candidate(issue)
+                else derive_audit_freshness(issue, freshness_resolver)
+            )
             if freshness is not None:
                 extra_fields["Audit Freshness"] = freshness
             result = sync_one_issue(issue, snapshot, gql, mode, extra_fields=extra_fields)

@@ -110,6 +110,95 @@ class ContractPropertyTests(unittest.TestCase):
         self.assertEqual("kinoko34077/execution-coordinator#80", result["task_ref"])
         self.assertIsInstance(result["task_ref"], str)
 
+    def test_exact_implementation_target_ignores_broad_rank(self):
+        data = example("02-two-fresh-candidates-rank-order")
+        request = dict(data["request"], target_task_ref="kinoko34077/execution-coordinator#81")
+        result = cwb.classify(request, data["evidence"])
+        cwb.validate_result(result)
+        self.assertEqual(("CLAIM_AND_WORK", request["target_task_ref"], "implementer"),
+                         (result["disposition"], result["task_ref"], result["role"]))
+        self.assertEqual("sha256:" + "b" * 64, result["claim_candidate_fingerprint"])
+        self.assertEqual(data["expected"], cwb.classify(data["request"], data["evidence"]))
+
+    def test_exact_target_never_falls_back_to_other_candidates(self):
+        data = example("02-two-fresh-candidates-rank-order")
+        target = "kinoko34077/execution-coordinator#81"
+        request = dict(data["request"], target_task_ref=target)
+        for field, value, disposition in (
+            ("digest_fresh", False, "NO_ELIGIBLE_WORK"),
+            ("human_gate", True, "NEEDS_HUMAN"),
+            ("external_blocker", True, "WAIT_EXTERNAL"),
+            ("dependency_ready", False, "NO_ELIGIBLE_WORK"),
+            ("claimability", "BLOCKED_LIVE", "NO_ELIGIBLE_WORK"),
+            ("published_by_this_attempt", True, "NO_ELIGIBLE_WORK"),
+            ("required_capabilities", ["rust"], "NO_ELIGIBLE_WORK"),
+            ("required_environment", ["windows"], "NO_ELIGIBLE_WORK"),
+        ):
+            with self.subTest(field=field):
+                evidence = copy.deepcopy(data["evidence"])
+                evidence["frontier"]["candidates"][0][field] = value
+                result = cwb.classify(request, evidence)
+                cwb.validate_result(result)
+                self.assertEqual(disposition, result["disposition"])
+                self.assertFalse(result["claim_required"])
+                self.assertIsNone(result["task_ref"])
+        result = cwb.classify(dict(request, target_task_ref=target.replace("#81", "#99")),
+                              data["evidence"])
+        self.assertEqual("NO_CANDIDATES_PUBLISHED", result["reason_code"])
+        self.assertFalse(result["claim_required"])
+        result = cwb.classify(dict(request, accepted_work_classes=["formal-review"]), data["evidence"])
+        self.assertFalse(result["claim_required"])
+
+    def test_exact_target_rejects_bad_scope_and_duplicate_evidence(self):
+        data = example("02-two-fresh-candidates-rank-order")
+        target = "kinoko34077/execution-coordinator#81"
+        for changes in ({"target_task_ref": None}, {"target_task_ref": "bad"},
+                        {"target_task_ref": "kinoko34077/other#81"},
+                        {"target_task_ref": target, "target_repository": None}):
+            with self.subTest(changes=changes):
+                result = cwb.classify(dict(data["request"], **changes), data["evidence"])
+                self.assertEqual("REQUEST_INVALID", result["reason_code"])
+                self.assertFalse(result["claim_required"])
+        evidence = copy.deepcopy(data["evidence"])
+        evidence["frontier"]["candidates"].append(copy.deepcopy(evidence["frontier"]["candidates"][0]))
+        result = cwb.classify(dict(data["request"], target_task_ref=target), evidence)
+        self.assertEqual("EVIDENCE_INVALID", result["reason_code"])
+        self.assertFalse(result["claim_required"])
+
+    def test_exact_target_does_not_substitute_role_or_action(self):
+        data = example("02-two-fresh-candidates-rank-order")
+        request = dict(data["request"], target_task_ref="kinoko34077/execution-coordinator#81")
+        for role, action in (("reviewer", "REVIEW"), ("recovery", "RECOVER"),
+                             ("implementer", "OTHER")):
+            with self.subTest(role=role, action=action):
+                evidence = copy.deepcopy(data["evidence"])
+                evidence["frontier"]["candidates"][0].update(role=role, action=action)
+                result = cwb.classify(request, evidence)
+                cwb.validate_result(result)
+                self.assertEqual("NO_CANDIDATES_PUBLISHED", result["reason_code"])
+                self.assertFalse(result["claim_required"])
+                self.assertIsNone(result["task_ref"])
+
+    def test_exact_target_preserves_control_and_frontier_gates(self):
+        data = example("02-two-fresh-candidates-rank-order")
+        request = dict(data["request"], target_task_ref="kinoko34077/execution-coordinator#81")
+        for field, value, reason in (("human_gate", True, "HUMAN_GATE"),
+                                     ("external_blocker", True, "EXTERNAL_BLOCKER"),
+                                     ("trusted", False, "CONTROL_UNTRUSTED")):
+            evidence = copy.deepcopy(data["evidence"])
+            evidence["controls"][0][field] = value
+            result = cwb.classify(request, evidence)
+            self.assertEqual(reason, result["reason_code"])
+            self.assertFalse(result["claim_required"])
+        evidence = copy.deepcopy(data["evidence"])
+        evidence["frontier"]["complete"] = False
+        result = cwb.classify(request, evidence)
+        self.assertEqual("FRONTIER_UNAVAILABLE", result["reason_code"])
+        self.assertFalse(result["claim_required"])
+        result = cwb.classify(dict(request, tool_surfaces=[]), data["evidence"])
+        self.assertEqual("PROVIDER_SURFACE_MISSING", result["reason_code"])
+        self.assertFalse(result["claim_required"])
+
     def test_same_publication_attempt_is_omitted_but_fresh_attempt_can_consume(self):
         from tools import maintenance_supply as ms
 
@@ -369,6 +458,7 @@ class SchemaConsistencyTests(unittest.TestCase):
         schema = self.schema("request")
         self.assertEqual(sorted(cwb.REQUEST_FIELDS), sorted(schema["required"]))
         self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["properties"]) - set(schema["required"]), cwb.REQUEST_OPTIONAL_FIELDS)
         self.assertEqual(cwb.REQUEST_SCHEMA, schema["properties"]["schema_version"]["const"])
         self.assertEqual(list(cwb.WORKER_SYSTEMS), schema["properties"]["worker_system"]["enum"])
 
