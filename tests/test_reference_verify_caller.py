@@ -118,6 +118,16 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
         self.assertIn('PYTHONDONTWRITEBYTECODE="1"', invocation)
         self.assertIn('str(base / "project/src/reference-cli.ps1"), str(consumer), "verification"', invocation)
 
+    def test_windows_native_environment_uses_fixed_executable_extensions(self):
+        env = {"PATH": r"C:\trusted", "GITHUB_SHA": "a"*40,
+               "GITHUB_REPOSITORY": "owner/repo", "RUNNER_OS": "Windows",
+               "PATHEXT": ".EXE;.UNTRUSTED", "GH_TOKEN": "secret"}
+        clean = native._clean_environment(env, Path("/temporary"))
+        self.assertEqual(clean["PATHEXT"], ".COM;.EXE;.BAT;.CMD")
+        self.assertNotIn("GH_TOKEN", clean)
+        self.assertNotIn("PATHEXT", native._clean_environment(
+            dict(env, RUNNER_OS="Linux"), Path("/temporary")))
+
     def test_native_engine_is_explicit_and_platform_bounded(self):
         self.assertEqual(native._engine_name("Linux", "pwsh"), "pwsh")
         self.assertEqual(native._engine_name("Windows", "pwsh"), "pwsh.exe")
@@ -201,6 +211,7 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
         self.assertIn('"--channel", "host-entry-v1"', script)
         self.assertIn('"--channel", "stable-v1"', script)
         self.assertIn("TemporaryDirectory", script)
+        self.assertIn('subprocess.run(argv, cwd=temp, env=environment, input=b""', script)
         for ref in re.findall(r"uses:\s*[^@\s]+@([^\s#]+)", action):
             self.assertRegex(ref, r"^[0-9a-f]{40}$")
 

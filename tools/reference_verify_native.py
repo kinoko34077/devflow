@@ -55,6 +55,10 @@ def _clean_environment(env: dict, temp: Path) -> dict:
     allowed = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR",
                "COMSPEC", "APPDATA", "LOCALAPPDATA")
     clean = {key: env[key] for key in allowed if env.get(key)}
+    if env.get("RUNNER_OS") == "Windows":
+        # PowerShell on Windows requires PATHEXT even for an absolute .exe
+        # invocation; do not inherit caller-selected executable extensions.
+        clean["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
     clean.update(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp), LANG="C.UTF-8",
                  CI="true", GITHUB_ACTIONS="true",
                  GITHUB_SHA=env["GITHUB_SHA"], GITHUB_REPOSITORY=env["GITHUB_REPOSITORY"])
@@ -100,7 +104,10 @@ def run_native_verify(env: dict) -> None:
                     "-c", "http.sslVerify=true", "-c", "core.autocrlf=false"]
 
         def run(argv, *, environment=clean, capture=True):
-            return subprocess.run(argv, cwd=host, env=environment, stdin=subprocess.DEVNULL,
+            # Keep the subprocess working directory outside the disposable host
+            # so Windows descendants cannot retain its cwd during cleanup.
+            # Explicit empty input provides EOF without inheriting caller stdin.
+            return subprocess.run(argv, cwd=temp, env=environment, input=b"",
                                   capture_output=capture, check=True).stdout
 
         def git_run(*args):
