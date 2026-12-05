@@ -46,6 +46,22 @@ with tempfile.TemporaryDirectory(prefix="knt-diag-", dir=Path(os.environ["RUNNER
         }
         throw "Trusted host resolution failed"
     }'''
+            before = '        $response = @(& $python @nativeArgs 2>$null)'
+            assert contents.count(before) == 1
+            contents = contents.replace(before, r'''        $Error.Clear()
+        $response = @(& $python @nativeArgs 2>$null)
+        if ($Error.Count -gt 0) {
+            $err = $Error[0]
+            Write-Host ("DIAG_NATIVE_TYPE=" + $err.Exception.GetType().Name)
+            if ($err.FullyQualifiedErrorId -cmatch '^[A-Za-z0-9_.+,]{1,160}$') { Write-Host ("DIAG_NATIVE_ID=" + $err.FullyQualifiedErrorId) }
+            if ($err.Exception.InnerException) {
+                Write-Host ("DIAG_INNER=" + $err.Exception.InnerException.GetType().Name)
+                if ($err.Exception.InnerException -is [ComponentModel.Win32Exception]) { Write-Host ("DIAG_WIN32=" + $err.Exception.InnerException.NativeErrorCode) }
+            }
+            foreach ($word in @("handle is invalid","Access is denied","cannot find","not recognized","redirect","standard input","working directory","not supported","incorrect function","parameter is incorrect")) {
+                if ($err.Exception.Message -like ("*" + $word + "*")) { Write-Host ("DIAG_NATIVE_CATEGORY=" + $word) }
+            }
+        }''')
             profile.write_text(contents.replace(guard, diagnostic_guard), encoding="utf-8")
             script = cli.read_text(encoding="utf-8")
             marker = "catch {\n    # Resolver errors"
