@@ -220,3 +220,34 @@ class EntryTests(unittest.TestCase):
             with self.assertRaisesRegex(JobError,"AUTORUNNER_BUSY"):
                 register_request(p,root/"policy.json",root,root,root,expected_base=BASE)
             self.assertFalse((root/"jobs.json").exists())
+
+    @unittest.skipUnless(os.name == "posix" and Path("/usr/bin/systemd-run").is_file(),
+                         "Linux systemd local job")
+    def test_runner_generated_state_private_under_normal_umask(self):
+        from tools import local_autorunner
+        p = policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid", return_value=1000
+        ), patch("tools.ci_local_pr_job.observe_snapshot",
+                 return_value=Snapshot(HEAD, BASE)) as observe:
+            root=Path(td).resolve()
+            registry=root/"jobs.json"
+            state=root/"state.json"
+            old_umask=os.umask(0o022)
+            try:
+                local_autorunner.save(registry, {"schema_version":1,"jobs":[]})
+                args=(p,root/"policy.json",root,root,root)
+                self.assertEqual(register_request(*args,expected_base=BASE),"REQUEST_REGISTERED")
+                jobs=local_autorunner.jobs_from(registry)
+                def execute(job):
+                    self.assertEqual(state.stat().st_mode & 0o777,0o600)
+                    self.assertEqual(json.loads(state.read_text())[job["id"]]["status"],"RUNNING")
+                    return 0
+                self.assertEqual(local_autorunner.dispatch(jobs,root,run=execute),0)
+                self.assertEqual(state.stat().st_mode & 0o777,0o600)
+                self.assertEqual(register_request(*args,expected_base=BASE),"ALREADY_REGISTERED")
+                observe.return_value=Snapshot(HEAD, OLD)
+                self.assertEqual(register_request(*args,expected_base=OLD),"REQUEST_REGISTERED")
+                self.assertEqual(len(local_autorunner.jobs_from(registry)),2)
+            finally:
+                os.umask(old_umask)

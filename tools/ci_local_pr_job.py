@@ -403,25 +403,9 @@ def register_request(policy: Policy, policy_path: Path, work_root: Path,
         if identity in state or os.path.lexists(receipt):
             raise JobError("REQUEST_ALREADY_RESERVED")
         registry["jobs"].append(job)
-        # Atomic publication inside the existing runner lock. A protected
-        # operator owns the directory. Keep private argv/policy paths private.
-        fd, name = tempfile.mkstemp(prefix=".jobs-", dir=state_dir)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(registry, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            local_autorunner.jobs_from(Path(name))
-            os.replace(name, registry_path)
-            dirfd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(dirfd)
-            finally:
-                os.close(dirfd)
-        finally:
-            if os.path.lexists(name):
-                os.unlink(name)
+        # Use the same private durable writer as execution reservations.
+        local_autorunner.save(registry_path, registry,
+                              validate=local_autorunner.jobs_from)
         return "REQUEST_REGISTERED"
     finally:
         lock.close()
