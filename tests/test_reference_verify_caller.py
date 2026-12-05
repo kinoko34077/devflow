@@ -103,12 +103,13 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
                "GITHUB_SHA": "a"*40, "GITHUB_REPOSITORY": "owner/repo",
                "GH_TOKEN": "secret", "GITHUB_TOKEN": "secret",
                "DEVFLOW_GITHUB_TOKEN": "secret", "PYTHONPATH": "/candidate",
-               "GIT_CONFIG_COUNT": "1"}
+               "GIT_CONFIG_COUNT": "1", "SYSTEMROOT": r"C:\Windows"}
         clean = native._clean_environment(env, Path("/temporary"))
         for key in ("GH_TOKEN", "GITHUB_TOKEN", "DEVFLOW_GITHUB_TOKEN",
                     "PYTHONPATH", "GIT_CONFIG_COUNT"):
             self.assertNotIn(key, clean)
         self.assertEqual(clean["PATH"], "/trusted/bin")
+        self.assertEqual(clean["SYSTEMROOT"], r"C:\Windows")
         script = (ROOT / "tools/reference_verify_native.py").read_text()
         prefix, invocation = script.split('if not (staged / "devflow_mapped_read/__init__.py").is_file():')
         self.assertIn("tools/reference_host_policy.py", prefix)

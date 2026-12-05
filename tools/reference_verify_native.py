@@ -52,7 +52,7 @@ def _host_executable(name: str, path: str, excluded: tuple[Path, ...]) -> Path:
 def _clean_environment(env: dict, temp: Path) -> dict:
     # Retain only runner OS/runtime necessities; never forward tokens,
     # caller PYTHONPATH, Git configuration or arbitrary action inputs.
-    allowed = ("PATH", "HOME", "USERPROFILE", "SystemRoot", "WINDIR",
+    allowed = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR",
                "COMSPEC", "APPDATA", "LOCALAPPDATA")
     clean = {key: env[key] for key in allowed if env.get(key)}
     clean.update(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp), LANG="C.UTF-8",
