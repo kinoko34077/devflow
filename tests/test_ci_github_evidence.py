@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from tools.ci_github_evidence import (
     ExecutionInputs, ExecutionMeasurementError, FixedSourceRequirement, TrustedExecutionReceipt,
+    TrustedLocalExecutionReceipt, assess_local_execution_verification,
     measure_execution_input_files,
     read_execution_verification, read_fixed_source_verification,
     read_pr_verification, read_run_verification,
@@ -425,6 +426,57 @@ class ExecutionEvidenceTests(unittest.TestCase):
         self.f.jobs["jobs"][0].update(status="completed", conclusion="success")
         self.f.run.update(status="completed", conclusion="failure")
         self.assertEqual(self.read()["decision"]["action"], "RUN")
+
+
+class LocalExecutionEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026,12,5,tzinfo=timezone.utc)
+        self.inputs = ExecutionInputs(TREE, *("a"*64,"b"*64,"c"*64,"d"*64))
+        self.receipt = TrustedLocalExecutionReceipt(
+            REPO,1234,7,"fixed-local-python",HEAD,BASE,self.inputs,
+            "success","protected-local:attempt-1",self.now+timedelta(hours=1),
+        )
+
+    def assess(self, receipt, **changes):
+        args = dict(repository=REPO,repository_id=1234,pr_number=7,
+                    guarantee="fixed-local-python",required=self.inputs,
+                    receipt=receipt,now=self.now)
+        args.update(changes)
+        return assess_local_execution_verification(**args)
+
+    def test_same_complete_inputs_reuse_candidate_not_native_authority(self):
+        result=self.assess(self.receipt)
+        self.assertEqual(result["decision"]["action"],"REUSE_CANDIDATE")
+        self.assertEqual(result["tested_tree"],TREE)
+        self.assertFalse(result["native_ci"])
+        self.assertFalse(result["can_authorize_merge"])
+        self.assertTrue(result["requires_source_revalidation"])
+        # A different historical commit identifier alone is not the identity
+        # of a guarantee when the protected current inputs remain equal.
+        self.assertEqual(self.assess(replace(self.receipt,head_sha=MERGE))["decision"]["action"],
+                         "REUSE_CANDIDATE")
+
+    def test_missing_raw_or_wrong_scope_holds(self):
+        for receipt in (None, {"trusted_collector":True,"measurement":{"all_steps_success":True}},
+                        replace(self.receipt,repository_id=1235),
+                        replace(self.receipt,pr_number=8),
+                        replace(self.receipt,guarantee="different"),
+                        replace(self.receipt,head_sha="main"),
+                        replace(self.receipt,outcome="skipped")):
+            with self.subTest(receipt=receipt):
+                result=self.assess(receipt)
+                self.assertEqual(result["decision"]["action"],"HOLD")
+                self.assertFalse(result["can_authorize_merge"])
+
+    def test_each_relevant_input_change_failure_expiry_needs_verification(self):
+        for field in ("tree_sha","recipe_sha256","environment_sha256",
+                      "dependencies_sha256","policy_sha256"):
+            length=40 if field=="tree_sha" else 64
+            changed=replace(self.inputs,**{field:"f"*length})
+            self.assertEqual(self.assess(self.receipt,required=changed)["decision"]["action"],"RUN")
+        for receipt in (replace(self.receipt,outcome="failure"),
+                        replace(self.receipt,valid_until=self.now)):
+            self.assertEqual(self.assess(receipt)["decision"]["action"],"RUN")
 
 
 class FixedSourceEvidenceTests(unittest.TestCase):

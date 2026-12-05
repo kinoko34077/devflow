@@ -470,6 +470,86 @@ def read_execution_verification(
 
 
 @dataclass(frozen=True)
+class TrustedLocalExecutionReceipt:
+    """Internal evidence from an independently authenticated protected collector.
+
+    Construct only after verifying the actual local execution, immutable policy,
+    source tree, full input measurement and receipt provenance. A Python type,
+    a host filename or a candidate-written JSON record does not authenticate it.
+    LocalVerification/local-ci-measurement.v2 are not this trusted type.
+    """
+    repository: str
+    repository_id: int
+    pr_number: int
+    guarantee: str
+    head_sha: str
+    base_sha: str
+    inputs: ExecutionInputs
+    outcome: str
+    source_ref: str
+    valid_until: datetime | None
+
+
+def assess_local_execution_verification(
+    repository: str, repository_id: int, pr_number: int, guarantee: str,
+    required: ExecutionInputs, receipt: TrustedLocalExecutionReceipt | None,
+    *, now: datetime,
+) -> dict:
+    """Compare authenticated local evidence without fabricating a native run.
+
+    The protected caller establishes the current required inputs and approval
+    scope, authenticates the local collector and resolves the current attempt.
+    The receipt's head/base are provenance, not a substitute for actual tree
+    identity or the complete input comparison. Never expose this as a raw
+    receipt-ingestion API. Native required checks, formal Review, merge and
+    policy admission remain separate, even if the comparator suggests reuse.
+    """
+    def unknown(reason: str) -> dict:
+        return {
+            "status": "UNKNOWN", "reason": reason, "tested_tree": None,
+            "decision": {"action": "HOLD", "reason": reason, "evidence_refs": ()},
+            "native_ci": False, "can_authorize_merge": False,
+            "requires_source_revalidation": True,
+        }
+
+    try:
+        repository = normalize_repository(repository)
+    except DevflowMCPError:
+        return unknown("EXECUTION_REQUIREMENT_UNKNOWN")
+    if (not _id(repository_id) or not _id(pr_number) or not _text(guarantee)
+            or type(required) is not ExecutionInputs or not required.valid()
+            or not isinstance(now, datetime) or now.utcoffset() is None):
+        return unknown("EXECUTION_REQUIREMENT_UNKNOWN")
+    if receipt is None:
+        return unknown("TRUSTED_LOCAL_RECEIPT_UNAVAILABLE")
+    if (type(receipt) is not TrustedLocalExecutionReceipt
+            or receipt.repository != repository or receipt.repository_id != repository_id
+            or not _id(receipt.repository_id) or not _id(receipt.pr_number)
+            or receipt.pr_number != pr_number or receipt.guarantee != guarantee
+            or not _sha(receipt.head_sha) or not _sha(receipt.base_sha)
+            or type(receipt.inputs) is not ExecutionInputs or not receipt.inputs.valid()
+            or receipt.outcome not in ("success", "failure")
+            or not _text(receipt.source_ref)
+            or (receipt.valid_until is not None and (
+                not isinstance(receipt.valid_until, datetime)
+                or receipt.valid_until.utcoffset() is None))):
+        return unknown("LOCAL_EXECUTION_RECEIPT_INVALID")
+    required_identity = Requirement(repository, guarantee, asdict(required))
+    observed_identity = Requirement(repository, guarantee, asdict(receipt.inputs))
+    decision = assess_verification(required_identity, (
+        Observation(observed_identity, receipt.outcome, receipt.source_ref,
+                    receipt.valid_until),
+    ), now=now)
+    return {
+        "status": "OBSERVED", "tested_tree": receipt.inputs.tree_sha,
+        "head_sha": receipt.head_sha, "base_sha": receipt.base_sha,
+        "receipt_source_ref": receipt.source_ref, "decision": asdict(decision),
+        "native_ci": False, "can_authorize_merge": False,
+        "requires_source_revalidation": True,
+    }
+
+
+@dataclass(frozen=True)
 class FixedSourceRequirement:
     """Explicit pin selected by the trusted policy owner, not a client request."""
     repository: str
