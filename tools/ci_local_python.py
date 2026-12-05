@@ -78,14 +78,20 @@ def verify_materialized_tree(git_repository: Path, source: Path, tree_sha: str,
     """
     git_repository, source = _directory(git_repository), _directory(source)
     if (not _separate(git_repository, source)
-            or not _SHA.fullmatch(tree_sha) or not _SHA.fullmatch(workflow_blob)):
+            or not isinstance(tree_sha, str) or not _SHA.fullmatch(tree_sha)
+            or not isinstance(workflow_blob, str) or not _SHA.fullmatch(workflow_blob)):
         raise LocalVerificationError("INVALID_SOURCE_IDENTITY")
-    proc = subprocess.run(
-        ["/usr/bin/git", "-C", str(git_repository), "ls-tree", "-rz", tree_sha],
-        env={"PATH": "/usr/bin", "GIT_CONFIG_NOSYSTEM": "1",
-             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"},
-        capture_output=True, timeout=60, check=False,
-    )
+    git = ["/usr/bin/git", "-C", str(git_repository)]
+    env = {"PATH": "/usr/bin", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+    # ls-tree accepts a commit as well as a tree. Do not mislabel a commit
+    # SHA as the independently measured tested-tree identity.
+    kind = subprocess.run(git + ["cat-file", "-t", tree_sha], env=env,
+                          capture_output=True, timeout=60, check=False)
+    if kind.returncode or kind.stdout != b"tree\n":
+        raise LocalVerificationError("TREE_IDENTITY_UNVERIFIED")
+    proc = subprocess.run(git + ["ls-tree", "-rz", tree_sha], env=env,
+                          capture_output=True, timeout=60, check=False)
     if proc.returncode:
         raise LocalVerificationError("TREE_UNAVAILABLE")
     expected = {}
@@ -102,11 +108,14 @@ def verify_materialized_tree(git_repository: Path, source: Path, tree_sha: str,
         expected[relative] = (mode, digest)
     if expected.get(Path(_WORKFLOW), (None, None))[1] != workflow_blob.encode("ascii"):
         raise LocalVerificationError("WORKFLOW_BLOB_MISMATCH")
+    expected_dirs = {parent for relative in expected for parent in relative.parents
+                     if parent != Path(".")}
     observed = set()
     for folder, dirs, files in os.walk(source, followlinks=False):
         for directory in dirs:
-            if (Path(folder) / directory).is_symlink():
-                raise LocalVerificationError("UNSUPPORTED_MATERIALIZED_ENTRY")
+            path = Path(folder) / directory
+            if path.is_symlink() or path.relative_to(source) not in expected_dirs:
+                raise LocalVerificationError("UNEXPECTED_MATERIALIZED_DIRECTORY")
         for name in files:
             path = Path(folder) / name
             relative = path.relative_to(source)
@@ -185,11 +194,11 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
     Linux bwrap and per-process limits are not a complete host security proof.
     """
     if (type(recipe) is not PythonVerifyRecipe
-            or not _SHA.fullmatch(recipe.workflow_blob)
-            or not _MODULE.fullmatch(recipe.cli_module)
+            or not isinstance(recipe.workflow_blob, str) or not _SHA.fullmatch(recipe.workflow_blob)
+            or not isinstance(recipe.cli_module, str) or not _MODULE.fullmatch(recipe.cli_module)
             or type(recipe.versions) is not tuple or not 1 <= len(recipe.versions) <= 3
+            or not all(isinstance(v, str) and _VERSION.fullmatch(v) for v in recipe.versions)
             or len(set(recipe.versions)) != len(recipe.versions)
-            or not all(_VERSION.fullmatch(v) for v in recipe.versions)
             or type(recipe.timeout_seconds) is not int
             or not 1 <= recipe.timeout_seconds <= 180
             or type(runtimes) is not dict or set(runtimes) != set(recipe.versions)):
