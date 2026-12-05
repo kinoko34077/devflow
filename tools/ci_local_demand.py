@@ -13,7 +13,6 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 
 from tools import ci_local_pr_job as job
@@ -22,7 +21,6 @@ from tools.ci_github_evidence import (
     ExecutionInputs, TrustedLocalExecutionReceipt, assess_local_execution_verification,
 )
 from tools.ci_local_python import snapshot_host_profile, verify_materialized_tree
-from tools.private_ci_billing_mcp_read import get_configured_billing_observation
 from tools.safe_dispatch_contract import parse_json_object
 
 _GUARANTEE = "fixed-local-stdlib-git.v1"
@@ -156,71 +154,15 @@ def current_inputs(policy: job.Policy, work_root: Path):
     return before,inputs
 
 
-def _native_read(policy: job.Policy, suffix: str) -> dict:
-    """Read-only native status, with fixed suffixes built below, not request URLs."""
-    proc=subprocess.run(
-        ["/usr/bin/gh","api","--hostname","github.com","--method","GET",
-         "-H","Accept: application/vnd.github+json",f"repos/{policy.repository}/{suffix}"],
-        env=job._host_env(),stdin=subprocess.DEVNULL,capture_output=True,
-        timeout=30,check=False)
-    if proc.returncode or len(proc.stdout)>job._MAX_JSON:
-        raise job.JobError("NATIVE_CI_STATUS_UNAVAILABLE")
-    return parse_json_object(proc.stdout.decode("utf-8"),max_bytes=job._MAX_JSON)
-
-
-def native_route_inactive(policy: job.Policy) -> bool:
-    """Do not start fallback over an active/successful or started native test.
-
-    Current billing UI is a separate prerequisite. Historical launch state
-    alone is not proof that the billing block is still in force.
-    """
-    suffix=f"actions/workflows/verify.yml/runs?head_sha={policy.head}&event=pull_request&per_page=100"
-    try:
-        packet=_native_read(policy,suffix)
-        runs=packet.get("workflow_runs")
-        if (type(runs) is not list or not runs
-                or type(packet.get("total_count")) is not int or packet["total_count"]!=len(runs)):
-            return False
-        if any(type(r) is not dict or r.get("head_sha")!=policy.head
-               or r.get("event")!="pull_request" or r.get("path")!=".github/workflows/verify.yml"
-               or not job._repo_matches(r.get("repository"),policy)
-               or not job._positive(r.get("id")) or not job._positive(r.get("run_number"))
-               or not job._positive(r.get("run_attempt"))
-               or r.get("status")!="completed"
-               for r in runs):
-            return False
-        latest=max(runs,key=lambda r:r["run_number"])
-        if latest.get("conclusion")!="failure":
-            return False
-        ident=latest["id"]
-        jobs=_native_read(policy,f"actions/runs/{ident}/jobs?filter=latest&per_page=100")
-        rows=jobs.get("jobs")
-        if (type(rows) is not list or not rows or type(jobs.get("total_count")) is not int
-                or jobs["total_count"]!=len(rows)):
-            return False
-        if any(type(r) is not dict or not job._positive(r.get("id"))
-               or r.get("run_id")!=ident or r.get("head_sha")!=policy.head
-               or r.get("run_attempt")!=latest["run_attempt"]
-               or r.get("status")!="completed" or r.get("conclusion") not in ("failure","cancelled")
-               or "runner_id" not in r or r["runner_id"] not in (None,0)
-               or "runner_name" not in r or r["runner_name"] not in (None,"")
-               or r.get("steps")!=[]
-               for r in rows) or not any(r["conclusion"]=="failure" for r in rows):
-            return False
-        # Re-list the current head after jobs to detect a recovery/new attempt.
-        return _native_read(policy,suffix)==packet
-    except (ValueError,TypeError,KeyError,OSError,RuntimeError,subprocess.SubprocessError):
-        return False
-
-
 def assess_and_register(policy,policy_path,work_root,state_dir,receipt_dir,
                         attempt,observed_sha256,*,enqueue=False,now=None):
     """Single approved caller invocation. No recurring observer or scheduler.
 
     Only a witnessed receipt and actual current input measurement enter the
     common comparator. For a RUN candidate, an explicit protected caller
-    must select the already approved local route and a fresh blocked billing
-    observation must exist. The UI observation itself never grants authority.
+    must select the already approved fixed local route. Current native work
+    must not be active, successful or have started tests. This is not automatic
+    account-wide fallback routing or a claim about the current billing quota.
     """
     now=datetime.now(timezone.utc) if now is None else now
     receipt=witnessed_receipt(policy,policy_path,state_dir,work_root,receipt_dir,
@@ -238,13 +180,11 @@ def assess_and_register(policy,policy_path,work_root,state_dir,receipt_dir,
         return result
     if not policy.private:
         return result | {"registration":"HOLD","registration_reason":"PRIVATE_FIXED_ROUTE_REQUIRED"}
-    observation=get_configured_billing_observation(now_utc=datetime.now(timezone.utc))
-    if observation.get("status")!="INCLUDED_COMPUTE_AT_OR_ABOVE_LIMIT_AND_BUDGET_BLOCKED":
-        return result | {"registration":"HOLD","registration_reason":"CURRENT_FALLBACK_ROUTE_UNPROVEN"}
-    if not native_route_inactive(policy):
+    if not job.native_route_inactive(policy):
         return result | {"registration":"HOLD","registration_reason":"NATIVE_ROUTE_ACTIVE_OR_UNKNOWN"}
     # Registration is explicit owner-host operation, not authorized by the
-    # comparator or the UI. The existing entry rechecks the current base.
+    # comparator. The existing entry rechecks the current base and, at actual
+    # execution, checks the full input identity and current native route.
     status=job.register_request(policy,policy_path,work_root,state_dir,receipt_dir,
                                 expected_base=snapshot.base,expected_inputs=required)
     return result | {"registration":status}
