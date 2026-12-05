@@ -28,9 +28,14 @@ class KaepPagesPublicationTests(unittest.TestCase):
         self.assertIn('kaep/index.json', w)
         self.assertIn('--public-json-out', w)
         self.assertIn('PUBLIC_KAEP_AGENT_INDEX_VALIDATED', w)
-        self.assertIn('test "$(find "$out" -type f | wc -l)" -eq 12', w)
+        self.assertIn('test "$(find "$out" -type f | wc -l)" -eq 16', w)
         for name in ("icon.svg", "kaep-icon.svg"):
             self.assertIn(f'cmp -- docs/mobile-actions/{name} "$out/{name}"', w)
+        for name in ("kaep/apple-touch-icon.png", "kaep/icon-192.png",
+                     "kaep/icon-512.png", "kaep/manifest.webmanifest"):
+            self.assertIn(name, w)
+            self.assertTrue((ROOT / "docs/mobile-actions" / name).is_file())
+            self.assertFalse((ROOT / "docs/mobile-actions" / name).is_symlink())
         self.assertIn("upload-pages-artifact@", w)
         self.assertIn("deploy-pages@", w)
         self.assertNotIn("gh-pages", w)

@@ -14,7 +14,8 @@ on:
 
 
 # The isolated artifact contains mobile/status files, approved icons and three raster derivatives,
-# plus only the public redacted KAEP candidate views: kaep/index.html, kaep/index.json.
+# plus only the public redacted KAEP candidate views: kaep/index.html, kaep/index.json,
+# and the four approved KAEP static icon/manifest assets.
 # Manual publication refresh is owner-only. No issue dispatch/write, secret,
 # recurring schedule, new credential, or liveness enrollment.
 permissions:
@@ -44,8 +45,8 @@ jobs:
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - name: Verify mobile-only source and tests
         run: |
-          python -m unittest tests.test_mobile_actions_control
-          for f in index.html control.js style.css manifest.webmanifest icon.svg kaep-icon.svg apple-touch-icon.png icon-192.png icon-512.png; do
+          python -m unittest tests.test_mobile_actions_control tests.test_kaep_issue_list_html tests.test_kaep_pages_publication
+          for f in index.html control.js style.css manifest.webmanifest icon.svg kaep-icon.svg apple-touch-icon.png icon-192.png icon-512.png kaep/apple-touch-icon.png kaep/icon-192.png kaep/icon-512.png kaep/manifest.webmanifest; do
             test -f "docs/mobile-actions/$f"
             test ! -L "docs/mobile-actions/$f"
           done
@@ -54,14 +55,14 @@ jobs:
         run: |
           set -euo pipefail
           out="${RUNNER_TEMP}/mobile-actions-public"
-          mkdir -p "$out"
-          for f in index.html control.js style.css manifest.webmanifest icon.svg kaep-icon.svg apple-touch-icon.png icon-192.png icon-512.png; do
+          mkdir -p "$out/kaep"
+          for f in index.html control.js style.css manifest.webmanifest icon.svg kaep-icon.svg apple-touch-icon.png icon-192.png icon-512.png kaep/apple-touch-icon.png kaep/icon-192.png kaep/icon-512.png kaep/manifest.webmanifest; do
             cp -- "docs/mobile-actions/$f" "$out/$f"
           done
-          test "$(find "$out" -type f | wc -l)" -eq 9
+          test "$(find "$out" -type f | wc -l)" -eq 13
           cmp -- docs/mobile-actions/icon.svg "$out/icon.svg"
           cmp -- docs/mobile-actions/kaep-icon.svg "$out/kaep-icon.svg"
-          for f in apple-touch-icon.png icon-192.png icon-512.png; do
+          for f in apple-touch-icon.png icon-192.png icon-512.png kaep/apple-touch-icon.png kaep/icon-192.png kaep/icon-512.png kaep/manifest.webmanifest; do
             cmp -- "docs/mobile-actions/$f" "$out/$f"
           done
           test "$(find "$out" -type l | wc -l)" -eq 0
@@ -78,7 +79,7 @@ jobs:
           assert report["source"] == "github-actions-build"
           assert "token" not in report and "body" not in report
           PY
-          test "$(find "$RUNNER_TEMP/mobile-actions-public" -type f | wc -l)" -eq 10
+          test "$(find "$RUNNER_TEMP/mobile-actions-public" -type f | wc -l)" -eq 14
           test "$(find "$RUNNER_TEMP/mobile-actions-public" -type l | wc -l)" -eq 0
       - name: Generate bounded public KAEP Issue list (GET-only)
         env:
@@ -118,6 +119,11 @@ jobs:
           assert (rc == 0) == (status == "BOUNDED_SEARCH_READ")
           assert "Content-Security-Policy" in content
           assert "connect-src https://api.github.com" in content
+          assert content.count('property="og:image"') == 1
+          assert 'content="https://kinoko34077.github.io/devflow/kaep/icon-512.png"' in content
+          assert 'href="../kaep-icon.svg"' in content
+          assert 'href="./apple-touch-icon.png"' in content
+          assert 'href="./manifest.webmanifest"' in content
           assert 'id="live-update"' in content
           assert "credentials:\"omit\"" in content
           assert "github.com/kinoko34077/devflow/issues/" in content or "取得・検証時の注意" in content
@@ -144,7 +150,7 @@ jobs:
                      for row in doc["rows"])
           print("PUBLIC_KAEP_AGENT_INDEX_VALIDATED", doc["status"], len(doc["rows"]))
           PY
-          test "$(find "$out" -type f | wc -l)" -eq 12
+          test "$(find "$out" -type f | wc -l)" -eq 16
           test "$(find "$out" -type l | wc -l)" -eq 0
       - name: Upload exact isolated artifact
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
