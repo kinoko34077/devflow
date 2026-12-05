@@ -1,0 +1,102 @@
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+from tools import ci_local_demand as demand
+from tools.ci_github_evidence import ExecutionInputs, TrustedLocalExecutionReceipt
+from tools.ci_local_pr_job import Snapshot, JobError
+from tests.test_ci_local_pr_job import policy, HEAD, BASE, TREE
+
+
+@unittest.skipUnless(os.name=="posix" and Path("/usr/bin/systemd-run").is_file(),"Linux host")
+class DemandTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name).resolve()
+        self.p=policy()
+        self.policy_path=self.root/"policy.json"
+        self.inputs=ExecutionInputs(TREE,*("f"*64,)*4)
+        self.now=datetime(2026,12,5,12,tzinfo=timezone.utc)
+        self.receipt=TrustedLocalExecutionReceipt(self.p.repository,self.p.repository_id,
+            self.p.pr,demand._GUARANTEE,HEAD,BASE,self.inputs,"success","witness",None)
+        self.args=(self.p,self.policy_path,self.root,self.root,self.root,"a"*64,"b"*64)
+
+    def test_equivalent_skips_registration_even_when_requested(self):
+        with patch.object(demand,"witnessed_receipt",return_value=self.receipt), patch.object(
+            demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),self.inputs)), patch.object(
+            demand.job,"register_request") as reg, patch.object(demand,"get_configured_billing_observation") as billing:
+            result=demand.assess_and_register(*self.args,enqueue=True,now=self.now)
+            self.assertEqual(result["action"],"REUSE_CANDIDATE")
+            reg.assert_not_called()
+            billing.assert_not_called()
+
+    def test_changed_inputs_require_fresh_route_and_explicit_enqueue(self):
+        changed=replace(self.inputs,tree_sha="a"*40)
+        with patch.object(demand,"witnessed_receipt",return_value=self.receipt), patch.object(
+            demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),changed)), patch.object(
+            demand.job,"register_request",return_value="REQUEST_REGISTERED") as reg, patch.object(
+            demand,"get_configured_billing_observation",return_value={"status":"UNKNOWN"}) as billing:
+            result=demand.assess_and_register(*self.args,now=self.now)
+            self.assertEqual(result["action"],"RUN")
+            self.assertEqual(result["changed_inputs"],["tree_sha"])
+            billing.assert_not_called()
+            self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration"],"HOLD")
+            reg.assert_not_called()
+            billing.return_value={"status":"INCLUDED_COMPUTE_AT_OR_ABOVE_LIMIT_AND_BUDGET_BLOCKED"}
+            self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration"],"REQUEST_REGISTERED")
+            reg.assert_called_once()
+
+    def test_missing_or_invalid_witness_never_measures_or_enqueues(self):
+        with patch.object(demand,"witnessed_receipt",side_effect=JobError("WITNESS_DIGEST_MISMATCH")),patch.object(
+            demand,"current_inputs") as measure,patch.object(demand.job,"register_request") as reg:
+            with self.assertRaises(JobError):
+                demand.assess_and_register(*self.args,enqueue=True,now=self.now)
+            measure.assert_not_called()
+            reg.assert_not_called()
+
+    def test_actual_private_witness_record_and_tamper(self):
+        import dataclasses
+        from tools import ci_local_pr_job as job
+        p=self.p
+        digest=self.inputs.recipe_sha256
+        ident=hashlib.sha256(json.dumps({"schema":"local-ci-request.v2","policy":p.digest,
+            "recipe_sha256":digest,"repository":p.repository,"pr":p.pr,"head":HEAD,"base":BASE},
+            sort_keys=True,separators=(",",":")).encode("ascii")).hexdigest()
+        path=self.root/(ident+".json")
+        value={"schema":"local-ci-measurement.v3","guarantee":demand._GUARANTEE,
+            "repository":p.repository,"repository_id":p.repository_id,"pr":p.pr,
+            "head":HEAD,"base":BASE,"merge_base":BASE,"policy_sha256":p.digest,
+            "runtime_archives":{a.version:a.sha256 for a in p.assets},
+            "completed_at":"2026-12-05T11:00:01.500+00:00",
+            "local_execution_inputs":dataclasses.asdict(self.inputs),
+            "native_ci":False,"can_authorize_merge":False,"trusted_collector":False,
+            "measurement":{"tree_sha":TREE,"workflow_blob":p.recipe.workflow_blob,
+                "native_ci":False,"can_authorize_merge":False,"all_steps_success":True,
+                "steps":[{"version":v,"step":s,"exit_code":0,"output_sha256":"a"*64,
+                           "tests":1 if s=="unit" else None} for v in p.recipe.versions
+                           for s in ("unit","compile","cli")]}}
+        def write(path,obj):
+            path.write_text(json.dumps(obj))
+            path.chmod(0o600)
+        write(self.root/"jobs.json",{"schema_version":1,"jobs":[]})
+        with patch.object(job,"observe_snapshot",return_value=Snapshot(HEAD,BASE)), patch.object(
+            job,"measure_input_group",return_value=digest),patch.object(job.os,"geteuid",return_value=1000):
+            job.register_request(p,self.policy_path,self.root,self.root,self.root,expected_base=BASE)
+        write(self.root/"state.json",{ident:{"slot":"once","status":"SUCCESS","attempts":1,
+            "exit_code":0,"started_at":"2026-12-05T11:00:00+00:00","finished_at":"2026-12-05T11:00:01+00:00"}})
+        write(path,value)
+        sha=hashlib.sha256(path.read_bytes()).hexdigest()
+        args=(p,self.policy_path,self.root,self.root,self.root,ident,sha)
+        self.assertEqual(demand.witnessed_receipt(*args,now=self.now).inputs,self.inputs)
+        value["measurement"]["steps"][0]["exit_code"]=1
+        write(path,value)
+        with self.assertRaisesRegex(JobError,"WITNESS_DIGEST_MISMATCH"):
+            demand.witnessed_receipt(*args,now=self.now)
+        with self.assertRaisesRegex(JobError,"WITNESS_STEPS_INVALID"):
+            demand.witnessed_receipt(*args[:-1],hashlib.sha256(path.read_bytes()).hexdigest(),now=self.now)

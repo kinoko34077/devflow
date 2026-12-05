@@ -27,3 +27,7 @@ CIには固定30分周期を設けない。保護された要求発行側が、�
 ローカルGit transportに必要な git-receive-pack/git-upload-pack は固定Gitバイナリへのhardlinkとして供給し、ネットワークは従来どおり無効。必要な修正後の再検証と同一要求の再発火を分離するため、一回要求ID v2に既存保証測定器のrecipe digestを含め、開始時と実測時に照合する。既存失敗/成功の予約は消さず、新要求は必要性判定後にだけ作る。
 
 Git初期化の必要な互換性を保つため、標準templates/info/exclude（実機240bytes）のみを追加し、全templates/host libraryは供給しない。失敗工程の出力はreceiptと同じ私有領域へ上限32MiB・0600・排他的な固定名ログとして保存し、成功出力は既存digestだけとする。候補出力をpublic Issue/runner stdoutへ流さず、失敗原因取得のための再試験を避ける。
+
+## 保護された既存callerからの必要性判定
+
+`python -m tools.ci_local_demand` は既存owner-hostの認証済み直接観測を前提に、独立に固定した成功receipt digestと一回予約を照合し、現在候補・実環境・検証済みruntime archiveを再測定して既存#1121比較器へ渡す。CLIは通常の候補やremote eventに公開しない。既存実行結果をその場でhashして真正性とするのは禁止。信頼基盤は既存管理host/認証済みcollectorであり、同UID任意processやhost侵害に耐える第三者attestationではない。比較結果はnative CI/merge authorityではない。必要性RUNかつ既許可local routeを保護callerが明示選択し、既存のfresh billing UI観測がblockedを示す場合のみ `--enqueue-if-needed` で既存登録器へ接続する。その他はHOLD又はread-only判定。新timerや自動権限は追加しない。
