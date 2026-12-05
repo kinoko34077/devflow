@@ -260,3 +260,39 @@ class EntryTests(unittest.TestCase):
                 self.assertEqual(len(local_autorunner.jobs_from(registry)),2)
             finally:
                 os.umask(old_umask)
+
+    @unittest.skipUnless(os.name == "posix" and Path("/usr/bin/systemd-run").is_file(),
+                         "Linux systemd local job")
+    def test_repaired_recipe_is_new_request_not_replay(self):
+        p=policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid",return_value=1000
+        ), patch("tools.ci_local_pr_job.observe_snapshot",return_value=Snapshot(HEAD,BASE)), patch(
+            "tools.ci_local_pr_job.measure_input_group",return_value="1"*64
+        ) as recipe_digest:
+            root=Path(td).resolve()
+            registry=root/"jobs.json"
+            registry.write_text(json.dumps({"schema_version":1,"jobs":[]}))
+            registry.chmod(0o600)
+            args=(p,root/"policy.json",root,root,root)
+            self.assertEqual(register_request(*args,expected_base=BASE),"REQUEST_REGISTERED")
+            old=json.loads(registry.read_bytes())["jobs"][0]
+            self.assertIn("1"*64,old["argv"])
+            self.assertEqual(register_request(*args,expected_base=BASE),"ALREADY_REGISTERED")
+            recipe_digest.return_value="2"*64
+            self.assertEqual(register_request(*args,expected_base=BASE),"REQUEST_REGISTERED")
+            jobs=json.loads(registry.read_bytes())["jobs"]
+            self.assertEqual(len(jobs),2)
+            self.assertNotEqual(jobs[0]["id"],jobs[1]["id"])
+            self.assertIn("2"*64,jobs[1]["argv"])
+
+    @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_request_recipe_drift_stops_before_native_fetch(self):
+        p=policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid",return_value=1000
+        ), patch("tools.ci_local_pr_job.measure_input_group",return_value="2"*64), patch(
+            "tools.ci_local_pr_job._native_get") as get:
+            with self.assertRaisesRegex(JobError,"REQUEST_RECIPE_CHANGED"):
+                run_job(p,Path(td).resolve(),expected_recipe_sha256="1"*64)
+            get.assert_not_called()

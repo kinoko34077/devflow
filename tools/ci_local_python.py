@@ -155,6 +155,12 @@ _HOST_FILES = {
 }
 
 
+# Local Git transport invokes these names through the shell. The installed
+# names resolve to the same Git executable; retain a single binary copy.
+_HOST_ALIASES = {"usr/bin/git-receive-pack": "usr/bin/git",
+                 "usr/bin/git-upload-pack": "usr/bin/git"}
+
+
 def snapshot_host_profile(root: Path) -> Path:
     """Copy the fixed, trusted system-file set once per needed verification."""
     if os.name != "posix" or os.uname().machine != "x86_64":
@@ -177,6 +183,8 @@ def snapshot_host_profile(root: Path) -> Path:
                                             after.st_mtime_ns, after.st_ctime_ns):
                 raise LocalVerificationError("HOST_PROFILE_SOURCE_CHANGED")
             dst.chmod(0o555 if before.st_mode & 0o111 else 0o444)
+    for name, target in _HOST_ALIASES.items():
+        os.link(root / target, root / name)
     host_profile_files(root)
     return root
 
@@ -184,7 +192,7 @@ def snapshot_host_profile(root: Path) -> Path:
 def host_profile_files(root: Path) -> dict[str, Path]:
     """Reject any unmeasured executable, symlink, or extra mounted file."""
     root = _directory(root)
-    expected = {Path(name) for name in _HOST_FILES}
+    expected = {Path(name) for name in (*_HOST_FILES, *_HOST_ALIASES)}
     expected_dirs = {p for name in expected for p in name.parents if p != Path(".")}
     seen = set()
     for folder, dirs, files in os.walk(root, followlinks=False):
@@ -202,6 +210,9 @@ def host_profile_files(root: Path) -> dict[str, Path]:
             seen.add(relative)
     if seen != expected:
         raise LocalVerificationError("HOST_PROFILE_INCOMPLETE")
+    for name, target in _HOST_ALIASES.items():
+        if not os.path.samefile(root / name, root / target):
+            raise LocalVerificationError("HOST_PROFILE_ALIAS_MISMATCH")
     return {str(name): root / name for name in sorted(expected)}
 
 

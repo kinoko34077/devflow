@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tools.ci_local_python import (
     LocalVerificationError, PythonVerifyRecipe, run_python_verify,
-    verify_materialized_tree, _run, _sandbox, host_profile_files, _HOST_FILES,
+    verify_materialized_tree, _run, _sandbox, host_profile_files, _HOST_FILES, _HOST_ALIASES,
 )
 
 
@@ -34,6 +34,8 @@ class LocalVerifyTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"host fixture")
             path.chmod(0o444)
+        for name, target in _HOST_ALIASES.items():
+            os.link(self.host / target, self.host / name)
         for path in (self.repo, self.source, self.runtime):
             path.mkdir()
         git(self.repo, "init", "-q")
@@ -221,7 +223,7 @@ class LocalVerifyTests(unittest.TestCase):
             self.assertEqual(code, 124)
 
     def test_host_profile_rejects_extra_or_writable_files(self):
-        self.assertEqual(set(host_profile_files(self.host)),set(_HOST_FILES))
+        self.assertEqual(set(host_profile_files(self.host)),set(_HOST_FILES) | set(_HOST_ALIASES))
         extra=self.host/"usr/bin/unmeasured"
         extra.write_bytes(b"x")
         with self.assertRaisesRegex(LocalVerificationError,"HOST_PROFILE_INVALID_FILE"):
@@ -230,4 +232,14 @@ class LocalVerifyTests(unittest.TestCase):
         f=self.host/"usr/bin/git"
         f.chmod(0o644)
         with self.assertRaisesRegex(LocalVerificationError,"HOST_PROFILE_INVALID_FILE"):
+            host_profile_files(self.host)
+
+    def test_host_profile_requires_exact_local_git_transport_alias(self):
+        f=self.host/"usr/bin/git-receive-pack"
+        f.unlink()
+        with self.assertRaisesRegex(LocalVerificationError,"HOST_PROFILE_INCOMPLETE"):
+            host_profile_files(self.host)
+        f.write_bytes((self.host/"usr/bin/git").read_bytes())
+        f.chmod(0o444)
+        with self.assertRaisesRegex(LocalVerificationError,"HOST_PROFILE_ALIAS_MISMATCH"):
             host_profile_files(self.host)

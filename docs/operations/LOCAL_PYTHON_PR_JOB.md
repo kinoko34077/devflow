@@ -23,3 +23,5 @@ CIには固定30分周期を設けない。保護された要求発行側が、�
 ## 実行環境の縮小と測定
 
 固定stdlib/Git保証は Linux x86-64 のPython standalone archiveと、必要なGit/sh・loader・共有libraryの固定集合だけをprivate作業領域へコピーしread-onlyで供給する。ホスト/usr全体はbindしない。候補はこの集合や実行recipeを指定できない。#1121の既存測定器により実mounted file bytes、固定recipe、確認済みruntime archive digest、固定policy、kernel/platform/launcherを前後照合し、v3測定にlocal_execution_inputsを付す。kernel・ホスト管理者・保護launcherは信頼基盤。これはローカル固有保証の測定であり、hosted image等価性・第三者認証済みreceipt・正式merge権限ではない。既存Public分析専用worker、権限、credential、native gateを変更しない。
+
+ローカルGit transportに必要な git-receive-pack/git-upload-pack は固定Gitバイナリへのhardlinkとして供給し、ネットワークは従来どおり無効。必要な修正後の再検証と同一要求の再発火を分離するため、一回要求ID v2に既存保証測定器のrecipe digestを含め、開始時と実測時に照合する。既存失敗/成功の予約は消さず、新要求は必要性判定後にだけ作る。

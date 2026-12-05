@@ -308,7 +308,7 @@ def _file_stat_identity(info: os.stat_result) -> tuple:
             info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _measure_input_group(files: dict[str, Path]) -> str:
+def measure_input_group(files: dict[str, Path]) -> str:
     """Measure owner-selected regular files by logical name, not host path.
 
     The caller owns the complete input set and protects it against concurrent
@@ -364,8 +364,8 @@ def measure_execution_input_files(
     if not _sha(tree_sha):
         raise ExecutionMeasurementError("EXECUTION_TREE_IDENTITY_INVALID")
     return ExecutionInputs(
-        tree_sha, _measure_input_group(recipe), _measure_input_group(environment),
-        _measure_input_group(dependencies), _measure_input_group(policy),
+        tree_sha, measure_input_group(recipe), measure_input_group(environment),
+        measure_input_group(dependencies), measure_input_group(policy),
     )
 
 
