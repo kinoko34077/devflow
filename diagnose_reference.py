@@ -36,28 +36,34 @@ with tempfile.TemporaryDirectory(prefix="knt-diag-", dir=Path(os.environ["RUNNER
             probe = root / "native-probe.ps1"
             probe.write_text(r'''param([string]$Python)
 $ErrorActionPreference = "Continue"
+$command = Get-Command -Name $Python -ErrorAction SilentlyContinue
+Write-Host ("COMMAND=" + $command.CommandType)
 $global:LASTEXITCODE = $null
-$lines = @(& $Python -I -B -c 'print("PROBE_OK")' 2>$null)
+$lines = @(& $Python -I -B -c 'print("PROBE_OK")' 2>&1)
+Write-Host ("EXIT=" + $global:LASTEXITCODE + " COUNT=" + $lines.Count)
+foreach ($line in $lines) {
+    if ($line -is [System.Management.Automation.ErrorRecord]) {
+        Write-Host ("ERROR_TYPE=" + $line.Exception.GetType().Name)
+        if ($line.FullyQualifiedErrorId -cmatch '^[A-Za-z0-9_.+,]{1,160}$') { Write-Host ("ERROR_ID=" + $line.FullyQualifiedErrorId) }
+    } elseif ($line -ceq "PROBE_OK") { Write-Host "PROBE_OK" }
+}
 if ($global:LASTEXITCODE -eq 0 -and $lines.Count -eq 1 -and $lines[0] -ceq "PROBE_OK") { exit 0 }
 exit 1
 ''', encoding="ascii")
             command = [str(argv[0]), "-NoProfile", "-NonInteractive", "-File", str(probe), str(native.sys.executable)]
-            for label, cwd, use_pipe in (
-                ("original", kw["cwd"], False),
-                ("pipe", kw["cwd"], True),
-                ("outside", Path(os.environ["RUNNER_TEMP"]), False),
-                ("pipe_outside", Path(os.environ["RUNNER_TEMP"]), True),
+            for label, delta in (
+                ("clean", {}),
+                ("pathext", {"PATHEXT": ".COM;.EXE;.BAT;.CMD"}),
+                ("os", {"OS": "Windows_NT"}),
+                ("full_os", {k: os.environ[k] for k in ("PATHEXT","OS","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","SYSTEMDRIVE","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMDATA") if k in os.environ}),
             ):
-                options = {"cwd": cwd, "env": kw["env"], "capture_output": True, "timeout": 20}
-                if use_pipe:
-                    options["input"] = b""
-                else:
-                    options["stdin"] = subprocess.DEVNULL
-                result = original(command, **options)
-                print(f"DIAG_PROBE_{label}={result.returncode}", flush=True)
+                result = original(command, cwd=Path(os.environ["RUNNER_TEMP"]), env=dict(kw["env"], **delta), input=b"", capture_output=True, timeout=20)
+                safe = [line for line in result.stdout.decode("utf-8", errors="replace").splitlines() if line.startswith(("COMMAND=","EXIT=","ERROR_TYPE=","ERROR_ID=")) or line=="PROBE_OK"]
+                print(f"DIAG_ENV_{label}={result.returncode} {safe}", flush=True)
             kw["cwd"] = Path(os.environ["RUNNER_TEMP"])
             kw.pop("stdin", None)
             kw["input"] = b""
+            kw["env"] = dict(kw["env"], PATHEXT=".COM;.EXE;.BAT;.CMD")
         return original(argv,*a,**kw)
     native.subprocess.run = diagnostic
     env = dict(os.environ, KNT_VERIFY_SOURCE_SHA=PIN, KNT_VERIFY_ACTION_PATH=str(source/"actions/reference-verify"))
