@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tools.ci_local_python import (
     LocalVerificationError, PythonVerifyRecipe, run_python_verify,
-    verify_materialized_tree, _run, _sandbox,
+    verify_materialized_tree, _run, _sandbox, host_profile_files, _HOST_FILES,
 )
 
 
@@ -28,6 +28,12 @@ class LocalVerifyTests(unittest.TestCase):
         self.repo = root / "git"
         self.source = root / "source"
         self.runtime = root / "runtime"
+        self.host = root / "host"
+        for name in _HOST_FILES:
+            path = self.host / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"host fixture")
+            path.chmod(0o444)
         for path in (self.repo, self.source, self.runtime):
             path.mkdir()
         git(self.repo, "init", "-q")
@@ -78,7 +84,7 @@ class LocalVerifyTests(unittest.TestCase):
                          (0, b"", 3), (0, b"help", 4)],
         ) as run:
             r = run_python_verify(self.repo, self.source, self.tree, self.recipe,
-                                  {"3.11.18": self.runtime})
+                                  {"3.11.18": self.runtime}, host_root=self.host)
         self.assertTrue(r.all_steps_success)
         self.assertFalse(r.can_authorize_merge)
         self.assertFalse(r.native_ci)
@@ -95,7 +101,7 @@ class LocalVerifyTests(unittest.TestCase):
             side_effect=[(0, b"3.11.18\n", 1), (0, b"Ran 0 tests in 0.0s\n", 2)],
         ) as run:
             result = run_python_verify(self.repo, self.source, self.tree, self.recipe,
-                                       {"3.11.18": self.runtime})
+                                       {"3.11.18": self.runtime}, host_root=self.host)
         self.assertFalse(result.all_steps_success)
         self.assertEqual(run.call_count, 2)
 
@@ -105,7 +111,7 @@ class LocalVerifyTests(unittest.TestCase):
         ) as run:
             with self.assertRaisesRegex(LocalVerificationError, "RUNTIME_VERSION_UNVERIFIED"):
                 run_python_verify(self.repo, self.source, self.tree, self.recipe,
-                                  {"3.11.18": self.runtime})
+                                  {"3.11.18": self.runtime}, host_root=self.host)
         self.assertEqual(run.call_count, 1)
 
     def test_git_replacement_cannot_relabel_tree(self):
@@ -143,7 +149,7 @@ class LocalVerifyTests(unittest.TestCase):
         ) as run:
             with self.assertRaisesRegex(LocalVerificationError, "UNSUPPORTED_HOST"):
                 run_python_verify(self.repo, self.source, self.tree, self.recipe,
-                                  {"3.11.18": self.runtime})
+                                  {"3.11.18": self.runtime}, host_root=self.host)
             run.assert_not_called()
         with patch("tools.ci_local_python.os.geteuid", return_value=1000), patch(
             "tools.ci_local_python._run",
@@ -159,7 +165,7 @@ class LocalVerifyTests(unittest.TestCase):
             ):
                 with self.subTest(reason=reason, recipe=recipe):
                     with self.assertRaisesRegex(LocalVerificationError, reason):
-                        run_python_verify(self.repo, self.source, self.tree, recipe, runtimes)
+                        run_python_verify(self.repo, self.source, self.tree, recipe, runtimes, host_root=self.host)
             run.assert_not_called()
 
     def test_post_execution_tree_revalidation(self):
@@ -176,16 +182,14 @@ class LocalVerifyTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(LocalVerificationError, "MATERIALIZED_BLOB_MISMATCH"):
                 run_python_verify(self.repo, self.source, self.tree, self.recipe,
-                                  {"3.11.18": self.runtime})
+                                  {"3.11.18": self.runtime}, host_root=self.host)
 
     def test_sandbox_exact_security_arguments(self):
         expected = ["/usr/bin/prlimit", "--cpu=120:125", "--as=1073741824:1073741824",
                     "--fsize=33554432:33554432", "--core=0:0", "--",
                     "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
                     "--cap-drop", "ALL", "--clearenv",
-                    "--ro-bind", "/usr/lib", "/usr/lib",
-                    "--ro-bind", "/usr/lib64", "/usr/lib64",
-                    "--ro-bind", "/usr/bin", "/usr/bin",
+                    "--ro-bind", str(self.host / "usr"), "/usr",
                     "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                     "--symlink", "usr/bin", "/bin",
                     "--ro-bind", str(self.runtime), "/runtime",
@@ -200,9 +204,7 @@ class LocalVerifyTests(unittest.TestCase):
                     "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",
                     "--setenv", "GIT_TERMINAL_PROMPT", "0",
                     "--chdir", "/candidate"]
-        if Path("/usr/share/git-core").is_dir():
-            expected += ["--ro-bind", "/usr/share/git-core", "/usr/share/git-core"]
-        self.assertEqual(_sandbox(self.source, self.runtime), expected)
+        self.assertEqual(_sandbox(self.source, self.runtime, self.host), expected)
 
     def test_child_stdin_environment_and_timeout(self):
         with patch("tools.ci_local_python.subprocess.run") as run:
@@ -217,3 +219,15 @@ class LocalVerifyTests(unittest.TestCase):
             run.side_effect = subprocess.TimeoutExpired("sandbox", 5)
             code, _, _ = _run(["sandbox"], ["--help"], 5)
             self.assertEqual(code, 124)
+
+    def test_host_profile_rejects_extra_or_writable_files(self):
+        self.assertEqual(set(host_profile_files(self.host)),set(_HOST_FILES))
+        extra=self.host/"usr/bin/unmeasured"
+        extra.write_bytes(b"x")
+        with self.assertRaisesRegex(LocalVerificationError,"HOST_PROFILE_INVALID_FILE"):
+            host_profile_files(self.host)
+        extra.unlink()
+        f=self.host/"usr/bin/git"
+        f.chmod(0o644)
+        with self.assertRaisesRegex(LocalVerificationError,"HOST_PROFILE_INVALID_FILE"):
+            host_profile_files(self.host)

@@ -21,7 +21,9 @@ import tarfile
 import tempfile
 from urllib.parse import urlsplit
 
-from tools.ci_local_python import PythonVerifyRecipe, run_python_verify
+from tools.ci_local_python import (PythonVerifyRecipe, run_python_verify,
+                                   snapshot_host_profile, host_profile_files)
+from tools.ci_github_evidence import measure_execution_input_files
 from tools.devflow_mcp_core import GitHubReader
 from tools.github_http_boundary import require_github_api_url
 from tools.github_issue_trust import is_trusted_principal
@@ -285,6 +287,49 @@ def observe_snapshot(policy: Policy) -> Snapshot:
     return read_snapshot(GitHubReader(transport=get), policy)
 
 
+def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directory: Path):
+    """Measure the fixed local guarantee, not a GitHub hosted-image guarantee.
+
+    The candidate cannot choose the mount set, archive digests, recipe or
+    policy. The OS kernel and trusted launcher are the local trust base.
+    """
+    module_dir = Path(__file__).resolve().parent
+    # These are produced by the protected caller after the archives have
+    # been checked and extracted. Do not use a candidate-generated manifest.
+    dependency = directory / "verified-runtime-supply.json"
+    environment = directory / "local-platform.json"
+    contract = directory / "local-recipe-policy.json"
+    manifests = (
+        (dependency, {"schema": "verified-python-archives.v1",
+                      "assets": {a.version: a.sha256 for a in policy.assets}}),
+        (environment, {"schema": "fixed-local-linux-x86-64.v1",
+                       "kernel": list(os.uname())[:1] + [os.uname().release, os.uname().machine]}),
+        (contract, {"schema": "fixed-local-stdlib-git.v1",
+                    "recipe": asdict(policy.recipe)}),
+    )
+    for path, value in manifests:
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if path.exists():
+            if path.read_bytes() != raw:
+                raise JobError("LOCAL_INPUT_MANIFEST_CHANGED")
+        else:
+            with path.open("xb") as f:
+                f.write(raw)
+            path.chmod(0o400)
+    env = host_profile_files(host_root)
+    env.update({"launcher/bwrap": Path("/usr/bin/bwrap").resolve(strict=True),
+                "launcher/prlimit": Path("/usr/bin/prlimit").resolve(strict=True),
+                "platform.json": environment})
+    return measure_execution_input_files(
+        tree,
+        recipe={"adapter": module_dir / "ci_local_python.py",
+                "entry": module_dir / "ci_local_pr_job.py"},
+        environment=env,
+        dependencies={"verified-archives": dependency},
+        policy={"fixed-recipe": contract},
+    )
+
+
 def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None) -> dict:
     if os.name != "posix" or os.geteuid() == 0:
         raise JobError("UNSUPPORTED_HOST")
@@ -301,7 +346,12 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
         directory = Path(name)
         git_repo, source, tree = _materialize(policy, before, ancestor, directory)
         runtimes = {a.version: _runtime(a, directory) for a in policy.assets}
-        measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes)
+        host_root = snapshot_host_profile(directory / "host-profile")
+        inputs = _local_input_measurement(tree, policy, host_root, directory)
+        measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes,
+                                        host_root=host_root)
+        if inputs != _local_input_measurement(tree, policy, host_root, directory):
+            raise JobError("LOCAL_EXECUTION_INPUTS_CHANGED")
         if not _owner(get("https://api.github.com/user")):
             raise JobError("LOCAL_OWNER_UNVERIFIED")
         after = read_snapshot(reader, policy)
@@ -310,13 +360,15 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
     if measurement.tree_sha != tree or measurement.workflow_blob != policy.recipe.workflow_blob:
         raise JobError("MEASUREMENT_IDENTITY_MISMATCH")
     return {
-        "schema": "local-ci-measurement.v2",
+        "schema": "local-ci-measurement.v3",
         "repository": policy.repository, "repository_id": policy.repository_id,
         "pr": policy.pr, "head": before.head, "base": before.base, "merge_base": ancestor,
         "policy_sha256": policy.digest,
         "runtime_archives": {a.version: a.sha256 for a in policy.assets},
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "measurement": asdict(measurement),
+        "local_execution_inputs": asdict(inputs),
+        "guarantee": "fixed-local-stdlib-git.v1",
         "native_ci": False, "can_authorize_merge": False,
         "trusted_collector": False,
     }
