@@ -1,49 +1,25 @@
-name: Reference Verify native scratch (devflow #1121)
+name: Reference Verify Windows failure diagnostic (scratch only)
 on:
   push:
     branches: ['scratch/1121-native-reference-verify-20261203']
 permissions: {}
 jobs:
-  verify:
+  diagnostic:
     if: github.repository == 'kinoko34077/devflow' && github.actor_id == '79015263'
-    name: verify (${{ matrix.os }}, ${{ matrix.engine }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            engine: pwsh
-          - os: windows-latest
-            engine: pwsh
-          - os: windows-latest
-            engine: powershell
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 8
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
           persist-credentials: false
-      - name: Check pushed commit formatting
-        shell: pwsh
-        env:
-          HEAD_SHA: ${{ github.sha }}
-        run: |
-          git diff --check "$($env:HEAD_SHA)^" "$env:HEAD_SHA"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Run admitted central Base verification
-        uses: kinoko34077/devflow/actions/reference-verify@de7ebf1e6c47d40b22799061f4d01eae687d2ab7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
-          verification-shell: ${{ matrix.engine }}
-        env:
-          PYTHONPATH: /nonexistent/caller-pythonpath
-          GH_TOKEN: fixture-must-not-reach-child
-          DEVFLOW_GITHUB_TOKEN: fixture-must-not-reach-child
-      - name: Check fixture worktree unchanged
+          python-version: '3.11'
+      - name: Diagnose fixed public fixture
         shell: pwsh
-        run: |
-          git diff --exit-code
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (@(git status --porcelain --untracked-files=all).Count -ne 0) { throw "Fixture worktree changed" }
+        env:
+          KNT_VERIFY_SHELL: pwsh
+          GH_TOKEN: fixture-must-not-reach-child
+        run: python -I -B diagnose_reference.py
