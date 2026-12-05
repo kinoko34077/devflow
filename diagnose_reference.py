@@ -32,6 +32,44 @@ with tempfile.TemporaryDirectory(prefix="knt-diag-", dir=Path(os.environ["RUNNER
         if argv[-1:] == ["verification"] and any(str(p).endswith("reference-cli.ps1") for p in argv):
             index = next(i for i,p in enumerate(argv) if str(p).endswith("reference-cli.ps1"))
             cli = Path(argv[index])
+            profile = cli.parents[2].parent / "reference-host-profile.ps1"
+            contents = profile.read_text(encoding="utf-8")
+            guard = '    if ($null -eq $code -or $code -ne 0 -or $response.Count -ne 1) { throw "Trusted host resolution failed" }'
+            assert contents.count(guard) == 1
+            diagnostic_guard = r'''    if ($null -eq $code -or $code -ne 0 -or $response.Count -ne 1) {
+        Write-Host ("DIAG_RESOLVER_EXIT=" + $code + " COUNT=" + $response.Count)
+        if ($response.Count -eq 1) {
+            try {
+                $diag = ([string]$response[0]) | ConvertFrom-Json -ErrorAction Stop
+                if ($diag.status -ceq "BLOCKED" -and $diag.reason -cmatch '^[A-Z_]{1,80}            script = cli.read_text(encoding="utf-8")
+            marker = "catch {\n    # Resolver errors"
+            assert script.count(marker)==1
+            inserted = r'''catch {
+    $kind = $_.Exception.GetType().Name
+    Write-Host ("DIAG_TYPE=" + $kind)
+    $message = $_.Exception.Message
+    $categories = @("Trusted root is a reparse point","Invalid trusted local root","Trusted host profile unavailable","Invalid trusted host profile","Trusted host resolution failed","Trusted PowerShell executable unavailable","Isolated reference Git failed","Trusted host root and consumer must be independent","Invalid verification session","Reference Router","Path is outside","reparse","path too long","Access is denied","not recognized","Cannot bind","not loaded","running scripts is disabled")
+    for ($i=0; $i -lt $categories.Count; $i++) {
+        if ($message -like ("*" + $categories[$i] + "*")) { Write-Host ("DIAG_CATEGORY=" + $categories[$i]); break }
+    }
+    foreach ($match in [regex]::Matches([string]$_.ScriptStackTrace,'(?i)(reference-[a-z-]+\.ps1|path-containment\.ps1|knt\.ps1): line ([0-9]+)')) {
+        Write-Host ("DIAG_FRAME=" + $match.Groups[1].Value + ":" + $match.Groups[2].Value)
+    }
+    # Resolver errors'''
+            copy = cli.with_name("reference-cli-diagnostic.ps1")
+            copy.write_text(script.replace(marker, inserted), encoding="utf-8")
+            argv = list(argv)
+            argv[index] = str(copy)
+        return original(argv,*a,**kw)
+    native.subprocess.run = diagnostic
+    env = dict(os.environ, KNT_VERIFY_SOURCE_SHA=PIN, KNT_VERIFY_ACTION_PATH=str(source/"actions/reference-verify"))
+    native.run_native_verify(env)
+) { Write-Host ("DIAG_RESOLVER_REASON=" + $diag.reason) }
+            } catch { Write-Host "DIAG_RESOLVER_JSON_INVALID" }
+        }
+        throw "Trusted host resolution failed"
+    }'''
+            profile.write_text(contents.replace(guard, diagnostic_guard), encoding="utf-8")
             script = cli.read_text(encoding="utf-8")
             marker = "catch {\n    # Resolver errors"
             assert script.count(marker)==1
