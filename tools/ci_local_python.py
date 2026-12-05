@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import time
 
+from tools.ci_local_package import FixedPackage, package_files
+
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _VERSION = re.compile(r"3\.[0-9]+\.[0-9]+\Z")
 _MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
@@ -249,6 +251,15 @@ def _sandbox(source: Path, runtime: Path, host_root: Path) -> list[str]:
     return args
 
 
+def _unit_sandbox(sandbox: list[str], package: FixedPackage) -> list[str]:
+    """Only the fixed unit invocation receives the measured package mount."""
+    args = list(sandbox)
+    args[args.index("PYTHONPATH") + 1] = "/candidate/src:/fixed-package"
+    args.extend(["--ro-bind", str(package.root), "/fixed-package",
+                 "--setenv", "PYTHONDONTWRITEBYTECODE", "1"])
+    return args
+
+
 def _run(args: list[str], argv: list[str], deadline: int) -> tuple[int, bytes, int]:
     started = time.monotonic()
     with tempfile.TemporaryFile() as out:
@@ -273,7 +284,8 @@ def _run(args: list[str], argv: list[str], deadline: int) -> tuple[int, bytes, i
 
 def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                       recipe: PythonVerifyRecipe,
-                      runtimes: dict[str, Path], *, host_root: Path, failure_sink=None) -> LocalVerification:
+                      runtimes: dict[str, Path], *, host_root: Path,
+                      fixed_package: FixedPackage | None = None, failure_sink=None) -> LocalVerification:
     """Run fixed matrix steps on Linux, returning non-authorizing measurements.
 
     Runtime roots must be previously verified against their immutable supply.
@@ -303,6 +315,12 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
     host_root = _directory(host_root)
     if any(not _separate(host_root, path) for path in (git_repository, source, *runtimes.values())):
         raise LocalVerificationError("HOST_PROFILE_NOT_SEPARATE")
+    if fixed_package is not None:
+        if (type(fixed_package) is not FixedPackage or
+                any(not _separate(fixed_package.root, path) for path in
+                    (git_repository, source, host_root, *runtimes.values()))):
+            raise LocalVerificationError("PACKAGE_ROOT_NOT_SEPARATE")
+        package_files(fixed_package)
     host_profile_files(host_root)
     verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)
     steps = []
@@ -315,7 +333,9 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                 failure_sink(version, "runtime", output)
             raise LocalVerificationError("RUNTIME_VERSION_UNVERIFIED")
         for label, argv in verification_steps(recipe):
-            rc, output, elapsed = _run(sandbox, argv, recipe.timeout_seconds)
+            step_sandbox = (_unit_sandbox(sandbox, fixed_package)
+                            if label == "unit" and fixed_package is not None else sandbox)
+            rc, output, elapsed = _run(step_sandbox, argv, recipe.timeout_seconds)
             match = re.search(rb"Ran (\d+) tests? in", output) if label == "unit" else None
             count = int(match.group(1)) if match else None
             if label == "unit" and rc == 0 and not count:
@@ -326,6 +346,8 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                 if failure_sink is not None:
                     failure_sink(version, label, output)
                 break
+    if fixed_package is not None:
+        package_files(fixed_package)
     host_profile_files(host_root)
     verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)
     return LocalVerification(tree_sha, recipe.workflow_blob, tuple(steps),

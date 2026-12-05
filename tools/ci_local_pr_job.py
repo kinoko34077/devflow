@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 from tools.ci_local_python import (PythonVerifyRecipe, run_python_verify,
                                    snapshot_host_profile, host_profile_files)
+from tools.ci_local_package import FixedPackage, package_files, stage_fixed_package
 from tools.ci_github_evidence import ExecutionInputs, measure_execution_input_files, measure_input_group
 from tools.devflow_mcp_core import GitHubReader
 from tools.github_http_boundary import require_github_api_url
@@ -40,6 +41,8 @@ _ROOT = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
 _FULL_GUARANTEE = "fixed-local-stdlib-git.v1"
 _PROJECTED_GUARANTEE = "fixed-local-stdlib-git-projection.v1"
 _UNIT_GUARANTEE = "fixed-local-stdlib-unit.v1"
+_PACKAGE_GUARANTEE = "fixed-local-python-package.v1"
+_PACKAGE_PROJECTED_GUARANTEE = "fixed-local-python-package-projection.v1"
 _MAX_ARCHIVE = 128 * 1024**2
 _MAX_JSON = 16 * 1024**2
 _GH = "/usr/bin/gh"
@@ -106,9 +109,13 @@ class Policy:
     assets: tuple[RuntimeAsset, ...]
     digest: str
     source_roots: tuple[str, ...] = ()
+    package_commit: str | None = None
+    package_policy: bytes | None = None
 
 
 def guarantee(policy: Policy) -> str:
+    if policy.package_commit is not None:
+        return _PACKAGE_PROJECTED_GUARANTEE if policy.source_roots else _PACKAGE_GUARANTEE
     if policy.recipe.cli_module is None:
         return _UNIT_GUARANTEE
     return _PROJECTED_GUARANTEE if policy.source_roots else _FULL_GUARANTEE
@@ -129,18 +136,26 @@ def parse_policy(raw: bytes, expected_sha256: str) -> Policy:
             "workflow_blob", "cli_module", "runtime_assets"}
     repo = obj.get("repository")
     schema = obj.get("schema")
-    roots = obj.get("source_roots") if schema == "local-python-pr-job.v2" else []
-    if schema == "local-python-pr-job.v2":
+    package_recipe = schema == "local-python-pr-job.v4"
+    roots = obj.get("source_roots") if schema == "local-python-pr-job.v2" or package_recipe else []
+    if package_recipe:
+        keys.update(("package_commit", "package_policy"))
+        if (obj.get("private") is not True or not _match(_SHA, obj.get("package_commit"))
+                or type(obj.get("package_policy")) is not str
+                or not 0 < len(obj["package_policy"].encode("utf-8")) <= 4096):
+            raise JobError("PACKAGE_POLICY_INVALID")
+    if schema == "local-python-pr-job.v2" or package_recipe:
         keys.add("source_roots")
         if (obj.get("private") is not True or type(roots) is not list
-                or not 3 <= len(roots) <= 64
+                or not (package_recipe and roots == [] or 3 <= len(roots) <= 64)
                 or not all(_match(_ROOT, root) and root not in (".", "..", ".git") for root in roots)
-                or roots != sorted(set(roots)) or not {".github", "src", "tests"} <= set(roots)):
+                or roots != sorted(set(roots))
+                or (roots != [] or not package_recipe) and not {".github", "src", "tests"} <= set(roots)):
             raise JobError("PROJECTION_SCOPE_INVALID")
     unit_only = schema == "local-python-pr-job.v3"
     if unit_only and (obj.get("private") is not True or obj.get("cli_module") is not None):
         raise JobError("UNIT_RECIPE_INVALID")
-    if (set(obj) != keys or schema not in ("local-python-pr-job.v1", "local-python-pr-job.v2", "local-python-pr-job.v3")
+    if (set(obj) != keys or schema not in ("local-python-pr-job.v1", "local-python-pr-job.v2", "local-python-pr-job.v3", "local-python-pr-job.v4")
             or not _match(_REPO, repo) or ".." in repo or repo.endswith(".git")
             or not _positive(obj["repository_id"]) or type(obj["private"]) is not bool
             or not _positive(obj["pr"]) or not _match(_SHA, obj["head"])
@@ -163,7 +178,9 @@ def parse_policy(raw: bytes, expected_sha256: str) -> Policy:
         raise JobError("POLICY_INVALID")
     recipe = PythonVerifyRecipe(obj["workflow_blob"], versions, obj["cli_module"])
     return Policy(repo, obj["repository_id"], obj["private"], obj["pr"], obj["head"],
-                  recipe, tuple(parsed), expected_sha256, tuple(roots))
+                  recipe, tuple(parsed), expected_sha256, tuple(roots),
+                  obj["package_commit"] if package_recipe else None,
+                  obj["package_policy"].encode("utf-8") if package_recipe else None)
 
 
 def _host_env():
@@ -350,14 +367,32 @@ def observe_snapshot(policy: Policy) -> Snapshot:
     return read_snapshot(GitHubReader(transport=get), policy)
 
 
-def _local_recipe_files() -> dict[str, Path]:
+def _local_recipe_files(policy: Policy | None = None) -> dict[str, Path]:
     module_dir = Path(__file__).resolve().parent
-    return {"adapter": module_dir / "ci_local_python.py",
-            "entry": module_dir / "ci_local_pr_job.py",
-            "measurement": module_dir / "ci_github_evidence.py"}
+    files = {"adapter": module_dir / "ci_local_python.py",
+             "entry": module_dir / "ci_local_pr_job.py",
+             "measurement": module_dir / "ci_github_evidence.py"}
+    if policy is not None and policy.package_commit is not None:
+        files.update({"package": module_dir / "ci_local_package.py",
+                      "reference": module_dir / "reference_host_policy.py"})
+    return files
 
 
-def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directory: Path):
+def _stage_policy_package(policy: Policy, directory: Path) -> FixedPackage | None:
+    if policy.package_commit is None:
+        return None
+    # The outer approved policy digest binds the complete inner source policy.
+    # Use the existing fixed-reference reader for public native evidence.
+    raw = policy.package_policy
+    if type(raw) is not bytes:
+        raise JobError("PACKAGE_POLICY_INVALID")
+    return stage_fixed_package(GitHubReader.from_env(), approved_policy=raw,
+                               approved_digest=hashlib.sha256(raw).hexdigest(),
+                               commit=policy.package_commit, work_root=directory)
+
+
+def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directory: Path,
+                             fixed_package: FixedPackage | None = None):
     """Measure the fixed local guarantee, not a GitHub hosted-image guarantee.
 
     The candidate cannot choose the mount set, archive digests, recipe or
@@ -368,9 +403,23 @@ def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directo
     dependency = directory / "verified-runtime-supply.json"
     environment = directory / "local-platform.json"
     contract = directory / "local-recipe-policy.json"
+    dependency_files = {}
+    package_identity = {}
+    if policy.package_commit is not None:
+        if (type(fixed_package) is not FixedPackage or fixed_package.commit != policy.package_commit
+                or type(policy.package_policy) is not bytes):
+            raise JobError("PACKAGE_INPUT_MISMATCH")
+        dependency_files = {"fixed-package/" + name: path
+                            for name, path in package_files(fixed_package).items()}
+        package_identity = {"fixed_package": {
+            "commit": fixed_package.commit, "tree": fixed_package.tree_sha,
+            "blobs": dict(fixed_package.blobs),
+            "source_policy_sha256": hashlib.sha256(policy.package_policy).hexdigest()}}
+    elif fixed_package is not None:
+        raise JobError("PACKAGE_INPUT_MISMATCH")
     manifests = (
         (dependency, {"schema": "verified-python-archives.v1",
-                      "assets": {a.version: a.sha256 for a in policy.assets}}),
+                      "assets": {a.version: a.sha256 for a in policy.assets}, **package_identity}),
         (environment, {"schema": "fixed-local-linux-x86-64.v1",
                        "kernel": list(os.uname())[:1] + [os.uname().release, os.uname().machine]}),
         (contract, {"schema": guarantee(policy), "recipe": asdict(policy.recipe),
@@ -391,9 +440,9 @@ def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directo
                 "platform.json": environment})
     return measure_execution_input_files(
         tree,
-        recipe=_local_recipe_files(),
+        recipe=_local_recipe_files(policy),
         environment=env,
-        dependencies={"verified-archives": dependency},
+        dependencies={"verified-archives": dependency, **dependency_files},
         policy={"fixed-recipe": contract},
     )
 
@@ -464,7 +513,7 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
     _private_dir(work_root)
     if expected_recipe_sha256 is not None and (
             not _match(_SHA256, expected_recipe_sha256)
-            or measure_input_group(_local_recipe_files()) != expected_recipe_sha256):
+            or measure_input_group(_local_recipe_files(policy)) != expected_recipe_sha256):
         raise JobError("REQUEST_RECIPE_CHANGED")
     if expected_inputs_sha256 is not None and not _match(_SHA256, expected_inputs_sha256):
         raise JobError("REQUEST_INPUTS_INVALID")
@@ -481,7 +530,8 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
         git_repo, source, tree = _materialize(policy, before, ancestor, directory)
         runtimes = {a.version: _runtime(a, directory) for a in policy.assets}
         host_root = snapshot_host_profile(directory / "host-profile")
-        inputs = _local_input_measurement(tree, policy, host_root, directory)
+        fixed_package = _stage_policy_package(policy, directory)
+        inputs = _local_input_measurement(tree, policy, host_root, directory, fixed_package)
         if expected_recipe_sha256 is not None and inputs.recipe_sha256 != expected_recipe_sha256:
             raise JobError("REQUEST_RECIPE_CHANGED")
         if expected_inputs_sha256 is not None and input_identity(inputs) != expected_inputs_sha256:
@@ -490,8 +540,9 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
                 and not native_route_inactive(policy)):
             raise JobError("NATIVE_ROUTE_ACTIVE_OR_UNKNOWN")
         measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes,
-                                        host_root=host_root, failure_sink=failure_sink)
-        if inputs != _local_input_measurement(tree, policy, host_root, directory):
+                                        host_root=host_root, fixed_package=fixed_package,
+                                        failure_sink=failure_sink)
+        if inputs != _local_input_measurement(tree, policy, host_root, directory, fixed_package):
             raise JobError("LOCAL_EXECUTION_INPUTS_CHANGED")
         if not _owner(get("https://api.github.com/user")):
             raise JobError("LOCAL_OWNER_UNVERIFIED")
@@ -624,7 +675,7 @@ def register_request(policy: Policy, policy_path: Path, work_root: Path,
     snapshot = observe_snapshot(policy)
     if snapshot.base != expected_base and (not policy.source_roots or expected_inputs is None):
         raise JobError("REQUEST_BASE_CHANGED")
-    recipe_sha256 = measure_input_group(_local_recipe_files())
+    recipe_sha256 = measure_input_group(_local_recipe_files(policy))
     job = request_spec(policy, policy_path, work_root, receipt_dir,
                        expected_base=snapshot.base, recipe_sha256=recipe_sha256,
                        cwd=Path(__file__).resolve().parents[1], expected_inputs=expected_inputs)
