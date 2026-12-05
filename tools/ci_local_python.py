@@ -1,0 +1,245 @@
+"""Bounded Actions-independent stdlib Python verification execution.
+
+Internal host adapter: the caller must authenticate the reviewed recipe, exact
+Git tree and runtime supply, and protect the staging directories. No network,
+credentials, scheduler, external request parser, check writer or merge authority.
+Use the existing CI guarantee comparator for independently admitted evidence.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import time
+
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_VERSION = re.compile(r"3\.[0-9]+\.[0-9]+\Z")
+_MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
+_MAX_LOG = 32 * 1024**2
+_WORKFLOW = ".github/workflows/verify.yml"
+
+
+class LocalVerificationError(ValueError):
+    """Sanitized boundary failure, never source or subprocess output."""
+
+
+@dataclass(frozen=True)
+class PythonVerifyRecipe:
+    # Supplied by protected policy, not interpreted from a candidate workflow.
+    workflow_blob: str
+    versions: tuple[str, ...]
+    cli_module: str
+    timeout_seconds: int = 180
+
+
+@dataclass(frozen=True)
+class StepResult:
+    version: str
+    step: str
+    exit_code: int
+    # Digest of this invocation, not a deterministic equivalence fingerprint.
+    output_sha256: str
+    # Diagnostic count reported by the candidate, not trusted evidence.
+    tests: int | None
+    elapsed_ms: int
+
+
+@dataclass(frozen=True)
+class LocalVerification:
+    tree_sha: str
+    workflow_blob: str
+    steps: tuple[StepResult, ...]
+    all_steps_success: bool
+    can_authorize_merge: bool = False
+    native_ci: bool = False
+
+
+def _directory(path: Path) -> Path:
+    try:
+        if (not isinstance(path, Path) or not path.is_absolute()
+                or path.resolve(strict=True) != path or not path.is_dir()
+                or path == Path("/")):
+            raise LocalVerificationError("INVALID_HOST_DIRECTORY")
+    except (OSError, RuntimeError):
+        raise LocalVerificationError("INVALID_HOST_DIRECTORY") from None
+    return path
+
+
+def _separate(a: Path, b: Path) -> bool:
+    return not (a.is_relative_to(b) or b.is_relative_to(a))
+
+
+def verify_materialized_tree(git_repository: Path, source: Path, tree_sha: str,
+                             workflow_blob: str) -> None:
+    """Verify every materialized regular blob, mode and absence of extra files.
+
+    Git repository and source must be owner-protected, disjoint directories.
+    Symlinks and submodules are deliberately not supported by this recipe.
+    """
+    git_repository, source = _directory(git_repository), _directory(source)
+    if (not _separate(git_repository, source)
+            or not isinstance(tree_sha, str) or not _SHA.fullmatch(tree_sha)
+            or not isinstance(workflow_blob, str) or not _SHA.fullmatch(workflow_blob)):
+        raise LocalVerificationError("INVALID_SOURCE_IDENTITY")
+    git = ["/usr/bin/git", "--no-replace-objects", "-C", str(git_repository)]
+    env = {"PATH": "/usr/bin", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+    # ls-tree accepts a commit as well as a tree. Do not mislabel a commit
+    # SHA as the independently measured tested-tree identity.
+    kind = subprocess.run(git + ["cat-file", "-t", tree_sha], env=env,
+                          capture_output=True, timeout=60, check=False)
+    if kind.returncode or kind.stdout != b"tree\n":
+        raise LocalVerificationError("TREE_IDENTITY_UNVERIFIED")
+    proc = subprocess.run(git + ["ls-tree", "-rz", tree_sha], env=env,
+                          capture_output=True, timeout=60, check=False)
+    if proc.returncode:
+        raise LocalVerificationError("TREE_UNAVAILABLE")
+    expected = {}
+    for record in proc.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, name = record.split(b"\t", 1)
+        mode, kind, digest = meta.split()
+        relative = Path(os.fsdecode(name))
+        if (kind != b"blob" or mode not in (b"100644", b"100755")
+                or relative.is_absolute() or ".." in relative.parts
+                or relative in expected):
+            raise LocalVerificationError("UNSUPPORTED_TREE_ENTRY")
+        expected[relative] = (mode, digest)
+    if expected.get(Path(_WORKFLOW), (None, None))[1] != workflow_blob.encode("ascii"):
+        raise LocalVerificationError("WORKFLOW_BLOB_MISMATCH")
+    expected_dirs = {parent for relative in expected for parent in relative.parents
+                     if parent != Path(".")}
+    observed = set()
+    for folder, dirs, files in os.walk(source, followlinks=False):
+        for directory in dirs:
+            path = Path(folder) / directory
+            if path.is_symlink() or path.relative_to(source) not in expected_dirs:
+                raise LocalVerificationError("UNEXPECTED_MATERIALIZED_DIRECTORY")
+        for name in files:
+            path = Path(folder) / name
+            relative = path.relative_to(source)
+            st = path.lstat()
+            if relative not in expected or not stat.S_ISREG(st.st_mode):
+                raise LocalVerificationError("UNEXPECTED_MATERIALIZED_ENTRY")
+            mode, digest = expected[relative]
+            actual_mode = b"100755" if st.st_mode & stat.S_IXUSR else b"100644"
+            h = hashlib.sha1(b"blob " + str(st.st_size).encode("ascii") + b"\0")
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024**2):
+                    h.update(chunk)
+            if actual_mode != mode or h.hexdigest().encode("ascii") != digest:
+                raise LocalVerificationError("MATERIALIZED_BLOB_MISMATCH")
+            observed.add(relative)
+    if observed != set(expected):
+        raise LocalVerificationError("MATERIALIZED_TREE_INCOMPLETE")
+
+
+def _sandbox(source: Path, runtime: Path) -> list[str]:
+    args = ["/usr/bin/prlimit", "--cpu=120:125", "--as=1073741824:1073741824",
+            "--fsize=33554432:33554432", "--core=0:0", "--",
+            "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "--cap-drop", "ALL", "--clearenv",
+            "--ro-bind", "/usr/lib", "/usr/lib",
+            "--ro-bind", "/usr/lib64", "/usr/lib64",
+            "--ro-bind", "/usr/bin", "/usr/bin",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/bin", "/bin",
+            "--ro-bind", str(runtime), "/runtime",
+            "--ro-bind", str(source), "/candidate",
+            "--proc", "/proc", "--dev", "/dev", "--size", "268435456", "--tmpfs", "/tmp",
+            "--dir", "/tmp/home", "--dir", "/home",
+            "--setenv", "HOME", "/tmp/home",
+            "--setenv", "PATH", "/runtime/bin:/usr/bin",
+            "--setenv", "PYTHONPATH", "/candidate/src",
+            "--setenv", "PYTHONPYCACHEPREFIX", "/tmp/pycache",
+            "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
+            "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",
+            "--setenv", "GIT_TERMINAL_PROMPT", "0",
+            "--chdir", "/candidate"]
+    if Path("/usr/share/git-core").is_dir():
+        args += ["--ro-bind", "/usr/share/git-core", "/usr/share/git-core"]
+    return args
+
+
+def _run(args: list[str], argv: list[str], deadline: int) -> tuple[int, bytes, int]:
+    started = time.monotonic()
+    with tempfile.TemporaryFile() as out:
+        try:
+            proc = subprocess.run(
+                args + ["/runtime/bin/python3"] + argv,
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                timeout=deadline, env={"PATH": "/usr/bin"}, check=False,
+            )
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+        except OSError:
+            code = 125
+        out.seek(0)
+        output = out.read(_MAX_LOG + 1)
+    if len(output) >= _MAX_LOG:
+        code = 125
+        output = output[:_MAX_LOG]
+    return code, output, round((time.monotonic() - started) * 1000)
+
+
+def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
+                      recipe: PythonVerifyRecipe,
+                      runtimes: dict[str, Path]) -> LocalVerification:
+    """Run fixed matrix steps on Linux, returning non-authorizing measurements.
+
+    Runtime roots must be previously verified against their immutable supply.
+    No caller-supplied shell/argv/env; only a reviewed CLI module is variable.
+    Linux bwrap and per-process limits are not a complete host security proof.
+    """
+    if (type(recipe) is not PythonVerifyRecipe
+            or not isinstance(recipe.workflow_blob, str) or not _SHA.fullmatch(recipe.workflow_blob)
+            or not isinstance(recipe.cli_module, str) or not _MODULE.fullmatch(recipe.cli_module)
+            or type(recipe.versions) is not tuple or not 1 <= len(recipe.versions) <= 3
+            or not all(isinstance(v, str) and _VERSION.fullmatch(v) for v in recipe.versions)
+            or len(set(recipe.versions)) != len(recipe.versions)
+            or type(recipe.timeout_seconds) is not int
+            or not 1 <= recipe.timeout_seconds <= 180
+            or type(runtimes) is not dict or set(runtimes) != set(recipe.versions)):
+        raise LocalVerificationError("INVALID_RECIPE")
+    if os.name != "posix" or os.geteuid() == 0:
+        raise LocalVerificationError("UNSUPPORTED_HOST")
+    git_repository, source = _directory(git_repository), _directory(source)
+    for runtime in runtimes.values():
+        runtime = _directory(runtime)
+        if (not _separate(runtime, source) or not _separate(runtime, git_repository)
+                or not (runtime / "bin/python3").is_file()
+                or not (runtime / "bin/python3").resolve().is_relative_to(runtime)):
+            raise LocalVerificationError("INVALID_RUNTIME")
+    verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)
+    steps = []
+    for version in recipe.versions:
+        sandbox = _sandbox(source, runtimes[version])
+        rc, output, _ = _run(sandbox, ["-I", "-B", "-c",
+                                      "import sys; print(sys.version.split()[0])"], 15)
+        if rc or output.strip() != version.encode("ascii"):
+            raise LocalVerificationError("RUNTIME_VERSION_UNVERIFIED")
+        for label, argv in (
+            ("unit", ["-m", "unittest", "discover", "-s", "tests", "-v"]),
+            ("compile", ["-m", "compileall", "-q", "src", "tests"]),
+            ("cli", ["-m", recipe.cli_module, "--help"]),
+        ):
+            rc, output, elapsed = _run(sandbox, argv, recipe.timeout_seconds)
+            match = re.search(rb"Ran (\d+) tests? in", output) if label == "unit" else None
+            count = int(match.group(1)) if match else None
+            if label == "unit" and rc == 0 and not count:
+                rc = 125
+            steps.append(StepResult(version, label, rc,
+                                    hashlib.sha256(output).hexdigest(), count, elapsed))
+            if rc:
+                break
+    verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)
+    return LocalVerification(tree_sha, recipe.workflow_blob, tuple(steps),
+                             len(steps) == 3 * len(recipe.versions)
+                             and all(step.exit_code == 0 for step in steps))
