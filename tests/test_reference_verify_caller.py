@@ -10,7 +10,10 @@ import unittest
 from unittest.mock import patch
 
 from tools.reference_host_policy import resolve_fixed_reference
-from tools.reference_host_stage import ReferenceHostStageError, render_reference_verify_caller
+from tools.reference_host_stage import (
+    ReferenceHostStageError, render_reference_verify_caller,
+    render_admitted_reference_verify_caller,
+)
 from tools import reference_verify_native as native
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,6 +70,36 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
                         self.assertEqual(getattr(required, key), entry[key])
                     self.assertEqual(required.required_jobs, tuple(entry["required_jobs"]))
                     self.assertEqual(required.policy_revision, digest)
+
+    def test_registered_native_caller_uses_current_fixed_evidence(self):
+        policy = (ACTION / "reference-host-policy.toml").read_bytes()
+        digest = (ACTION / "reference-host-policy.sha256").read_text().strip()
+        entry = next(e for e in tomllib.loads(policy.decode("utf-8"))["sources"]
+                     if e["repository"] == "kinoko34077/devflow"
+                     and e["channel"] == "native-verify-v1")
+        self.assertEqual(entry["repository_id"], 1385584542)
+        self.assertEqual(entry["required_jobs"], ["verify", "mcp-stdio-python311"])
+        self.assertEqual(entry["workflow_path"], ".github/workflows/project-sync-tests.yml")
+        reader = object()
+        with patch("tools.reference_host_policy.read_fixed_source_verification",
+                   return_value={"status": "NATIVE_SOURCE_CANDIDATE",
+                                 "tree_sha": entry["tree_sha"], "source_ref": "fixture"}) as evidence:
+            self.assertEqual(render_admitted_reference_verify_caller(reader, policy, digest),
+                             render_reference_verify_caller(entry["commit"]))
+            evidence.assert_called_once()
+            actual_reader, required = evidence.call_args.args
+            self.assertIs(actual_reader, reader)
+            self.assertEqual(required.commit, entry["commit"])
+            self.assertEqual(required.channel, "native-verify-v1")
+        for observation in ({"status": "UNKNOWN"},
+                            {"status": "NATIVE_SOURCE_CANDIDATE", "tree_sha": "f"*40}):
+            with patch("tools.reference_host_policy.read_fixed_source_verification",
+                       return_value=observation), self.assertRaises(ReferenceHostStageError):
+                render_admitted_reference_verify_caller(reader, policy, digest)
+        with patch("tools.reference_host_policy.read_fixed_source_verification") as evidence:
+            with self.assertRaises(ReferenceHostStageError):
+                render_admitted_reference_verify_caller(reader, policy, "0"*64)
+            evidence.assert_not_called()
 
     def test_unapproved_host_fixture_and_wrong_pin_fail_before_native_read(self):
         policy = (ACTION / "reference-host-policy.toml").read_bytes()

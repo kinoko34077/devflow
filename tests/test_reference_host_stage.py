@@ -103,6 +103,27 @@ class ReferenceHostStageTests(unittest.TestCase):
             self.stage()
         self.assertEqual(self.outputs(), ["other.ps1"])
 
+    def test_cli_admitted_native_verify_only_writes_after_resolution(self):
+        policy = self.root / "source-policy.toml"
+        policy.write_bytes(self.policy)
+        args = [
+            "--host-root", str(self.root),
+            "--git-executable", sys.executable, "--python-executable", sys.executable,
+            "--channel", "stable-v1", "--approved-policy", str(policy),
+            "--approved-digest", self.digest, "--admitted-native-verify",
+        ]
+        with patch("tools.reference_host_stage.GitHubReader.from_env", return_value=object()), \
+                patch("tools.reference_host_stage.render_admitted_reference_verify_caller",
+                      side_effect=ReferenceHostStageError("not admitted")):
+            self.assertEqual(main(args), 1)
+        self.assertEqual(self.outputs(), ["source-policy.toml"])
+        with patch("tools.reference_host_stage.GitHubReader.from_env", return_value=object()), \
+                patch("tools.reference_host_stage.render_admitted_reference_verify_caller",
+                      return_value=self.verify) as render:
+            self.assertEqual(main(args), 0)
+            self.assertEqual(render.call_args.args[1:], (self.policy, self.digest))
+        self.assertEqual((self.root / "verify.yml").read_bytes(), self.verify)
+
     def test_cli_uses_exact_policy_bytes(self):
         policy = self.root / "source-policy.toml"
         verify = self.root / "source-verify.yml"
