@@ -1,0 +1,12 @@
+{
+  "apps": [
+    {
+      "entry": "index.html",
+      "svg": "icon.svg",
+      "touch": "apple-touch-icon.png",
+      "png192": "icon-192.png",
+      "png512": "icon-512.png",
+      "manifest": "manifest.webmanifest"
+    }
+  ]
+}
