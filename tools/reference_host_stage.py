@@ -15,6 +15,12 @@ import re
 from pathlib import Path
 import sys
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.reference_host_policy import resolve_fixed_reference
+from tools.devflow_mcp_core import GitHubReader
+
 
 class ReferenceHostStageError(RuntimeError):
     pass
@@ -136,6 +142,28 @@ def render_reference_verify_caller(source_sha: str) -> bytes:
     ).encode("ascii")
 
 
+def render_admitted_reference_verify_caller(
+    reader: GitHubReader, approved_policy: bytes, approved_digest: str,
+) -> bytes:
+    """Select the single approved native caller using existing fixed evidence.
+
+    This is for protected host composition, never consumer/request input.
+    The host owner separately admits the policy bytes and digest.
+    """
+    decision = resolve_fixed_reference(
+        reader, approved_policy, approved_digest,
+        repository="kinoko34077/devflow", channel="native-verify-v1",
+        policy_revision=approved_digest,
+    )
+    if (decision.get("status") != "RESOLVED" or decision.get("mode") != "CURRENT"
+            or decision.get("repository") != "kinoko34077/devflow"
+            or decision.get("repository_id") != 1385584542
+            or decision.get("channel") != "native-verify-v1"
+            or decision.get("policy_revision") != approved_digest):
+        raise ReferenceHostStageError("Native Verify source is not admitted")
+    return render_reference_verify_caller(decision.get("commit"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host-root", type=Path, required=True)
@@ -147,22 +175,30 @@ def main(argv: list[str] | None = None) -> int:
     verify = parser.add_mutually_exclusive_group()
     verify.add_argument("--trusted-verify", type=Path)
     verify.add_argument("--verify-source-sha")
+    verify.add_argument("--admitted-native-verify", action="store_true")
     args = parser.parse_args(argv)
     try:
         if not args.approved_policy.is_absolute() or (
             args.trusted_verify is not None and not args.trusted_verify.is_absolute()
         ):
             raise ReferenceHostStageError("Absolute authority input required")
+        policy_bytes = args.approved_policy.read_bytes()
+        trusted_verify = (
+            render_admitted_reference_verify_caller(
+                GitHubReader.from_env(), policy_bytes, args.approved_digest)
+            if args.admitted_native_verify else
+            render_reference_verify_caller(args.verify_source_sha)
+            if args.verify_source_sha is not None else
+            args.trusted_verify.read_bytes() if args.trusted_verify else None
+        )
         stage_reference_host(
             args.host_root,
             git_executable=args.git_executable,
             python_executable=args.python_executable,
             channel=args.channel,
-            approved_policy=args.approved_policy.read_bytes(),
+            approved_policy=policy_bytes,
             approved_digest=args.approved_digest,
-            trusted_verify=(render_reference_verify_caller(args.verify_source_sha)
-                            if args.verify_source_sha is not None else
-                            args.trusted_verify.read_bytes() if args.trusted_verify else None),
+            trusted_verify=trusted_verify,
         )
     except (OSError, ValueError, ReferenceHostStageError):
         print("Trusted reference host staging failed", file=sys.stderr)

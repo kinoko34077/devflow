@@ -21,3 +21,14 @@ branch = "main"
 workflow_id = 363973242
 workflow_path = ".github/workflows/verify.yml"
 required_jobs = ["verify (windows-latest, pwsh)", "verify (ubuntu-latest, pwsh)", "verify (windows-latest, powershell)"]
+
+[[sources]]
+repository = "kinoko34077/devflow"
+repository_id = 1385584542
+channel = "native-verify-v1"
+commit = "ec2093eb280694b54ae7d1a70ce77ca391d833e2"
+tree_sha = "829f34ab1910dc11e876e8d5548414d08c084d28"
+branch = "main"
+workflow_id = 366716152
+workflow_path = ".github/workflows/project-sync-tests.yml"
+required_jobs = ["verify", "mcp-stdio-python311"]
