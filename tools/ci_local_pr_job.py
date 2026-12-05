@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 from tools.ci_local_python import (PythonVerifyRecipe, run_python_verify,
                                    snapshot_host_profile, host_profile_files)
-from tools.ci_github_evidence import measure_execution_input_files
+from tools.ci_github_evidence import measure_execution_input_files, measure_input_group
 from tools.devflow_mcp_core import GitHubReader
 from tools.github_http_boundary import require_github_api_url
 from tools.github_issue_trust import is_trusted_principal
@@ -287,13 +287,19 @@ def observe_snapshot(policy: Policy) -> Snapshot:
     return read_snapshot(GitHubReader(transport=get), policy)
 
 
+def _local_recipe_files() -> dict[str, Path]:
+    module_dir = Path(__file__).resolve().parent
+    return {"adapter": module_dir / "ci_local_python.py",
+            "entry": module_dir / "ci_local_pr_job.py",
+            "measurement": module_dir / "ci_github_evidence.py"}
+
+
 def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directory: Path):
     """Measure the fixed local guarantee, not a GitHub hosted-image guarantee.
 
     The candidate cannot choose the mount set, archive digests, recipe or
     policy. The OS kernel and trusted launcher are the local trust base.
     """
-    module_dir = Path(__file__).resolve().parent
     # These are produced by the protected caller after the archives have
     # been checked and extracted. Do not use a candidate-generated manifest.
     dependency = directory / "verified-runtime-supply.json"
@@ -322,18 +328,22 @@ def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directo
                 "platform.json": environment})
     return measure_execution_input_files(
         tree,
-        recipe={"adapter": module_dir / "ci_local_python.py",
-                "entry": module_dir / "ci_local_pr_job.py"},
+        recipe=_local_recipe_files(),
         environment=env,
         dependencies={"verified-archives": dependency},
         policy={"fixed-recipe": contract},
     )
 
 
-def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None) -> dict:
+def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None,
+            expected_recipe_sha256: str | None = None) -> dict:
     if os.name != "posix" or os.geteuid() == 0:
         raise JobError("UNSUPPORTED_HOST")
     _private_dir(work_root)
+    if expected_recipe_sha256 is not None and (
+            not _match(_SHA256, expected_recipe_sha256)
+            or measure_input_group(_local_recipe_files()) != expected_recipe_sha256):
+        raise JobError("REQUEST_RECIPE_CHANGED")
     get = lambda url, headers=None: _native_get(policy, url, headers)
     reader = GitHubReader(transport=get)
     if not _owner(get("https://api.github.com/user")):
@@ -348,6 +358,8 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
         runtimes = {a.version: _runtime(a, directory) for a in policy.assets}
         host_root = snapshot_host_profile(directory / "host-profile")
         inputs = _local_input_measurement(tree, policy, host_root, directory)
+        if expected_recipe_sha256 is not None and inputs.recipe_sha256 != expected_recipe_sha256:
+            raise JobError("REQUEST_RECIPE_CHANGED")
         measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes,
                                         host_root=host_root)
         if inputs != _local_input_measurement(tree, policy, host_root, directory):
@@ -413,8 +425,10 @@ def register_request(policy: Policy, policy_path: Path, work_root: Path,
     # The exact policy (including approved runtime archive digests), repo,
     # PR, head and base are part of the stable attempt identity. A new ID
     # must not be chosen merely because a retry or a clock tick occurred.
+    recipe_sha256 = measure_input_group(_local_recipe_files())
     identity = hashlib.sha256(json.dumps(
-        {"schema": "local-ci-request.v1", "policy": policy.digest,
+        {"schema": "local-ci-request.v2", "policy": policy.digest,
+         "recipe_sha256": recipe_sha256,
          "repository": policy.repository, "pr": policy.pr,
          "head": snapshot.head, "base": snapshot.base},
         sort_keys=True, separators=(",", ":"),
@@ -427,7 +441,8 @@ def register_request(policy: Policy, policy_path: Path, work_root: Path,
                  "-p", "CPUQuota=100%", "-p", "RuntimeMaxSec=300", "/usr/bin/python3", "-B", "-m",
                  "tools.ci_local_pr_job", "--policy", str(policy_path),
                  "--policy-sha256", policy.digest, "--work-root", str(work_root),
-                 "--receipt", str(receipt), "--expected-base", expected_base],
+                 "--receipt", str(receipt), "--expected-recipe-sha256", recipe_sha256,
+                 "--expected-base", expected_base],
         "cwd": str(Path(__file__).resolve().parents[1]), "timeout_minutes": 5,
     }
     # One registry and one lock. No secondary queue or reservation store.
@@ -473,6 +488,7 @@ def main(argv=None):
     mode.add_argument("--enqueue-state-dir", type=Path)
     p.add_argument("--receipt-dir", type=Path)
     p.add_argument("--expected-base")
+    p.add_argument("--expected-recipe-sha256")
     args = p.parse_args(argv)
     try:
         if args.expected_base is not None and not _match(_SHA, args.expected_base):
@@ -485,6 +501,8 @@ def main(argv=None):
             raw = f.read(8193)
         policy = parse_policy(raw, args.policy_sha256)
         if args.enqueue_state_dir is not None:
+            if args.expected_recipe_sha256 is not None:
+                raise JobError("UNEXPECTED_REQUEST_RECIPE")
             if args.receipt_dir is None or args.expected_base is None:
                 raise JobError("REQUEST_BASE_AND_RECEIPT_DIR_REQUIRED")
             print(register_request(policy, args.policy, args.work_root,
@@ -493,7 +511,8 @@ def main(argv=None):
             return 0
         if args.receipt_dir is not None:
             raise JobError("UNEXPECTED_RECEIPT_DIR")
-        receipt = run_job(policy, args.work_root, expected_base=args.expected_base)
+        receipt = run_job(policy, args.work_root, expected_base=args.expected_base,
+                          expected_recipe_sha256=args.expected_recipe_sha256)
         write_receipt(args.receipt, receipt)
         good = receipt["measurement"]["all_steps_success"]
         print("LOCAL_VERIFICATION_PASS" if good else "LOCAL_VERIFICATION_FAILED")
