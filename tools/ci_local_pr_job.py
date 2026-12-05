@@ -26,6 +26,7 @@ from tools.devflow_mcp_core import GitHubReader
 from tools.github_http_boundary import require_github_api_url
 from tools.github_issue_trust import is_trusted_principal
 from tools.safe_dispatch_contract import parse_json_object
+from tools import local_autorunner
 
 _OWNER = "kinoko34077"
 _REPO = re.compile(r"kinoko34077/[a-z0-9][a-z0-9_.-]{0,99}\Z")
@@ -277,7 +278,14 @@ def _runtime(asset: RuntimeAsset, directory: Path) -> Path:
     return target / "python"
 
 
-def run_job(policy: Policy, work_root: Path) -> dict:
+def observe_snapshot(policy: Policy) -> Snapshot:
+    get = lambda url, headers=None: _native_get(policy, url, headers)
+    if not _owner(get("https://api.github.com/user")):
+        raise JobError("LOCAL_OWNER_UNVERIFIED")
+    return read_snapshot(GitHubReader(transport=get), policy)
+
+
+def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None) -> dict:
     if os.name != "posix" or os.geteuid() == 0:
         raise JobError("UNSUPPORTED_HOST")
     _private_dir(work_root)
@@ -286,6 +294,8 @@ def run_job(policy: Policy, work_root: Path) -> dict:
     if not _owner(get("https://api.github.com/user")):
         raise JobError("LOCAL_OWNER_UNVERIFIED")
     before = read_snapshot(reader, policy)
+    if expected_base is not None and before.base != expected_base:
+        raise JobError("REQUEST_BASE_CHANGED")
     ancestor = _merge_base(policy, before, get)
     with tempfile.TemporaryDirectory(prefix="local-ci-", dir=work_root) as name:
         directory = Path(name)
@@ -328,21 +338,110 @@ def write_receipt(path: Path, receipt: dict) -> None:
         os.unlink(name)
 
 
+def register_request(policy: Policy, policy_path: Path, work_root: Path,
+                     state_dir: Path, receipt_dir: Path, *, expected_base: str) -> str:
+    """Register one already-needed, owner-selected CI request on the existing runner.
+
+    The protected caller selects a missing guarantee before invoking this.
+    This is not a polling loop, policy admission, or CI-equivalence decision.
+    No previously reserved request is replayed, even if it failed.
+    """
+    if os.name != "posix" or os.geteuid() == 0:
+        raise JobError("UNSUPPORTED_HOST")
+    if not _match(_SHA, expected_base):
+        raise JobError("REQUEST_BASE_REQUIRED")
+    _private_dir(work_root)
+    _private_dir(state_dir)
+    _private_dir(receipt_dir)
+    # Verify the current fixed PR before recording a request, including the
+    # observed base supplied by the caller who determined verification need.
+    snapshot = observe_snapshot(policy)
+    if snapshot.base != expected_base:
+        raise JobError("REQUEST_BASE_CHANGED")
+    # The exact policy (including approved runtime archive digests), repo,
+    # PR, head and base are part of the stable attempt identity. A new ID
+    # must not be chosen merely because a retry or a clock tick occurred.
+    identity = hashlib.sha256(json.dumps(
+        {"schema": "local-ci-request.v1", "policy": policy.digest,
+         "repository": policy.repository, "pr": policy.pr,
+         "head": snapshot.head, "base": snapshot.base},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("ascii")).hexdigest()
+    receipt = receipt_dir / (identity + ".json")
+    job = {
+        "id": identity, "enabled": True, "schedule": {"type": "once"},
+        "argv": ["/usr/bin/systemd-run", "--user", "--scope", "--quiet",
+                 "-p", "MemoryMax=1073741824", "-p", "TasksMax=64",
+                 "-p", "CPUQuota=100%", "-p", "RuntimeMaxSec=300", "/usr/bin/python3", "-B", "-m",
+                 "tools.ci_local_pr_job", "--policy", str(policy_path),
+                 "--policy-sha256", policy.digest, "--work-root", str(work_root),
+                 "--receipt", str(receipt), "--expected-base", expected_base],
+        "cwd": str(Path(__file__).resolve().parents[1]), "timeout_minutes": 5,
+    }
+    # One registry and one lock. No secondary queue or reservation store.
+    lock = local_autorunner.acquire(state_dir / "runner.lock")
+    if lock is None:
+        raise JobError("AUTORUNNER_BUSY")
+    try:
+        registry_path = state_dir / "jobs.json"
+        with _private_open(registry_path, _MAX_JSON) as f:
+            registry = parse_json_object(f.read(_MAX_JSON + 1).decode("utf-8-sig"),
+                                         max_bytes=_MAX_JSON)
+        jobs = local_autorunner.jobs_from(registry_path)
+        prior = [item for item in jobs if item["id"] == identity]
+        state_path = state_dir / "state.json"
+        if os.path.lexists(state_path):
+            with _private_open(state_path, _MAX_JSON) as f:
+                state = parse_json_object(f.read(_MAX_JSON + 1).decode("utf-8-sig"),
+                                          max_bytes=_MAX_JSON)
+        else:
+            state = {}
+        if prior:
+            if prior != [job]:
+                raise JobError("REQUEST_REGISTRY_CONFLICT")
+            return "ALREADY_REGISTERED"
+        if identity in state or os.path.lexists(receipt):
+            raise JobError("REQUEST_ALREADY_RESERVED")
+        registry["jobs"].append(job)
+        # Use the same private durable writer as execution reservations.
+        local_autorunner.save(registry_path, registry,
+                              validate=local_autorunner.jobs_from)
+        return "REQUEST_REGISTERED"
+    finally:
+        lock.close()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--policy", type=Path, required=True)
     p.add_argument("--policy-sha256", required=True)
     p.add_argument("--work-root", type=Path, required=True)
-    p.add_argument("--receipt", type=Path, required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--receipt", type=Path)
+    mode.add_argument("--enqueue-state-dir", type=Path)
+    p.add_argument("--receipt-dir", type=Path)
+    p.add_argument("--expected-base")
     args = p.parse_args(argv)
     try:
-        _private_dir(args.receipt.parent)
-        if os.path.lexists(args.receipt):
-            raise JobError("RECEIPT_ALREADY_EXISTS")
+        if args.expected_base is not None and not _match(_SHA, args.expected_base):
+            raise JobError("REQUEST_BASE_REQUIRED")
+        if args.receipt is not None:
+            _private_dir(args.receipt.parent)
+            if os.path.lexists(args.receipt):
+                raise JobError("RECEIPT_ALREADY_EXISTS")
         with _private_open(args.policy, 8192) as f:
             raw = f.read(8193)
         policy = parse_policy(raw, args.policy_sha256)
-        receipt = run_job(policy, args.work_root)
+        if args.enqueue_state_dir is not None:
+            if args.receipt_dir is None or args.expected_base is None:
+                raise JobError("REQUEST_BASE_AND_RECEIPT_DIR_REQUIRED")
+            print(register_request(policy, args.policy, args.work_root,
+                                   args.enqueue_state_dir, args.receipt_dir,
+                                   expected_base=args.expected_base))
+            return 0
+        if args.receipt_dir is not None:
+            raise JobError("UNEXPECTED_RECEIPT_DIR")
+        receipt = run_job(policy, args.work_root, expected_base=args.expected_base)
         write_receipt(args.receipt, receipt)
         good = receipt["measurement"]["all_steps_success"]
         print("LOCAL_VERIFICATION_PASS" if good else "LOCAL_VERIFICATION_FAILED")

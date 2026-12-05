@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from tools.ci_local_pr_job import (
     JobError, Snapshot, _merge_base, _native_get, _runtime, _private_open,
-    assemble_candidate, parse_policy, read_snapshot, write_receipt, run_job,
+    assemble_candidate, parse_policy, read_snapshot, write_receipt, run_job, register_request,
 )
 from tools.ci_local_python import LocalVerification
 
@@ -160,3 +160,94 @@ class EntryTests(unittest.TestCase):
         self.assertFalse(result["native_ci"])
         self.assertFalse(result["can_authorize_merge"])
         self.assertFalse(result["trusted_collector"])
+
+    @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_request_base_drift_stops_before_fetch(self):
+        p = policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid", return_value=1000
+        ), patch("tools.ci_local_pr_job._native_get", return_value=OWNER), patch(
+            "tools.ci_local_pr_job.read_snapshot", return_value=Snapshot(HEAD, OLD)
+        ), patch("tools.ci_local_pr_job._merge_base") as merge:
+            with self.assertRaisesRegex(JobError, "REQUEST_BASE_CHANGED"):
+                run_job(p, Path(td).resolve(), expected_base=BASE)
+            merge.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix" and Path("/usr/bin/systemd-run").is_file(),
+                         "Linux systemd local job")
+    def test_fixed_request_registration_and_dedup(self):
+        p = policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid", return_value=1000
+        ), patch("tools.ci_local_pr_job.observe_snapshot",
+                 return_value=Snapshot(HEAD, BASE)) as observe:
+            root=Path(td).resolve()
+            registry=root/"jobs.json"
+            registry.write_text(json.dumps({"schema_version":1,"jobs":[]}))
+            registry.chmod(0o600)
+            policy_path=root/"policy.json"
+            args=(p,policy_path,root,root,root)
+            self.assertEqual(register_request(*args,expected_base=BASE),"REQUEST_REGISTERED")
+            before=registry.read_bytes()
+            self.assertEqual(register_request(*args,expected_base=BASE),"ALREADY_REGISTERED")
+            self.assertEqual(registry.read_bytes(),before)
+            jobs=json.loads(before)["jobs"]
+            self.assertEqual(len(jobs),1)
+            job=jobs[0]
+            self.assertEqual(job["schedule"],{"type":"once"})
+            self.assertEqual(job["argv"][-2:],["--expected-base",BASE])
+            self.assertEqual(job["timeout_minutes"],5)
+            self.assertEqual(registry.stat().st_mode & 0o777,0o600)
+            # A previously reserved ID cannot be recreated by registry loss.
+            registry.write_text(json.dumps({"schema_version":1,"jobs":[]}))
+            state=root/"state.json"
+            state.write_text(json.dumps({job["id"]:{"status":"RUNNING"}}))
+            state.chmod(0o600)
+            with self.assertRaisesRegex(JobError,"REQUEST_ALREADY_RESERVED"):
+                register_request(*args,expected_base=BASE)
+            observe.return_value=Snapshot(HEAD,OLD)
+            with self.assertRaisesRegex(JobError,"REQUEST_BASE_CHANGED"):
+                register_request(*args,expected_base=BASE)
+
+    @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_registration_does_not_write_when_runner_busy(self):
+        p=policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid", return_value=1000
+        ), patch("tools.ci_local_pr_job.observe_snapshot",return_value=Snapshot(HEAD,BASE)), patch(
+            "tools.ci_local_pr_job.local_autorunner.acquire",return_value=None):
+            root=Path(td).resolve()
+            with self.assertRaisesRegex(JobError,"AUTORUNNER_BUSY"):
+                register_request(p,root/"policy.json",root,root,root,expected_base=BASE)
+            self.assertFalse((root/"jobs.json").exists())
+
+    @unittest.skipUnless(os.name == "posix" and Path("/usr/bin/systemd-run").is_file(),
+                         "Linux systemd local job")
+    def test_runner_generated_state_private_under_normal_umask(self):
+        from tools import local_autorunner
+        p = policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid", return_value=1000
+        ), patch("tools.ci_local_pr_job.observe_snapshot",
+                 return_value=Snapshot(HEAD, BASE)) as observe:
+            root=Path(td).resolve()
+            registry=root/"jobs.json"
+            state=root/"state.json"
+            old_umask=os.umask(0o022)
+            try:
+                local_autorunner.save(registry, {"schema_version":1,"jobs":[]})
+                args=(p,root/"policy.json",root,root,root)
+                self.assertEqual(register_request(*args,expected_base=BASE),"REQUEST_REGISTERED")
+                jobs=local_autorunner.jobs_from(registry)
+                def execute(job):
+                    self.assertEqual(state.stat().st_mode & 0o777,0o600)
+                    self.assertEqual(json.loads(state.read_text())[job["id"]]["status"],"RUNNING")
+                    return 0
+                self.assertEqual(local_autorunner.dispatch(jobs,root,run=execute),0)
+                self.assertEqual(state.stat().st_mode & 0o777,0o600)
+                self.assertEqual(register_request(*args,expected_base=BASE),"ALREADY_REGISTERED")
+                observe.return_value=Snapshot(HEAD, OLD)
+                self.assertEqual(register_request(*args,expected_base=OLD),"REQUEST_REGISTERED")
+                self.assertEqual(len(local_autorunner.jobs_from(registry)),2)
+            finally:
+                os.umask(old_umask)

@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import sys
 import time
 import signal
@@ -37,11 +38,30 @@ def stamp(t):
 def load(path, default):
     return json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else default
 
-def save(path, value):
+def save(path, value, *, validate=None):
+    """Publish private state atomically, including durable POSIX reservation."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
-    tmp.replace(path)
+    fd, name = tempfile.mkstemp(prefix="."+path.name+".", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if validate is not None:
+            validate(tmp)
+        os.replace(tmp, path)
+        if os.name == "posix":
+            dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
 
 def jobs_from(path):
     cfg = load(path, None)
