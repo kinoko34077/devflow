@@ -1,0 +1,360 @@
+"""One fixed, operator-selected PR verification outside GitHub Actions.
+
+Source-only local job entry. The protected launcher owns the policy digest and
+paths, and must supply an approved source/version and resource envelope. This
+does not register a job, authenticate a remote issuer, grant Private access,
+authorize a merge, publish a Check, or establish native-CI equivalence.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
+
+from tools.ci_local_python import PythonVerifyRecipe, run_python_verify
+from tools.devflow_mcp_core import GitHubReader
+from tools.github_http_boundary import require_github_api_url
+from tools.github_issue_trust import is_trusted_principal
+from tools.safe_dispatch_contract import parse_json_object
+
+_OWNER = "kinoko34077"
+_REPO = re.compile(r"kinoko34077/[a-z0-9][a-z0-9_.-]{0,99}\Z")
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_VERSION = re.compile(r"3\.[0-9]+\.[0-9]+\Z")
+_MODULE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*\Z")
+_MAX_ARCHIVE = 128 * 1024**2
+_MAX_JSON = 16 * 1024**2
+_GH = "/usr/bin/gh"
+_GIT = "/usr/bin/git"
+
+
+class JobError(ValueError):
+    """Finite, non-secret error code."""
+
+
+def _match(pattern, value):
+    return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def _obj(value):
+    return value if type(value) is dict else {}
+
+
+def _private_dir(path: Path) -> Path:
+    try:
+        info = path.lstat()
+        if (not path.is_absolute() or path.resolve(strict=True) != path
+                or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise JobError("PRIVATE_DIRECTORY_REQUIRED")
+    except (OSError, RuntimeError):
+        raise JobError("PRIVATE_DIRECTORY_REQUIRED") from None
+    return path
+
+
+def _private_open(path: Path, max_bytes: int):
+    _private_dir(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077 or not 0 < info.st_size <= max_bytes):
+            raise JobError("PRIVATE_FILE_INVALID")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@dataclass(frozen=True)
+class RuntimeAsset:
+    version: str
+    archive: Path
+    sha256: str
+
+
+@dataclass(frozen=True)
+class Policy:
+    repository: str
+    repository_id: int
+    private: bool
+    pr: int
+    head: str
+    recipe: PythonVerifyRecipe
+    assets: tuple[RuntimeAsset, ...]
+    digest: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    head: str
+    base: str
+
+
+def parse_policy(raw: bytes, expected_sha256: str) -> Policy:
+    if (not _match(_SHA256, expected_sha256)
+            or hashlib.sha256(raw).hexdigest() != expected_sha256):
+        raise JobError("POLICY_DIGEST_MISMATCH")
+    obj = parse_json_object(raw.decode("utf-8"), max_bytes=8192)
+    keys = {"schema", "repository", "repository_id", "private", "pr", "head",
+            "workflow_blob", "cli_module", "runtime_assets"}
+    repo = obj.get("repository")
+    if (set(obj) != keys or obj.get("schema") != "local-python-pr-job.v1"
+            or not _match(_REPO, repo) or ".." in repo or repo.endswith(".git")
+            or not _positive(obj["repository_id"]) or type(obj["private"]) is not bool
+            or not _positive(obj["pr"]) or not _match(_SHA, obj["head"])
+            or not _match(_SHA, obj["workflow_blob"]) or not _match(_MODULE, obj["cli_module"])):
+        raise JobError("POLICY_INVALID")
+    assets = obj["runtime_assets"]
+    if type(assets) is not list or not 1 <= len(assets) <= 3:
+        raise JobError("POLICY_INVALID")
+    parsed = []
+    for item in assets:
+        if (type(item) is not dict or set(item) != {"version", "archive", "sha256"}
+                or not _match(_VERSION, item["version"]) or not _match(_SHA256, item["sha256"])
+                or type(item["archive"]) is not str or not Path(item["archive"]).is_absolute()
+                or Path(item["archive"]).suffixes[-2:] != [".tar", ".gz"]):
+            raise JobError("RUNTIME_ASSET_INVALID")
+        parsed.append(RuntimeAsset(item["version"], Path(item["archive"]), item["sha256"]))
+    versions = tuple(a.version for a in parsed)
+    if len(set(versions)) != len(versions):
+        raise JobError("POLICY_INVALID")
+    recipe = PythonVerifyRecipe(obj["workflow_blob"], versions, obj["cli_module"])
+    return Policy(repo, obj["repository_id"], obj["private"], obj["pr"], obj["head"],
+                  recipe, tuple(parsed), expected_sha256)
+
+
+def _host_env():
+    # Use only the existing native gh session/config or already supplied token.
+    # Git configuration injection and credential logging are not inherited.
+    allowed = ("HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN")
+    env = {k: os.environ[k] for k in allowed if k in os.environ}
+    env.update(PATH="/usr/bin:/bin", GH_PROMPT_DISABLED="1",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+               GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+    return env
+
+
+def _native_get(policy: Policy, url: str, _headers=None) -> dict:
+    require_github_api_url(url)
+    parts = urlsplit(url)
+    allowed = f"/repos/{policy.repository}"
+    if (parts.query or not (parts.path == "/user" or
+            parts.path == allowed + f"/pulls/{policy.pr}" or
+            parts.path == allowed + "/branches/main" or
+            re.fullmatch(re.escape(allowed) + r"/compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}", parts.path))):
+        raise JobError("NATIVE_READ_SCOPE_DENIED")
+    proc = subprocess.run(
+        [_GH, "api", "--hostname", "github.com", "--method", "GET",
+         "-H", "Accept: application/vnd.github+json", parts.path.lstrip("/")],
+        env=_host_env(), stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=30, check=False,
+    )
+    if proc.returncode or len(proc.stdout) > _MAX_JSON:
+        raise JobError("NATIVE_READ_UNAVAILABLE")
+    return parse_json_object(proc.stdout.decode("utf-8"), max_bytes=_MAX_JSON)
+
+
+def _owner(user):
+    return (type(user) is dict and is_trusted_principal({"user": user})
+            and user.get("login") == _OWNER and user.get("type") == "User")
+
+
+def _repo_matches(value, policy: Policy):
+    repo = _obj(value)
+    return (repo.get("full_name") == policy.repository
+            and _positive(repo.get("id")) and repo["id"] == policy.repository_id
+            and repo.get("private") is policy.private and _owner(repo.get("owner")))
+
+
+def read_snapshot(reader, policy: Policy) -> Snapshot:
+    pr = reader.get_pull_request(policy.repository, policy.pr)
+    base, head = _obj(pr.get("base")), _obj(pr.get("head"))
+    if (pr.get("html_url") != f"https://github.com/{policy.repository}/pull/{policy.pr}"
+            or not _positive(pr.get("number")) or pr["number"] != policy.pr
+            or pr.get("state") != "open" or pr.get("merged") is not False
+            or not _owner(pr.get("user"))
+            or not _repo_matches(base.get("repo"), policy)
+            or not _repo_matches(head.get("repo"), policy)
+            or base.get("ref") != "main" or _obj(base.get("repo")).get("default_branch") != "main"
+            or head.get("sha") != policy.head):
+        raise JobError("PR_SCOPE_OR_HEAD_CHANGED")
+    # The PR base snapshot / synthetic merge ref can be stale. Use the
+    # authenticated current target branch, not the embedded base SHA.
+    current = reader.get_branch_head(policy.repository, "main")
+    if not _match(_SHA, current):
+        raise JobError("LIVE_BASE_UNKNOWN")
+    return Snapshot(policy.head, current)
+
+
+def _merge_base(policy: Policy, snapshot: Snapshot, get):
+    result = get(f"https://api.github.com/repos/{policy.repository}/compare/"
+                 f"{snapshot.base}...{snapshot.head}")
+    ancestor = _obj(result.get("merge_base_commit")).get("sha")
+    if (_obj(result.get("base_commit")).get("sha") != snapshot.base
+            or not _match(_SHA, ancestor)):
+        raise JobError("MERGE_BASE_UNVERIFIED")
+    return ancestor
+
+
+def _git(repo: Path, *args, timeout=90):
+    proc = subprocess.run(
+        [_GIT, "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+         "-c", "http.followRedirects=false", "-C", str(repo), *args],
+        env=_host_env(), stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=timeout, check=False,
+    )
+    if proc.returncode:
+        raise JobError("GIT_STEP_FAILED")
+    return proc.stdout
+
+
+def _object_sha(raw):
+    value = raw.decode("ascii").strip()
+    if not _match(_SHA, value):
+        raise JobError("GIT_IDENTITY_INVALID")
+    return value
+
+
+def assemble_candidate(git_repo: Path, source: Path, snapshot: Snapshot, merge_base: str) -> str:
+    for sha in (snapshot.base, snapshot.head, merge_base):
+        if not _match(_SHA, sha) or _object_sha(_git(git_repo, "rev-parse", sha + "^{commit}")) != sha:
+            raise JobError("FETCHED_COMMIT_MISMATCH")
+    tree = _object_sha(_git(git_repo, "merge-tree", "--write-tree",
+                            "--merge-base=" + merge_base, snapshot.base, snapshot.head))
+    _git(git_repo, "read-tree", tree)
+    _git(git_repo, "checkout-index", "--all", "--prefix=" + str(source) + "/")
+    return tree
+
+
+def _materialize(policy, snapshot, merge_base, directory):
+    repo, source = directory / "git", directory / "candidate"
+    repo.mkdir()
+    source.mkdir()
+    _git(repo, "init", "-q", "--template=")
+    _git(repo, "-c", "credential.helper=", "-c", "credential.helper=!/usr/bin/gh auth git-credential",
+         "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+         "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1",
+         f"https://github.com/{policy.repository}.git",
+         *dict.fromkeys((snapshot.base, snapshot.head, merge_base)), timeout=180)
+    return repo, source, assemble_candidate(repo, source, snapshot, merge_base)
+
+
+def _runtime(asset: RuntimeAsset, directory: Path) -> Path:
+    # Copy and verify the archive bytes, then extract that same private copy.
+    # No network or candidate-provided dependencies at runtime.
+    target = directory / asset.version
+    target.mkdir()
+    copy = target / "runtime.tar.gz"
+    digest, size = hashlib.sha256(), 0
+    with _private_open(asset.archive, _MAX_ARCHIVE) as src, copy.open("xb") as dst:
+        while chunk := src.read(1024**2):
+            size += len(chunk)
+            if size > _MAX_ARCHIVE:
+                raise JobError("RUNTIME_ASSET_TOO_LARGE")
+            digest.update(chunk)
+            dst.write(chunk)
+    if digest.hexdigest() != asset.sha256:
+        raise JobError("RUNTIME_ASSET_DIGEST_MISMATCH")
+    with tarfile.open(copy, "r:gz") as archive:
+        archive.extractall(target, filter="data")
+    copy.unlink()
+    return target / "python"
+
+
+def run_job(policy: Policy, work_root: Path) -> dict:
+    if os.name != "posix" or os.geteuid() == 0:
+        raise JobError("UNSUPPORTED_HOST")
+    _private_dir(work_root)
+    get = lambda url, headers=None: _native_get(policy, url, headers)
+    reader = GitHubReader(transport=get)
+    if not _owner(get("https://api.github.com/user")):
+        raise JobError("LOCAL_OWNER_UNVERIFIED")
+    before = read_snapshot(reader, policy)
+    ancestor = _merge_base(policy, before, get)
+    with tempfile.TemporaryDirectory(prefix="local-ci-", dir=work_root) as name:
+        directory = Path(name)
+        git_repo, source, tree = _materialize(policy, before, ancestor, directory)
+        runtimes = {a.version: _runtime(a, directory) for a in policy.assets}
+        measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes)
+        if not _owner(get("https://api.github.com/user")):
+            raise JobError("LOCAL_OWNER_UNVERIFIED")
+        after = read_snapshot(reader, policy)
+    if before != after:
+        raise JobError("PR_CANDIDATE_CHANGED_DURING_EXECUTION")
+    if measurement.tree_sha != tree or measurement.workflow_blob != policy.recipe.workflow_blob:
+        raise JobError("MEASUREMENT_IDENTITY_MISMATCH")
+    return {
+        "schema": "local-ci-measurement.v2",
+        "repository": policy.repository, "repository_id": policy.repository_id,
+        "pr": policy.pr, "head": before.head, "base": before.base, "merge_base": ancestor,
+        "policy_sha256": policy.digest,
+        "runtime_archives": {a.version: a.sha256 for a in policy.assets},
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "measurement": asdict(measurement),
+        "native_ci": False, "can_authorize_merge": False,
+        "trusted_collector": False,
+    }
+
+
+def write_receipt(path: Path, receipt: dict) -> None:
+    _private_dir(path.parent)
+    # Same-directory atomic, exclusive publication. Never overwrite a receipt
+    # from another attempt or expose a partially written success record.
+    fd, name = tempfile.mkstemp(prefix=".ci-receipt-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(receipt, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(name, path, follow_symlinks=False)
+    finally:
+        os.unlink(name)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--policy", type=Path, required=True)
+    p.add_argument("--policy-sha256", required=True)
+    p.add_argument("--work-root", type=Path, required=True)
+    p.add_argument("--receipt", type=Path, required=True)
+    args = p.parse_args(argv)
+    try:
+        _private_dir(args.receipt.parent)
+        if os.path.lexists(args.receipt):
+            raise JobError("RECEIPT_ALREADY_EXISTS")
+        with _private_open(args.policy, 8192) as f:
+            raw = f.read(8193)
+        policy = parse_policy(raw, args.policy_sha256)
+        receipt = run_job(policy, args.work_root)
+        write_receipt(args.receipt, receipt)
+        good = receipt["measurement"]["all_steps_success"]
+        print("LOCAL_VERIFICATION_PASS" if good else "LOCAL_VERIFICATION_FAILED")
+        return 0 if good else 1
+    except JobError as exc:
+        print("HOLD " + str(exc))
+        return 2
+    except Exception:
+        # Native/OS/tar/parse errors must not expose source, paths or credentials.
+        print("HOLD LOCAL_JOB_UNAVAILABLE")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,162 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from dataclasses import replace
+from unittest.mock import Mock, patch
+
+from tools.ci_local_pr_job import (
+    JobError, Snapshot, _merge_base, _native_get, _runtime, _private_open,
+    assemble_candidate, parse_policy, read_snapshot, write_receipt, run_job,
+)
+from tools.ci_local_python import LocalVerification
+
+OWNER = {"id": 79015263, "login": "kinoko34077", "type": "User"}
+REPO = "kinoko34077/example"
+HEAD, BASE, OLD, TREE = (x * 40 for x in "abcd")
+
+
+def policy_bytes(**changes):
+    obj = {"schema": "local-python-pr-job.v1", "repository": REPO,
+           "repository_id": 42, "private": True, "pr": 7, "head": HEAD,
+           "workflow_blob": "e" * 40, "cli_module": "example.cli",
+           "runtime_assets": [{"version": "3.11.18", "archive": "/private/python.tar.gz",
+                               "sha256": "f" * 64}]}
+    obj.update(changes)
+    raw = json.dumps(obj).encode()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def policy(**changes):
+    return parse_policy(*policy_bytes(**changes))
+
+
+def pr_data():
+    repo = {"id": 42, "full_name": REPO, "private": True, "owner": OWNER,
+            "default_branch": "main"}
+    return {"number": 7, "html_url": f"https://github.com/{REPO}/pull/7",
+            "state": "open", "merged": False, "user": OWNER,
+            "base": {"ref": "main", "sha": OLD, "repo": dict(repo)},
+            "head": {"sha": HEAD, "repo": dict(repo)}}
+
+
+class EntryTests(unittest.TestCase):
+    def test_policy_digest_and_exact_schema(self):
+        raw, digest = policy_bytes()
+        self.assertEqual(parse_policy(raw, digest).head, HEAD)
+        with self.assertRaisesRegex(JobError, "POLICY_DIGEST_MISMATCH"):
+            parse_policy(raw, "0" * 64)
+        for changes in ({"repository": "someone/example"}, {"repository": "kinoko34077/example.git"},
+                        {"head": "main"}, {"pr": True}, {"command": "shell"},
+                        {"runtime_assets": []}, {"cli_module": "example;ls"}):
+            with self.subTest(changes=changes):
+                with self.assertRaises(JobError):
+                    policy(**changes)
+
+    def test_live_base_not_stale_embedded_base(self):
+        reader = Mock()
+        reader.get_pull_request.return_value = pr_data()
+        reader.get_branch_head.return_value = BASE
+        self.assertEqual(read_snapshot(reader, policy()), Snapshot(HEAD, BASE))
+        reader.get_branch_head.assert_called_once_with(REPO, "main")
+
+    def test_drift_fork_visibility_identity_denied(self):
+        for mutate in (lambda p: p["head"].update(sha=OLD),
+                       lambda p: p["head"]["repo"].update(id=43),
+                       lambda p: p["base"]["repo"].update(private=False),
+                       lambda p: p.update(user={"id": 7, "login": "kinoko34077", "type": "User"}),
+                       lambda p: p.update(state="closed"),
+                       lambda p: p["base"].update(ref="other")):
+            pr = pr_data()
+            mutate(pr)
+            reader = Mock()
+            reader.get_pull_request.return_value = pr
+            with self.assertRaisesRegex(JobError, "PR_SCOPE_OR_HEAD_CHANGED"):
+                read_snapshot(reader, policy())
+            reader.get_branch_head.assert_not_called()
+
+    def test_exact_merge_base(self):
+        get = Mock(return_value={"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": OLD}})
+        self.assertEqual(_merge_base(policy(), Snapshot(HEAD, BASE), get), OLD)
+        get.assert_called_once_with(f"https://api.github.com/repos/{REPO}/compare/{BASE}...{HEAD}")
+        get.return_value["base_commit"]["sha"] = OLD
+        with self.assertRaisesRegex(JobError, "MERGE_BASE_UNVERIFIED"):
+            _merge_base(policy(), Snapshot(HEAD, BASE), get)
+
+    def test_native_get_scope(self):
+        with patch("tools.ci_local_pr_job.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b"{}"
+            _native_get(policy(), f"https://api.github.com/repos/{REPO}/pulls/7")
+            self.assertEqual(run.call_args.args[0][:6],
+                             ["/usr/bin/gh", "api", "--hostname", "github.com", "--method", "GET"])
+            for url in (f"https://api.github.com/repos/{REPO}/pulls/8",
+                        f"https://api.github.com/repos/{REPO}/issues",
+                        "https://example.com/user",
+                        f"https://api.github.com/repos/{REPO}/pulls/7?x=1"):
+                with self.assertRaises(ValueError):
+                    _native_get(policy(), url)
+            self.assertEqual(run.call_count, 1)
+
+    @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_runtime_digest_and_exclusive_receipt(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            asset = d / "python.tar.gz"
+            asset.write_bytes(b"bad archive")
+            asset.chmod(0o600)
+            with self.assertRaisesRegex(JobError, "RUNTIME_ASSET_DIGEST_MISMATCH"):
+                _runtime(replace(policy().assets[0], archive=asset), d)
+            receipt = d / "receipt.json"
+            write_receipt(receipt, {"native_ci": False})
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                write_receipt(receipt, {"native_ci": True})
+            self.assertEqual(json.loads(receipt.read_text()), {"native_ci": False})
+            asset.chmod(0o644)
+            with self.assertRaisesRegex(JobError, "PRIVATE_FILE_INVALID"):
+                _private_open(asset, 100)
+            link = d / "link"
+            link.symlink_to(asset)
+            with self.assertRaises(OSError):
+                _private_open(link, 100)
+
+    @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_job_reobserves_before_receipt(self):
+        p = policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid", return_value=1000
+        ), patch("tools.ci_local_pr_job._native_get", return_value=OWNER), patch(
+            "tools.ci_local_pr_job.read_snapshot", side_effect=[Snapshot(HEAD, BASE), Snapshot(HEAD, OLD)]
+        ), patch("tools.ci_local_pr_job._merge_base", return_value=OLD), patch(
+            "tools.ci_local_pr_job._materialize", return_value=(Path(td), Path(td), TREE)
+        ), patch("tools.ci_local_pr_job._runtime", return_value=Path(td)), patch(
+            "tools.ci_local_pr_job.run_python_verify",
+            return_value=LocalVerification(TREE, p.recipe.workflow_blob, (), True),
+        ):
+            with self.assertRaisesRegex(JobError, "PR_CANDIDATE_CHANGED_DURING_EXECUTION"):
+                run_job(p, Path(td).resolve())
+
+    @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_job_receipt_is_not_native_or_authorizing(self):
+        p = policy()
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid", return_value=1000
+        ), patch("tools.ci_local_pr_job._native_get", return_value=OWNER), patch(
+            "tools.ci_local_pr_job.read_snapshot", return_value=Snapshot(HEAD, BASE)
+        ) as read, patch("tools.ci_local_pr_job._merge_base", return_value=OLD), patch(
+            "tools.ci_local_pr_job._materialize", return_value=(Path(td), Path(td), TREE)
+        ), patch("tools.ci_local_pr_job._runtime", return_value=Path(td)), patch(
+            "tools.ci_local_pr_job.run_python_verify",
+            return_value=LocalVerification(TREE, p.recipe.workflow_blob, (), True),
+        ):
+            result = run_job(p, Path(td).resolve())
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual((result["head"], result["base"], result["merge_base"]), (HEAD, BASE, OLD))
+        self.assertEqual(result["measurement"]["tree_sha"], TREE)
+        self.assertFalse(result["native_ci"])
+        self.assertFalse(result["can_authorize_merge"])
+        self.assertFalse(result["trusted_collector"])
