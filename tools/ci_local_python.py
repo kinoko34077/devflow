@@ -12,6 +12,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -140,14 +141,76 @@ def verify_materialized_tree(git_repository: Path, source: Path, tree_sha: str,
         raise LocalVerificationError("MATERIALIZED_TREE_INCOMPLETE")
 
 
-def _sandbox(source: Path, runtime: Path) -> list[str]:
+# The supported local stdlib/Git recipe requires only these host files.
+# Freeze actual bytes in the protected work directory; do not bind all host
+# executable/library directories. This is intentionally Linux x86-64 only.
+_HOST_FILES = {
+    "usr/bin/git": "/usr/bin/git",
+    "usr/bin/sh": "/usr/bin/dash",
+    "usr/lib64/ld-linux-x86-64.so.2": "/lib64/ld-linux-x86-64.so.2",
+    **{"usr/lib/x86_64-linux-gnu/" + name: "/usr/lib/x86_64-linux-gnu/" + name
+       for name in ("libc.so.6", "libcrypt.so.1", "libdl.so.2", "libm.so.6",
+                    "libpthread.so.0", "librt.so.1", "libutil.so.1",
+                    "libpcre2-8.so.0", "libz.so.1", "libgcc_s.so.1")},
+}
+
+
+def snapshot_host_profile(root: Path) -> Path:
+    """Copy the fixed, trusted system-file set once per needed verification."""
+    if os.name != "posix" or os.uname().machine != "x86_64":
+        raise LocalVerificationError("UNSUPPORTED_LOCAL_HOST_PROFILE")
+    root.mkdir(mode=0o700)
+    for name, original in _HOST_FILES.items():
+        path = Path(original).resolve(strict=True)
+        dst = root / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("rb") as src:
+            before = os.fstat(src.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                    or before.st_mode & 0o022):
+                raise LocalVerificationError("UNTRUSTED_HOST_PROFILE_SOURCE")
+            with dst.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            after = os.fstat(src.fileno())
+            if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+                    before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size,
+                                            after.st_mtime_ns, after.st_ctime_ns):
+                raise LocalVerificationError("HOST_PROFILE_SOURCE_CHANGED")
+            dst.chmod(0o555 if before.st_mode & 0o111 else 0o444)
+    host_profile_files(root)
+    return root
+
+
+def host_profile_files(root: Path) -> dict[str, Path]:
+    """Reject any unmeasured executable, symlink, or extra mounted file."""
+    root = _directory(root)
+    expected = {Path(name) for name in _HOST_FILES}
+    expected_dirs = {p for name in expected for p in name.parents if p != Path(".")}
+    seen = set()
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs:
+            path = Path(folder) / name
+            if path.is_symlink() or path.relative_to(root) not in expected_dirs:
+                raise LocalVerificationError("HOST_PROFILE_EXTRA_DIRECTORY")
+        for name in files:
+            path = Path(folder) / name
+            relative = path.relative_to(root)
+            info = path.lstat()
+            if (relative not in expected or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid() or info.st_mode & 0o222):
+                raise LocalVerificationError("HOST_PROFILE_INVALID_FILE")
+            seen.add(relative)
+    if seen != expected:
+        raise LocalVerificationError("HOST_PROFILE_INCOMPLETE")
+    return {str(name): root / name for name in sorted(expected)}
+
+
+def _sandbox(source: Path, runtime: Path, host_root: Path) -> list[str]:
     args = ["/usr/bin/prlimit", "--cpu=120:125", "--as=1073741824:1073741824",
             "--fsize=33554432:33554432", "--core=0:0", "--",
             "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
             "--cap-drop", "ALL", "--clearenv",
-            "--ro-bind", "/usr/lib", "/usr/lib",
-            "--ro-bind", "/usr/lib64", "/usr/lib64",
-            "--ro-bind", "/usr/bin", "/usr/bin",
+            "--ro-bind", str(host_root / "usr"), "/usr",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--symlink", "usr/bin", "/bin",
             "--ro-bind", str(runtime), "/runtime",
@@ -162,8 +225,6 @@ def _sandbox(source: Path, runtime: Path) -> list[str]:
             "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",
             "--setenv", "GIT_TERMINAL_PROMPT", "0",
             "--chdir", "/candidate"]
-    if Path("/usr/share/git-core").is_dir():
-        args += ["--ro-bind", "/usr/share/git-core", "/usr/share/git-core"]
     return args
 
 
@@ -191,7 +252,7 @@ def _run(args: list[str], argv: list[str], deadline: int) -> tuple[int, bytes, i
 
 def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                       recipe: PythonVerifyRecipe,
-                      runtimes: dict[str, Path]) -> LocalVerification:
+                      runtimes: dict[str, Path], *, host_root: Path) -> LocalVerification:
     """Run fixed matrix steps on Linux, returning non-authorizing measurements.
 
     Runtime roots must be previously verified against their immutable supply.
@@ -217,10 +278,14 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                 or not (runtime / "bin/python3").is_file()
                 or not (runtime / "bin/python3").resolve().is_relative_to(runtime)):
             raise LocalVerificationError("INVALID_RUNTIME")
+    host_root = _directory(host_root)
+    if any(not _separate(host_root, path) for path in (git_repository, source, *runtimes.values())):
+        raise LocalVerificationError("HOST_PROFILE_NOT_SEPARATE")
+    host_profile_files(host_root)
     verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)
     steps = []
     for version in recipe.versions:
-        sandbox = _sandbox(source, runtimes[version])
+        sandbox = _sandbox(source, runtimes[version], host_root)
         rc, output, _ = _run(sandbox, ["-I", "-B", "-c",
                                       "import sys; print(sys.version.split()[0])"], 15)
         if rc or output.strip() != version.encode("ascii"):
@@ -239,6 +304,7 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                                     hashlib.sha256(output).hexdigest(), count, elapsed))
             if rc:
                 break
+    host_profile_files(host_root)
     verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)
     return LocalVerification(tree_sha, recipe.workflow_blob, tuple(steps),
                              len(steps) == 3 * len(recipe.versions)

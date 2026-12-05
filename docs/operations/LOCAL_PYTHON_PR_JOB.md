@@ -19,3 +19,7 @@ CIには固定30分周期を設けない。保護された要求発行側が、�
 ### 一回要求の登録入口
 
 既存の承認側が必要保証の不足を判定した時点でのみ、同じCLIの `--enqueue-state-dir STATE --receipt-dir RECEIPTS --expected-base FULL_SHA` を指定する（既存のpolicy/work-root引数も必要）。定期監視を追加しない。現在のowner/PR/head/baseを確認し、固定policyと候補から一意なIDを決定、既存runner.lockの下で同じjobs.jsonへ一回要求を登録する。登録済み・予約済み・結果存在時は再登録しない。次の既存tickで起動し、実行開始時にも要求baseを照合する。任意PR本文や外部未認証イベントから直接呼ばない。CI必要性の判断は既存#1121側の責務であり、この入口は自動merge・正式な証拠受入を付与しない。
+
+## 実行環境の縮小と測定
+
+固定stdlib/Git保証は Linux x86-64 のPython standalone archiveと、必要なGit/sh・loader・共有libraryの固定集合だけをprivate作業領域へコピーしread-onlyで供給する。ホスト/usr全体はbindしない。候補はこの集合や実行recipeを指定できない。#1121の既存測定器により実mounted file bytes、固定recipe、確認済みruntime archive digest、固定policy、kernel/platform/launcherを前後照合し、v3測定にlocal_execution_inputsを付す。kernel・ホスト管理者・保護launcherは信頼基盤。これはローカル固有保証の測定であり、hosted image等価性・第三者認証済みreceipt・正式merge権限ではない。既存Public分析専用worker、権限、credential、native gateを変更しない。

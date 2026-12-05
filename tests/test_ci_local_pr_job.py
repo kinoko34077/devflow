@@ -13,6 +13,7 @@ from tools.ci_local_pr_job import (
     assemble_candidate, parse_policy, read_snapshot, write_receipt, run_job, register_request,
 )
 from tools.ci_local_python import LocalVerification
+from tools.ci_github_evidence import ExecutionInputs
 
 OWNER = {"id": 79015263, "login": "kinoko34077", "type": "User"}
 REPO = "kinoko34077/example"
@@ -134,6 +135,9 @@ class EntryTests(unittest.TestCase):
         ), patch("tools.ci_local_pr_job._merge_base", return_value=OLD), patch(
             "tools.ci_local_pr_job._materialize", return_value=(Path(td), Path(td), TREE)
         ), patch("tools.ci_local_pr_job._runtime", return_value=Path(td)), patch(
+            "tools.ci_local_pr_job.snapshot_host_profile", return_value=Path(td)
+        ), patch("tools.ci_local_pr_job._local_input_measurement",
+                 return_value=ExecutionInputs(TREE, *("f"*64,)*4)), patch(
             "tools.ci_local_pr_job.run_python_verify",
             return_value=LocalVerification(TREE, p.recipe.workflow_blob, (), True),
         ):
@@ -150,6 +154,9 @@ class EntryTests(unittest.TestCase):
         ) as read, patch("tools.ci_local_pr_job._merge_base", return_value=OLD), patch(
             "tools.ci_local_pr_job._materialize", return_value=(Path(td), Path(td), TREE)
         ), patch("tools.ci_local_pr_job._runtime", return_value=Path(td)), patch(
+            "tools.ci_local_pr_job.snapshot_host_profile", return_value=Path(td)
+        ), patch("tools.ci_local_pr_job._local_input_measurement",
+                 return_value=ExecutionInputs(TREE, *("f"*64,)*4)), patch(
             "tools.ci_local_pr_job.run_python_verify",
             return_value=LocalVerification(TREE, p.recipe.workflow_blob, (), True),
         ):
@@ -160,6 +167,8 @@ class EntryTests(unittest.TestCase):
         self.assertFalse(result["native_ci"])
         self.assertFalse(result["can_authorize_merge"])
         self.assertFalse(result["trusted_collector"])
+        self.assertEqual(result["schema"],"local-ci-measurement.v3")
+        self.assertEqual(result["local_execution_inputs"]["tree_sha"],TREE)
 
     @unittest.skipUnless(os.name == "posix", "Linux local job")
     def test_request_base_drift_stops_before_fetch(self):
