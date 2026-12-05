@@ -243,3 +243,16 @@ class LocalVerifyTests(unittest.TestCase):
         f.chmod(0o444)
         with self.assertRaisesRegex(LocalVerificationError,"HOST_PROFILE_ALIAS_MISMATCH"):
             host_profile_files(self.host)
+
+    def test_failed_step_output_only_is_preserved(self):
+        failures=[]
+        with patch("tools.ci_local_python.os.geteuid", return_value=1000), patch(
+            "tools.ci_local_python._run",
+            side_effect=[(0,b"3.11.18\n",1),(1,b"Ran 1 test in 0.1s\nFAILED",2)],
+        ):
+            result=run_python_verify(self.repo,self.source,self.tree,self.recipe,
+                                     {"3.11.18":self.runtime},host_root=self.host,
+                                     failure_sink=lambda *args:failures.append(args))
+        self.assertFalse(result.all_steps_success)
+        self.assertEqual(failures,[("3.11.18","unit",b"Ran 1 test in 0.1s\nFAILED")])
+        self.assertEqual(result.steps[0].output_sha256,hashlib.sha256(failures[0][2]).hexdigest())
