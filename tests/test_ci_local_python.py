@@ -50,6 +50,13 @@ class LocalVerifyTests(unittest.TestCase):
         verify_materialized_tree(self.repo, self.source, self.tree, self.workflow)
         with self.assertRaisesRegex(LocalVerificationError, "WORKFLOW_BLOB_MISMATCH"):
             verify_materialized_tree(self.repo, self.source, self.tree, "a" * 40)
+        empty = self.source / "src/untracked"
+        empty.mkdir()
+        with self.assertRaisesRegex(LocalVerificationError, "UNEXPECTED_MATERIALIZED_DIRECTORY"):
+            verify_materialized_tree(self.repo, self.source, self.tree, self.workflow)
+        empty.rmdir()
+        with self.assertRaisesRegex(LocalVerificationError, "TREE_IDENTITY_UNVERIFIED"):
+            verify_materialized_tree(self.repo, self.source, self.workflow, self.workflow)
         extra = self.source / "src/untracked.py"
         extra.touch()
         with self.assertRaisesRegex(LocalVerificationError, "UNEXPECTED_MATERIALIZED_ENTRY"):
