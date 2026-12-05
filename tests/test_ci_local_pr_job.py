@@ -314,3 +314,50 @@ class EntryTests(unittest.TestCase):
                 sink("../escape","unit",b"x")
             with self.assertRaisesRegex(JobError,"FAILURE_LOG_INVALID"):
                 sink("3.11.18","other",b"x")
+
+    @unittest.skipUnless(os.name == "posix" and Path("/usr/bin/systemd-run").is_file(),
+                         "Linux systemd local job")
+    def test_measured_request_identity_tracks_all_inputs_not_base(self):
+        p=policy()
+        original=ExecutionInputs(TREE,*("f"*64,)*4)
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid",return_value=1000
+        ), patch("tools.ci_local_pr_job.observe_snapshot",return_value=Snapshot(HEAD,BASE)) as obs, patch(
+            "tools.ci_local_pr_job.measure_input_group",return_value=original.recipe_sha256):
+            root=Path(td).resolve()
+            reg=root/"jobs.json"
+            reg.write_text(json.dumps({"schema_version":1,"jobs":[]}))
+            reg.chmod(0o600)
+            args=(p,root/"policy.json",root,root,root)
+            self.assertEqual(register_request(*args,expected_base=BASE,expected_inputs=original),"REQUEST_REGISTERED")
+            prior=json.loads(reg.read_bytes())["jobs"][0]
+            obs.return_value=Snapshot(HEAD,OLD)
+            self.assertEqual(register_request(*args,expected_base=OLD,expected_inputs=original),"ALREADY_REGISTERED")
+            changed=replace(original,environment_sha256="0"*64)
+            self.assertEqual(register_request(*args,expected_base=OLD,expected_inputs=changed),"REQUEST_REGISTERED")
+            rows=json.loads(reg.read_bytes())["jobs"]
+            self.assertEqual(len(rows),2)
+            self.assertEqual(rows[0],prior)
+            self.assertNotEqual(rows[0]["id"],rows[1]["id"])
+            self.assertIn("--expected-inputs-sha256",rows[1]["argv"])
+            self.assertNotIn("--expected-base",rows[1]["argv"])
+
+    @unittest.skipUnless(os.name == "posix","Linux local job")
+    def test_request_full_input_drift_stops_before_tests(self):
+        from tools.ci_local_pr_job import input_identity
+        p=policy()
+        original=ExecutionInputs(TREE,*("f"*64,)*4)
+        changed=replace(original,environment_sha256="0"*64)
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid",return_value=1000
+        ), patch("tools.ci_local_pr_job._native_get",return_value=OWNER), patch(
+            "tools.ci_local_pr_job.read_snapshot",return_value=Snapshot(HEAD,BASE)
+        ), patch("tools.ci_local_pr_job._merge_base",return_value=OLD),patch(
+            "tools.ci_local_pr_job._materialize",return_value=(Path(td),Path(td),TREE)
+        ), patch("tools.ci_local_pr_job._runtime",return_value=Path(td)),patch(
+            "tools.ci_local_pr_job.snapshot_host_profile",return_value=Path(td)
+        ), patch("tools.ci_local_pr_job._local_input_measurement",return_value=changed),patch(
+            "tools.ci_local_pr_job.run_python_verify") as run:
+            with self.assertRaisesRegex(JobError,"REQUEST_INPUTS_CHANGED"):
+                run_job(p,Path(td).resolve(),expected_inputs_sha256=input_identity(original))
+            run.assert_not_called()

@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 from tools.ci_local_python import (PythonVerifyRecipe, run_python_verify,
                                    snapshot_host_profile, host_profile_files)
-from tools.ci_github_evidence import measure_execution_input_files, measure_input_group
+from tools.ci_github_evidence import ExecutionInputs, measure_execution_input_files, measure_input_group
 from tools.devflow_mcp_core import GitHubReader
 from tools.github_http_boundary import require_github_api_url
 from tools.github_issue_trust import is_trusted_principal
@@ -336,7 +336,8 @@ def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directo
 
 
 def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None,
-            expected_recipe_sha256: str | None = None, failure_sink=None) -> dict:
+            expected_recipe_sha256: str | None = None,
+            expected_inputs_sha256: str | None = None, failure_sink=None) -> dict:
     if os.name != "posix" or os.geteuid() == 0:
         raise JobError("UNSUPPORTED_HOST")
     _private_dir(work_root)
@@ -344,6 +345,8 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
             not _match(_SHA256, expected_recipe_sha256)
             or measure_input_group(_local_recipe_files()) != expected_recipe_sha256):
         raise JobError("REQUEST_RECIPE_CHANGED")
+    if expected_inputs_sha256 is not None and not _match(_SHA256, expected_inputs_sha256):
+        raise JobError("REQUEST_INPUTS_INVALID")
     get = lambda url, headers=None: _native_get(policy, url, headers)
     reader = GitHubReader(transport=get)
     if not _owner(get("https://api.github.com/user")):
@@ -360,6 +363,8 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
         inputs = _local_input_measurement(tree, policy, host_root, directory)
         if expected_recipe_sha256 is not None and inputs.recipe_sha256 != expected_recipe_sha256:
             raise JobError("REQUEST_RECIPE_CHANGED")
+        if expected_inputs_sha256 is not None and input_identity(inputs) != expected_inputs_sha256:
+            raise JobError("REQUEST_INPUTS_CHANGED")
         measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes,
                                         host_root=host_root, failure_sink=failure_sink)
         if inputs != _local_input_measurement(tree, policy, host_root, directory):
@@ -425,8 +430,53 @@ def private_failure_sink(receipt: Path):
     return save_failure
 
 
+def input_identity(inputs: ExecutionInputs) -> str:
+    if type(inputs) is not ExecutionInputs or not inputs.valid():
+        raise JobError("REQUEST_INPUTS_INVALID")
+    return hashlib.sha256(json.dumps(asdict(inputs), sort_keys=True,
+                                    separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def request_spec(policy: Policy, policy_path: Path, work_root: Path, receipt_dir: Path,
+                 *, expected_base: str, recipe_sha256: str, cwd: Path,
+                 expected_inputs: ExecutionInputs | None = None) -> dict:
+    """Single canonical registration contract; retain v2 for historical reads.
+
+    v3 is keyed by the full measured guarantee, not the base commit. The
+    fixed head/scope is still in the protected policy. Equivalent trees
+    across base changes coalesce; changed environment/dependencies do not.
+    """
+    if not _match(_SHA, expected_base) or not _match(_SHA256, recipe_sha256):
+        raise JobError("REQUEST_IDENTITY_INVALID")
+    identity = {"schema": "local-ci-request.v2", "policy": policy.digest,
+                "recipe_sha256": recipe_sha256, "repository": policy.repository,
+                "pr": policy.pr, "head": policy.head, "base": expected_base}
+    extra = ["--expected-base", expected_base]
+    if expected_inputs is not None:
+        digest = input_identity(expected_inputs)
+        if expected_inputs.recipe_sha256 != recipe_sha256:
+            raise JobError("REQUEST_RECIPE_CHANGED")
+        identity.pop("base")
+        identity.update(schema="local-ci-request.v3", inputs_sha256=digest)
+        extra = ["--expected-inputs-sha256", digest]
+    ident = hashlib.sha256(json.dumps(identity, sort_keys=True,
+                                      separators=(",", ":")).encode("ascii")).hexdigest()
+    receipt = receipt_dir / (ident + ".json")
+    return {
+        "id": ident, "enabled": True, "schedule": {"type": "once"},
+        "argv": ["/usr/bin/systemd-run", "--user", "--scope", "--quiet",
+                 "-p", "MemoryMax=1073741824", "-p", "TasksMax=64",
+                 "-p", "CPUQuota=100%", "-p", "RuntimeMaxSec=300", "/usr/bin/python3", "-B", "-m",
+                 "tools.ci_local_pr_job", "--policy", str(policy_path),
+                 "--policy-sha256", policy.digest, "--work-root", str(work_root),
+                 "--receipt", str(receipt), "--expected-recipe-sha256", recipe_sha256, *extra],
+        "cwd": str(cwd), "timeout_minutes": 5,
+    }
+
+
 def register_request(policy: Policy, policy_path: Path, work_root: Path,
-                     state_dir: Path, receipt_dir: Path, *, expected_base: str) -> str:
+                     state_dir: Path, receipt_dir: Path, *, expected_base: str,
+                     expected_inputs: ExecutionInputs | None = None) -> str:
     """Register one already-needed, owner-selected CI request on the existing runner.
 
     The protected caller selects a missing guarantee before invoking this.
@@ -445,29 +495,12 @@ def register_request(policy: Policy, policy_path: Path, work_root: Path,
     snapshot = observe_snapshot(policy)
     if snapshot.base != expected_base:
         raise JobError("REQUEST_BASE_CHANGED")
-    # The exact policy (including approved runtime archive digests), repo,
-    # PR, head and base are part of the stable attempt identity. A new ID
-    # must not be chosen merely because a retry or a clock tick occurred.
     recipe_sha256 = measure_input_group(_local_recipe_files())
-    identity = hashlib.sha256(json.dumps(
-        {"schema": "local-ci-request.v2", "policy": policy.digest,
-         "recipe_sha256": recipe_sha256,
-         "repository": policy.repository, "pr": policy.pr,
-         "head": snapshot.head, "base": snapshot.base},
-        sort_keys=True, separators=(",", ":"),
-    ).encode("ascii")).hexdigest()
+    job = request_spec(policy, policy_path, work_root, receipt_dir,
+                       expected_base=snapshot.base, recipe_sha256=recipe_sha256,
+                       cwd=Path(__file__).resolve().parents[1], expected_inputs=expected_inputs)
+    identity = job["id"]
     receipt = receipt_dir / (identity + ".json")
-    job = {
-        "id": identity, "enabled": True, "schedule": {"type": "once"},
-        "argv": ["/usr/bin/systemd-run", "--user", "--scope", "--quiet",
-                 "-p", "MemoryMax=1073741824", "-p", "TasksMax=64",
-                 "-p", "CPUQuota=100%", "-p", "RuntimeMaxSec=300", "/usr/bin/python3", "-B", "-m",
-                 "tools.ci_local_pr_job", "--policy", str(policy_path),
-                 "--policy-sha256", policy.digest, "--work-root", str(work_root),
-                 "--receipt", str(receipt), "--expected-recipe-sha256", recipe_sha256,
-                 "--expected-base", expected_base],
-        "cwd": str(Path(__file__).resolve().parents[1]), "timeout_minutes": 5,
-    }
     # One registry and one lock. No secondary queue or reservation store.
     lock = local_autorunner.acquire(state_dir / "runner.lock")
     if lock is None:
@@ -512,6 +545,7 @@ def main(argv=None):
     p.add_argument("--receipt-dir", type=Path)
     p.add_argument("--expected-base")
     p.add_argument("--expected-recipe-sha256")
+    p.add_argument("--expected-inputs-sha256")
     args = p.parse_args(argv)
     try:
         if args.expected_base is not None and not _match(_SHA, args.expected_base):
@@ -524,7 +558,7 @@ def main(argv=None):
             raw = f.read(8193)
         policy = parse_policy(raw, args.policy_sha256)
         if args.enqueue_state_dir is not None:
-            if args.expected_recipe_sha256 is not None:
+            if args.expected_recipe_sha256 is not None or args.expected_inputs_sha256 is not None:
                 raise JobError("UNEXPECTED_REQUEST_RECIPE")
             if args.receipt_dir is None or args.expected_base is None:
                 raise JobError("REQUEST_BASE_AND_RECEIPT_DIR_REQUIRED")
@@ -536,6 +570,7 @@ def main(argv=None):
             raise JobError("UNEXPECTED_RECEIPT_DIR")
         receipt = run_job(policy, args.work_root, expected_base=args.expected_base,
                           expected_recipe_sha256=args.expected_recipe_sha256,
+                          expected_inputs_sha256=args.expected_inputs_sha256,
                           failure_sink=private_failure_sink(args.receipt))
         write_receipt(args.receipt, receipt)
         good = receipt["measurement"]["all_steps_success"]

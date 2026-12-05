@@ -31,3 +31,5 @@ Git初期化の必要な互換性を保つため、標準templates/info/exclude�
 ## 保護された既存callerからの必要性判定
 
 `python -m tools.ci_local_demand` は既存owner-hostの認証済み直接観測を前提に、独立に固定した成功receipt digestと一回予約を照合し、現在候補・実環境・検証済みruntime archiveを再測定して既存#1121比較器へ渡す。CLIは通常の候補やremote eventに公開しない。既存実行結果をその場でhashして真正性とするのは禁止。信頼基盤は既存管理host/認証済みcollectorであり、同UID任意processやhost侵害に耐える第三者attestationではない。比較結果はnative CI/merge authorityではない。必要性RUNかつ既許可local routeを保護callerが明示選択し、既存のfresh billing UI観測がblockedを示す場合のみ `--enqueue-if-needed` で既存登録器へ接続する。その他はHOLD又はread-only判定。新timerや自動権限は追加しない。
+
+一回要求v3は全ExecutionInputs（実tree・recipe・環境・依存・policy）のdigestを既存登録器に渡して同一保証をcoalesceする。baseのみの変化はIDに含めず、実行開始時に現在のbaseから合成して全入力digestを照合し、不一致なら試験前にHOLD。v2の過去予約は同一request_specで復元照合し保持する。新規登録はfresh billing UIに加えexact headの現native run/jobをGETし、active・成功・開始済み試験・不足/変化した観測があればHOLD。native状態を改変しない。

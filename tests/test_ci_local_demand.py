@@ -41,7 +41,8 @@ class DemandTests(unittest.TestCase):
         with patch.object(demand,"witnessed_receipt",return_value=self.receipt), patch.object(
             demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),changed)), patch.object(
             demand.job,"register_request",return_value="REQUEST_REGISTERED") as reg, patch.object(
-            demand,"get_configured_billing_observation",return_value={"status":"UNKNOWN"}) as billing:
+            demand,"get_configured_billing_observation",return_value={"status":"UNKNOWN"}) as billing, patch.object(
+            demand,"native_route_inactive",return_value=False) as native:
             result=demand.assess_and_register(*self.args,now=self.now)
             self.assertEqual(result["action"],"RUN")
             self.assertEqual(result["changed_inputs"],["tree_sha"])
@@ -49,8 +50,11 @@ class DemandTests(unittest.TestCase):
             self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration"],"HOLD")
             reg.assert_not_called()
             billing.return_value={"status":"INCLUDED_COMPUTE_AT_OR_ABOVE_LIMIT_AND_BUDGET_BLOCKED"}
+            self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration_reason"],"NATIVE_ROUTE_ACTIVE_OR_UNKNOWN")
+            reg.assert_not_called()
+            native.return_value=True
             self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration"],"REQUEST_REGISTERED")
-            reg.assert_called_once()
+            reg.assert_called_once_with(self.p,self.policy_path,self.root,self.root,self.root,expected_base=BASE,expected_inputs=changed)
 
     def test_missing_or_invalid_witness_never_measures_or_enqueues(self):
         with patch.object(demand,"witnessed_receipt",side_effect=JobError("WITNESS_DIGEST_MISMATCH")),patch.object(
@@ -100,3 +104,24 @@ class DemandTests(unittest.TestCase):
             demand.witnessed_receipt(*args,now=self.now)
         with self.assertRaisesRegex(JobError,"WITNESS_STEPS_INVALID"):
             demand.witnessed_receipt(*args[:-1],hashlib.sha256(path.read_bytes()).hexdigest(),now=self.now)
+
+    def test_native_route_recovered_started_or_incomplete_holds(self):
+        from tests.test_ci_local_pr_job import OWNER
+        repo={"id":self.p.repository_id,"full_name":self.p.repository,"private":True,"owner":OWNER}
+        run={"id":11,"run_number":1,"run_attempt":1,"head_sha":HEAD,"event":"pull_request",
+             "path":".github/workflows/verify.yml","repository":repo,"status":"completed","conclusion":"failure"}
+        packet={"total_count":1,"workflow_runs":[run]}
+        row={"id":22,"run_id":11,"head_sha":HEAD,"run_attempt":1,"status":"completed",
+             "conclusion":"failure","runner_id":None,"runner_name":"","steps":[]}
+        jobs={"total_count":1,"jobs":[row]}
+        with patch.object(demand,"_native_read",side_effect=[packet,jobs,packet]):
+            self.assertTrue(demand.native_route_inactive(self.p))
+        for altered in (dict(packet,total_count=2),
+                        dict(packet,workflow_runs=[dict(run,status="in_progress")]),
+                        dict(packet,workflow_runs=[dict(run,conclusion="success")])):
+            with patch.object(demand,"_native_read",return_value=altered):
+                self.assertFalse(demand.native_route_inactive(self.p))
+        with patch.object(demand,"_native_read",side_effect=[packet,dict(jobs,jobs=[dict(row,runner_id=1,steps=[{}])])]):
+            self.assertFalse(demand.native_route_inactive(self.p))
+        with patch.object(demand,"_native_read",side_effect=[packet,jobs,dict(packet,total_count=2)]):
+            self.assertFalse(demand.native_route_inactive(self.p))
