@@ -8,6 +8,21 @@
       "png192": "icon-192.png",
       "png512": "icon-512.png",
       "manifest": "manifest.webmanifest"
+    },
+    {
+      "entry": "kaep/index.html",
+      "svg": "kaep-icon.svg",
+      "touch": "kaep/apple-touch-icon.png",
+      "png192": "kaep/icon-192.png",
+      "png512": "kaep/icon-512.png",
+      "manifest": "kaep/manifest.webmanifest",
+      "createManifest": {
+        "name": "KAEP依頼一覧",
+        "short_name": "KAEP",
+        "start_url": "./index.html",
+        "scope": "./",
+        "display": "standalone"
+      }
     }
   ]
 }
