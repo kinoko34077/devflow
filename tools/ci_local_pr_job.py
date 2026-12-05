@@ -335,6 +335,64 @@ def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directo
     )
 
 
+def _native_read(policy: Policy, suffix: str) -> dict:
+    """Read-only native status, with fixed suffixes built below, not request URLs."""
+    proc=subprocess.run(
+        ["/usr/bin/gh","api","--hostname","github.com","--method","GET",
+         "-H","Accept: application/vnd.github+json",f"repos/{policy.repository}/{suffix}"],
+        env=_host_env(),stdin=subprocess.DEVNULL,capture_output=True,
+        timeout=30,check=False)
+    if proc.returncode or len(proc.stdout)>_MAX_JSON:
+        raise JobError("NATIVE_CI_STATUS_UNAVAILABLE")
+    return parse_json_object(proc.stdout.decode("utf-8"),max_bytes=_MAX_JSON)
+
+
+def native_route_inactive(policy: Policy) -> bool:
+    """Do not start fallback over an active/successful or started native test.
+
+    This observes current native execution state only, not current quota or
+    permission to select a fallback automatically. The fixed local route is
+    already selected by the protected, authorized caller.
+    """
+    suffix=f"actions/workflows/verify.yml/runs?head_sha={policy.head}&event=pull_request&per_page=100"
+    try:
+        packet=_native_read(policy,suffix)
+        runs=packet.get("workflow_runs")
+        if (type(runs) is not list or not runs
+                or type(packet.get("total_count")) is not int or packet["total_count"]!=len(runs)):
+            return False
+        if any(type(r) is not dict or r.get("head_sha")!=policy.head
+               or r.get("event")!="pull_request" or r.get("path")!=".github/workflows/verify.yml"
+               or not _repo_matches(r.get("repository"),policy)
+               or not _positive(r.get("id")) or not _positive(r.get("run_number"))
+               or not _positive(r.get("run_attempt"))
+               or r.get("status")!="completed"
+               for r in runs):
+            return False
+        latest=max(runs,key=lambda r:r["run_number"])
+        if latest.get("conclusion")!="failure":
+            return False
+        ident=latest["id"]
+        jobs=_native_read(policy,f"actions/runs/{ident}/jobs?filter=latest&per_page=100")
+        rows=jobs.get("jobs")
+        if (type(rows) is not list or not rows or type(jobs.get("total_count")) is not int
+                or jobs["total_count"]!=len(rows)):
+            return False
+        if any(type(r) is not dict or not _positive(r.get("id"))
+               or r.get("run_id")!=ident or r.get("head_sha")!=policy.head
+               or r.get("run_attempt")!=latest["run_attempt"]
+               or r.get("status")!="completed" or r.get("conclusion") not in ("failure","cancelled")
+               or "runner_id" not in r or r["runner_id"] not in (None,0)
+               or "runner_name" not in r or r["runner_name"] not in (None,"")
+               or r.get("steps")!=[]
+               for r in rows) or not any(r["conclusion"]=="failure" for r in rows):
+            return False
+        # Re-list the current head after jobs to detect a recovery/new attempt.
+        return _native_read(policy,suffix)==packet
+    except (ValueError,TypeError,KeyError,OSError,RuntimeError,subprocess.SubprocessError):
+        return False
+
+
 def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None,
             expected_recipe_sha256: str | None = None,
             expected_inputs_sha256: str | None = None, failure_sink=None) -> dict:
@@ -365,6 +423,9 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
             raise JobError("REQUEST_RECIPE_CHANGED")
         if expected_inputs_sha256 is not None and input_identity(inputs) != expected_inputs_sha256:
             raise JobError("REQUEST_INPUTS_CHANGED")
+        if (expected_inputs_sha256 is not None and policy.private
+                and not native_route_inactive(policy)):
+            raise JobError("NATIVE_ROUTE_ACTIVE_OR_UNKNOWN")
         measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes,
                                         host_root=host_root, failure_sink=failure_sink)
         if inputs != _local_input_measurement(tree, policy, host_root, directory):

@@ -361,3 +361,24 @@ class EntryTests(unittest.TestCase):
             with self.assertRaisesRegex(JobError,"REQUEST_INPUTS_CHANGED"):
                 run_job(p,Path(td).resolve(),expected_inputs_sha256=input_identity(original))
             run.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix","Linux local job")
+    def test_native_recovery_after_queue_stops_before_tests(self):
+        from tools.ci_local_pr_job import input_identity
+        p=policy()
+        inputs=ExecutionInputs(TREE,*("f"*64,)*4)
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid",return_value=1000
+        ), patch("tools.ci_local_pr_job._native_get",return_value=OWNER), patch(
+            "tools.ci_local_pr_job.read_snapshot",return_value=Snapshot(HEAD,BASE)
+        ), patch("tools.ci_local_pr_job._merge_base",return_value=OLD),patch(
+            "tools.ci_local_pr_job._materialize",return_value=(Path(td),Path(td),TREE)
+        ), patch("tools.ci_local_pr_job._runtime",return_value=Path(td)),patch(
+            "tools.ci_local_pr_job.snapshot_host_profile",return_value=Path(td)
+        ), patch("tools.ci_local_pr_job._local_input_measurement",return_value=inputs),patch(
+            "tools.ci_local_pr_job.native_route_inactive",return_value=False) as native,patch(
+            "tools.ci_local_pr_job.run_python_verify") as run:
+            with self.assertRaisesRegex(JobError,"NATIVE_ROUTE_ACTIVE_OR_UNKNOWN"):
+                run_job(p,Path(td).resolve(),expected_inputs_sha256=input_identity(inputs))
+            native.assert_called_once_with(p)
+            run.assert_not_called()

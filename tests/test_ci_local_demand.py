@@ -30,26 +30,22 @@ class DemandTests(unittest.TestCase):
     def test_equivalent_skips_registration_even_when_requested(self):
         with patch.object(demand,"witnessed_receipt",return_value=self.receipt), patch.object(
             demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),self.inputs)), patch.object(
-            demand.job,"register_request") as reg, patch.object(demand,"get_configured_billing_observation") as billing:
+            demand.job,"register_request") as reg, patch.object(demand.job,"native_route_inactive") as native:
             result=demand.assess_and_register(*self.args,enqueue=True,now=self.now)
             self.assertEqual(result["action"],"REUSE_CANDIDATE")
             reg.assert_not_called()
-            billing.assert_not_called()
+            native.assert_not_called()
 
-    def test_changed_inputs_require_fresh_route_and_explicit_enqueue(self):
+    def test_changed_inputs_require_current_native_state_and_explicit_enqueue(self):
         changed=replace(self.inputs,tree_sha="a"*40)
         with patch.object(demand,"witnessed_receipt",return_value=self.receipt), patch.object(
             demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),changed)), patch.object(
             demand.job,"register_request",return_value="REQUEST_REGISTERED") as reg, patch.object(
-            demand,"get_configured_billing_observation",return_value={"status":"UNKNOWN"}) as billing, patch.object(
-            demand,"native_route_inactive",return_value=False) as native:
+            demand.job,"native_route_inactive",return_value=False) as native:
             result=demand.assess_and_register(*self.args,now=self.now)
             self.assertEqual(result["action"],"RUN")
             self.assertEqual(result["changed_inputs"],["tree_sha"])
-            billing.assert_not_called()
-            self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration"],"HOLD")
-            reg.assert_not_called()
-            billing.return_value={"status":"INCLUDED_COMPUTE_AT_OR_ABOVE_LIMIT_AND_BUDGET_BLOCKED"}
+            native.assert_not_called()
             self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration_reason"],"NATIVE_ROUTE_ACTIVE_OR_UNKNOWN")
             reg.assert_not_called()
             native.return_value=True
@@ -114,14 +110,14 @@ class DemandTests(unittest.TestCase):
         row={"id":22,"run_id":11,"head_sha":HEAD,"run_attempt":1,"status":"completed",
              "conclusion":"failure","runner_id":None,"runner_name":"","steps":[]}
         jobs={"total_count":1,"jobs":[row]}
-        with patch.object(demand,"_native_read",side_effect=[packet,jobs,packet]):
-            self.assertTrue(demand.native_route_inactive(self.p))
+        with patch.object(demand.job,"_native_read",side_effect=[packet,jobs,packet]):
+            self.assertTrue(demand.job.native_route_inactive(self.p))
         for altered in (dict(packet,total_count=2),
                         dict(packet,workflow_runs=[dict(run,status="in_progress")]),
                         dict(packet,workflow_runs=[dict(run,conclusion="success")])):
-            with patch.object(demand,"_native_read",return_value=altered):
-                self.assertFalse(demand.native_route_inactive(self.p))
-        with patch.object(demand,"_native_read",side_effect=[packet,dict(jobs,jobs=[dict(row,runner_id=1,steps=[{}])])]):
-            self.assertFalse(demand.native_route_inactive(self.p))
-        with patch.object(demand,"_native_read",side_effect=[packet,jobs,dict(packet,total_count=2)]):
-            self.assertFalse(demand.native_route_inactive(self.p))
+            with patch.object(demand.job,"_native_read",return_value=altered):
+                self.assertFalse(demand.job.native_route_inactive(self.p))
+        with patch.object(demand.job,"_native_read",side_effect=[packet,dict(jobs,jobs=[dict(row,runner_id=1,steps=[{}])])]):
+            self.assertFalse(demand.job.native_route_inactive(self.p))
+        with patch.object(demand.job,"_native_read",side_effect=[packet,jobs,dict(packet,total_count=2)]):
+            self.assertFalse(demand.job.native_route_inactive(self.p))
