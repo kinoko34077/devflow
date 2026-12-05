@@ -20,7 +20,7 @@ from tools import local_autorunner
 from tools.ci_github_evidence import (
     ExecutionInputs, TrustedLocalExecutionReceipt, assess_local_execution_verification,
 )
-from tools.ci_local_python import snapshot_host_profile, verify_materialized_tree
+from tools.ci_local_python import snapshot_host_profile, verify_materialized_tree, verification_steps
 from tools.safe_dispatch_contract import parse_json_object
 
 _GUARANTEE = job._FULL_GUARANTEE
@@ -112,7 +112,7 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
             or measurement.get("can_authorize_merge") is not False):
         raise job.JobError("WITNESS_MEASUREMENT_INVALID")
     steps = measurement["steps"]
-    expected = [(v, step) for v in policy.recipe.versions for step in ("unit","compile","cli")]
+    expected = [(v, step) for v in policy.recipe.versions for step, _ in verification_steps(policy.recipe)]
     if (type(steps) is not list or len(steps) != len(expected)
             or any(type(s) is not dict or (s.get("version"),s.get("step")) != pair
                    or type(s.get("exit_code")) is not int or s["exit_code"] != 0

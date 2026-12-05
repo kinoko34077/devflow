@@ -34,8 +34,17 @@ class PythonVerifyRecipe:
     # Supplied by protected policy, not interpreted from a candidate workflow.
     workflow_blob: str
     versions: tuple[str, ...]
-    cli_module: str
+    cli_module: str | None
     timeout_seconds: int = 180
+
+
+def verification_steps(recipe: PythonVerifyRecipe):
+    """Closed, fixed command vocabulary; no candidate-supplied arguments."""
+    unit = ("unit", ["-m", "unittest", "discover", "-s", "tests", "-v"])
+    if recipe.cli_module is None:
+        return (unit,)
+    return (unit, ("compile", ["-m", "compileall", "-q", "src", "tests"]),
+            ("cli", ["-m", recipe.cli_module, "--help"]))
 
 
 @dataclass(frozen=True)
@@ -273,7 +282,8 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
     """
     if (type(recipe) is not PythonVerifyRecipe
             or not isinstance(recipe.workflow_blob, str) or not _SHA.fullmatch(recipe.workflow_blob)
-            or not isinstance(recipe.cli_module, str) or not _MODULE.fullmatch(recipe.cli_module)
+            or (recipe.cli_module is not None and (not isinstance(recipe.cli_module, str)
+                or not _MODULE.fullmatch(recipe.cli_module)))
             or type(recipe.versions) is not tuple or not 1 <= len(recipe.versions) <= 3
             or not all(isinstance(v, str) and _VERSION.fullmatch(v) for v in recipe.versions)
             or len(set(recipe.versions)) != len(recipe.versions)
@@ -304,11 +314,7 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
             if failure_sink is not None:
                 failure_sink(version, "runtime", output)
             raise LocalVerificationError("RUNTIME_VERSION_UNVERIFIED")
-        for label, argv in (
-            ("unit", ["-m", "unittest", "discover", "-s", "tests", "-v"]),
-            ("compile", ["-m", "compileall", "-q", "src", "tests"]),
-            ("cli", ["-m", recipe.cli_module, "--help"]),
-        ):
+        for label, argv in verification_steps(recipe):
             rc, output, elapsed = _run(sandbox, argv, recipe.timeout_seconds)
             match = re.search(rb"Ran (\d+) tests? in", output) if label == "unit" else None
             count = int(match.group(1)) if match else None
@@ -323,5 +329,5 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
     host_profile_files(host_root)
     verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)
     return LocalVerification(tree_sha, recipe.workflow_blob, tuple(steps),
-                             len(steps) == 3 * len(recipe.versions)
+                             len(steps) == len(verification_steps(recipe)) * len(recipe.versions)
                              and all(step.exit_code == 0 for step in steps))

@@ -256,3 +256,15 @@ class LocalVerifyTests(unittest.TestCase):
         self.assertFalse(result.all_steps_success)
         self.assertEqual(failures,[("3.11.18","unit",b"Ran 1 test in 0.1s\nFAILED")])
         self.assertEqual(result.steps[0].output_sha256,hashlib.sha256(failures[0][2]).hexdigest())
+
+    def test_unit_only_executes_no_unrequested_steps(self):
+        from dataclasses import replace
+        recipe=replace(self.recipe,cli_module=None)
+        with patch("tools.ci_local_python.os.geteuid",return_value=1000),patch(
+            "tools.ci_local_python._run",side_effect=[(0,b"3.11.18\n",1),(0,b"Ran 2 tests in 0.1s\nOK",2)]
+        ) as run:
+            result=run_python_verify(self.repo,self.source,self.tree,recipe,
+                                      {"3.11.18":self.runtime},host_root=self.host)
+        self.assertTrue(result.all_steps_success)
+        self.assertEqual([s.step for s in result.steps],["unit"])
+        self.assertEqual(run.call_count,2)

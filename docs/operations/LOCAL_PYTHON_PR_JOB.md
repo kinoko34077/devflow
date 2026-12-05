@@ -37,3 +37,7 @@ Git初期化の必要な互換性を保つため、標準templates/info/exclude�
 ## 検証対象の実投影（限定保証）
 
 既定の v1 全tree保証は維持する。保護された明示選択Private policy v2には `source_roots`（昇順の重複なしtop-level名、.github/src/tests必須）を指定可能。既存Git合成treeからその実tree entryだけを `git mktree` で新しいtreeへ投影してcheckoutし、既存全blob/mode/extra-file検証・readonly sandboxをその投影treeに適用する。非選択データは試験から見えない。これは `fixed-local-stdlib-git-projection.v1` という別保証であり、旧全tree成功を転用せず、対象ごとの必要入力・互換性・代表実測を別途受入する。候補からscopeを選ばない。欠落root・不正entry・全tree合成競合はHOLD。receiptのhead/base/merge-baseは実合成時の原典、測定treeは投影treeのみ。baseが実行中に進んでも固定head再確認済みの過去測定は保存し、最新候補との同等性は主張しない。現在入力観測中にbaseが進んだ場合だけ1回、新baseの実投影を再計算し一致・観測安定を要求。実行登録後のbase進行は全入力pinで実行直前照合する。新しい保証の実本番採用・正式gate・Private全体への展開は別の受入。データ整合性/全tree保証を省略したとは扱わない。
+
+## 単体試験だけの固定保証
+
+明示選択Private policy v3 (`local-python-pr-job.v3`, `cli_module: null`) は全treeを既存検証器で実測し、固定unittest工程だけを指定済みPython版ごとに実行する。保証IDは `fixed-local-stdlib-unit.v1`。既存v1/v2のcompile/CLI工程を省略せず、別保証として区別する。receipt受入も同じ固定工程一覧を使用する。任意コマンド・候補指定の実行引数・依存installを許容しない。既存native gateの代替承認ではない。
