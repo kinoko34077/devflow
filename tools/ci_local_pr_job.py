@@ -19,7 +19,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from tools.ci_local_python import (PythonVerifyRecipe, run_python_verify,
                                    snapshot_host_profile, host_profile_files)
@@ -203,15 +203,52 @@ def _native_get(policy: Policy, url: str, _headers=None) -> dict:
             parts.path == allowed + "/branches/main" or
             re.fullmatch(re.escape(allowed) + r"/compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}", parts.path))):
         raise JobError("NATIVE_READ_SCOPE_DENIED")
+    return _native_json(parts.path.lstrip("/"))
+
+
+def _native_json(endpoint: str, *, error: str = "NATIVE_READ_UNAVAILABLE") -> dict:
+    """Existing host gh GET transport, after the caller's closed scope check."""
     proc = subprocess.run(
         [_GH, "api", "--hostname", "github.com", "--method", "GET",
-         "-H", "Accept: application/vnd.github+json", parts.path.lstrip("/")],
+         "-H", "Accept: application/vnd.github+json", endpoint],
         env=_host_env(), stdin=subprocess.DEVNULL, capture_output=True,
         timeout=30, check=False,
     )
     if proc.returncode or len(proc.stdout) > _MAX_JSON:
-        raise JobError("NATIVE_READ_UNAVAILABLE")
+        raise JobError(error)
     return parse_json_object(proc.stdout.decode("utf-8"), max_bytes=_MAX_JSON)
+
+
+def _package_native_get(pin: str, url: str, _headers=None) -> dict:
+    """Read only the existing resolver's fixed public source evidence.
+
+    Reuse the authenticated owner-host gh session, not an anonymous REST
+    allowance or a token extracted into Python. The candidate sees neither.
+    """
+    require_github_api_url(url)
+    parts = urlsplit(url)
+    prefix = "/repos/kinoko34077/devflow/"
+    if not _match(_SHA, pin) or not parts.path.startswith(prefix) or parts.fragment:
+        raise JobError("PACKAGE_NATIVE_READ_SCOPE_DENIED")
+    suffix = parts.path[len(prefix):]
+    try:
+        query = parse_qs(parts.query, strict_parsing=True, keep_blank_values=True)
+    except ValueError:
+        raise JobError("PACKAGE_NATIVE_READ_SCOPE_DENIED") from None
+    if re.fullmatch(r"actions/workflows/[1-9][0-9]*/runs", suffix):
+        allowed = (set(query) == {"head_sha", "event", "branch", "per_page"}
+                   and query["head_sha"] == [pin] and query["event"] == ["push"]
+                   and query["per_page"] == ["100"]
+                   and len(query["branch"]) == 1 and 0 < len(query["branch"][0]) <= 255)
+    elif re.fullmatch(r"actions/runs/[1-9][0-9]*/jobs", suffix):
+        allowed = query == {"filter": ["latest"], "per_page": ["100"]}
+    elif re.fullmatch(r"actions/runs/[1-9][0-9]*", suffix) or suffix == "git/commits/" + pin:
+        allowed = not parts.query
+    else:
+        allowed = False
+    if not allowed:
+        raise JobError("PACKAGE_NATIVE_READ_SCOPE_DENIED")
+    return _native_json(parts.path.lstrip("/") + ("?" + parts.query if parts.query else ""))
 
 
 def _owner(user):
@@ -386,7 +423,9 @@ def _stage_policy_package(policy: Policy, directory: Path) -> FixedPackage | Non
     raw = policy.package_policy
     if type(raw) is not bytes:
         raise JobError("PACKAGE_POLICY_INVALID")
-    return stage_fixed_package(GitHubReader.from_env(), approved_policy=raw,
+    reader = GitHubReader(transport=lambda url, headers=None:
+                          _package_native_get(policy.package_commit, url, headers))
+    return stage_fixed_package(reader, approved_policy=raw,
                                approved_digest=hashlib.sha256(raw).hexdigest(),
                                commit=policy.package_commit, work_root=directory)
 
@@ -449,14 +488,8 @@ def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directo
 
 def _native_read(policy: Policy, suffix: str) -> dict:
     """Read-only native status, with fixed suffixes built below, not request URLs."""
-    proc=subprocess.run(
-        ["/usr/bin/gh","api","--hostname","github.com","--method","GET",
-         "-H","Accept: application/vnd.github+json",f"repos/{policy.repository}/{suffix}"],
-        env=_host_env(),stdin=subprocess.DEVNULL,capture_output=True,
-        timeout=30,check=False)
-    if proc.returncode or len(proc.stdout)>_MAX_JSON:
-        raise JobError("NATIVE_CI_STATUS_UNAVAILABLE")
-    return parse_json_object(proc.stdout.decode("utf-8"),max_bytes=_MAX_JSON)
+    return _native_json(f"repos/{policy.repository}/{suffix}",
+                        error="NATIVE_CI_STATUS_UNAVAILABLE")
 
 
 def native_route_inactive(policy: Policy) -> bool:
