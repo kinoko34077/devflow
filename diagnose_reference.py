@@ -30,59 +30,36 @@ with tempfile.TemporaryDirectory(prefix="knt-diag-", dir=Path(os.environ["RUNNER
     original = subprocess.run
     def diagnostic(argv, *a, **kw):
         if argv[-1:] == ["verification"] and any(str(p).endswith("reference-cli.ps1") for p in argv):
-            index = next(i for i,p in enumerate(argv) if str(p).endswith("reference-cli.ps1"))
-            cli = Path(argv[index])
-            profile = cli.parents[2].parent / "reference-host-profile.ps1"
-            contents = profile.read_text(encoding="utf-8")
-            guard = '    if ($null -eq $code -or $code -ne 0 -or $response.Count -ne 1) { throw "Trusted host resolution failed" }'
-            assert contents.count(guard) == 1
-            diagnostic_guard = r'''    if ($null -eq $code -or $code -ne 0 -or $response.Count -ne 1) {
-        Write-Host ("DIAG_RESOLVER_EXIT=" + $code + " COUNT=" + $response.Count)
-        if ($response.Count -eq 1) {
-            try {
-                $diag = ([string]$response[0]) | ConvertFrom-Json -ErrorAction Stop
-                if ($diag.status -ceq "BLOCKED" -and $diag.reason -cmatch '^[A-Z_]{1,80}$') { Write-Host ("DIAG_RESOLVER_REASON=" + $diag.reason) }
-            } catch { Write-Host "DIAG_RESOLVER_JSON_INVALID" }
-        }
-        throw "Trusted host resolution failed"
-    }'''
-            before = '        $response = @(& $python @nativeArgs 2>$null)'
-            assert contents.count(before) == 1
-            contents = contents.replace(before, r'''        $Error.Clear()
-        $response = @(& $python @nativeArgs 2>$null)
-        if ($Error.Count -gt 0) {
-            $err = $Error[0]
-            Write-Host ("DIAG_NATIVE_TYPE=" + $err.Exception.GetType().Name)
-            if ($err.FullyQualifiedErrorId -cmatch '^[A-Za-z0-9_.+,]{1,160}$') { Write-Host ("DIAG_NATIVE_ID=" + $err.FullyQualifiedErrorId) }
-            if ($err.Exception.InnerException) {
-                Write-Host ("DIAG_INNER=" + $err.Exception.InnerException.GetType().Name)
-                if ($err.Exception.InnerException -is [ComponentModel.Win32Exception]) { Write-Host ("DIAG_WIN32=" + $err.Exception.InnerException.NativeErrorCode) }
-            }
-            foreach ($word in @("handle is invalid","Access is denied","cannot find","not recognized","redirect","standard input","working directory","not supported","incorrect function","parameter is incorrect")) {
-                if ($err.Exception.Message -like ("*" + $word + "*")) { Write-Host ("DIAG_NATIVE_CATEGORY=" + $word) }
-            }
-        }''')
-            profile.write_text(contents.replace(guard, diagnostic_guard), encoding="utf-8")
-            script = cli.read_text(encoding="utf-8")
-            marker = "catch {\n    # Resolver errors"
-            assert script.count(marker)==1
-            inserted = r'''catch {
-    $kind = $_.Exception.GetType().Name
-    Write-Host ("DIAG_TYPE=" + $kind)
-    $message = $_.Exception.Message
-    $categories = @("Trusted root is a reparse point","Invalid trusted local root","Trusted host profile unavailable","Invalid trusted host profile","Trusted host resolution failed","Trusted PowerShell executable unavailable","Isolated reference Git failed","Trusted host root and consumer must be independent","Invalid verification session","Reference Router","Path is outside","reparse","path too long","Access is denied","not recognized","Cannot bind","not loaded","running scripts is disabled")
-    for ($i=0; $i -lt $categories.Count; $i++) {
-        if ($message -like ("*" + $categories[$i] + "*")) { Write-Host ("DIAG_CATEGORY=" + $categories[$i]); break }
-    }
-    foreach ($match in [regex]::Matches([string]$_.ScriptStackTrace,'(?i)(reference-[a-z-]+\.ps1|path-containment\.ps1|knt\.ps1): line ([0-9]+)')) {
-        Write-Host ("DIAG_FRAME=" + $match.Groups[1].Value + ":" + $match.Groups[2].Value)
-    }
-    # Resolver errors'''
-            copy = cli.with_name("reference-cli-diagnostic.ps1")
-            copy.write_text(script.replace(marker, inserted), encoding="utf-8")
-            argv = list(argv)
-            argv[index] = str(copy)
+            # Exact admitted CLI, no patched Base or resolver. Probe native launch
+            # with a trivial fixed command, then use a pipe and external cwd.
+            cli = Path(next(p for p in argv if str(p).endswith("reference-cli.ps1")))
+            probe = root / "native-probe.ps1"
+            probe.write_text(r'''param([string]$Python)
+$ErrorActionPreference = "Continue"
+$global:LASTEXITCODE = $null
+$lines = @(& $Python -I -B -c 'print("PROBE_OK")' 2>$null)
+if ($global:LASTEXITCODE -eq 0 -and $lines.Count -eq 1 -and $lines[0] -ceq "PROBE_OK") { exit 0 }
+exit 1
+''', encoding="ascii")
+            command = [str(argv[0]), "-NoProfile", "-NonInteractive", "-File", str(probe), str(native.sys.executable)]
+            for label, cwd, use_pipe in (
+                ("original", kw["cwd"], False),
+                ("pipe", kw["cwd"], True),
+                ("outside", Path(os.environ["RUNNER_TEMP"]), False),
+                ("pipe_outside", Path(os.environ["RUNNER_TEMP"]), True),
+            ):
+                options = {"cwd": cwd, "env": kw["env"], "capture_output": True, "timeout": 20}
+                if use_pipe:
+                    options["input"] = b""
+                else:
+                    options["stdin"] = subprocess.DEVNULL
+                result = original(command, **options)
+                print(f"DIAG_PROBE_{label}={result.returncode}", flush=True)
+            kw["cwd"] = Path(os.environ["RUNNER_TEMP"])
+            kw.pop("stdin", None)
+            kw["input"] = b""
         return original(argv,*a,**kw)
     native.subprocess.run = diagnostic
     env = dict(os.environ, KNT_VERIFY_SOURCE_SHA=PIN, KNT_VERIFY_ACTION_PATH=str(source/"actions/reference-verify"))
     native.run_native_verify(env)
+    print("DIAG_FULL_CLI_AND_CLEANUP=PASS", flush=True)
