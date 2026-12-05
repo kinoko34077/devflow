@@ -3,12 +3,13 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
 from tools.ci_local_python import (
     LocalVerificationError, PythonVerifyRecipe, run_python_verify,
-    verify_materialized_tree,
+    verify_materialized_tree, _run, _sandbox,
 )
 
 
@@ -106,3 +107,113 @@ class LocalVerifyTests(unittest.TestCase):
                 run_python_verify(self.repo, self.source, self.tree, self.recipe,
                                   {"3.11.18": self.runtime})
         self.assertEqual(run.call_count, 1)
+
+    def test_git_replacement_cannot_relabel_tree(self):
+        # A replacement shares the reviewed workflow but changes source bytes.
+        file = self.repo / "src/example.py"
+        file.write_text("different\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        replacement = git(self.repo, "write-tree")
+        self.assertNotEqual(self.tree, replacement)
+        git(self.repo, "replace", self.tree, replacement)
+        verify_materialized_tree(self.repo, self.source, self.tree, self.workflow)
+        (self.source / "src/example.py").write_bytes(file.read_bytes())
+        with self.assertRaisesRegex(LocalVerificationError, "MATERIALIZED_BLOB_MISMATCH"):
+            verify_materialized_tree(self.repo, self.source, self.tree, self.workflow)
+
+    def test_tree_mode_and_symlink(self):
+        file = self.source / "src/example.py"
+        file.chmod(0o755)
+        with self.assertRaisesRegex(LocalVerificationError, "MATERIALIZED_BLOB_MISMATCH"):
+            verify_materialized_tree(self.repo, self.source, self.tree, self.workflow)
+        file.chmod(0o644)
+        file.unlink()
+        file.symlink_to(self.repo / "src/example.py")
+        with self.assertRaisesRegex(LocalVerificationError, "UNEXPECTED_MATERIALIZED_ENTRY"):
+            verify_materialized_tree(self.repo, self.source, self.tree, self.workflow)
+        file.unlink()
+        file.write_bytes((self.repo / "src/example.py").read_bytes())
+        (self.source / "extra_dir").symlink_to(self.repo, target_is_directory=True)
+        with self.assertRaisesRegex(LocalVerificationError, "UNEXPECTED_MATERIALIZED_DIRECTORY"):
+            verify_materialized_tree(self.repo, self.source, self.tree, self.workflow)
+
+    def test_root_recipe_and_runtime_denied(self):
+        with patch("tools.ci_local_python.os.geteuid", return_value=0), patch(
+            "tools.ci_local_python._run",
+        ) as run:
+            with self.assertRaisesRegex(LocalVerificationError, "UNSUPPORTED_HOST"):
+                run_python_verify(self.repo, self.source, self.tree, self.recipe,
+                                  {"3.11.18": self.runtime})
+            run.assert_not_called()
+        with patch("tools.ci_local_python.os.geteuid", return_value=1000), patch(
+            "tools.ci_local_python._run",
+        ) as run:
+            for recipe, runtimes, reason in (
+                (replace(self.recipe, timeout_seconds=181), {"3.11.18": self.runtime}, "INVALID_RECIPE"),
+                (replace(self.recipe, cli_module="example; false"), {"3.11.18": self.runtime}, "INVALID_RECIPE"),
+                (replace(self.recipe, versions=(None,)), {None: self.runtime}, "INVALID_RECIPE"),
+                (self.recipe, {}, "INVALID_RECIPE"),
+                (self.recipe, {"3.11.18": self.source}, "INVALID_RUNTIME"),
+                (self.recipe, {"3.11.18": self.repo}, "INVALID_RUNTIME"),
+                (self.recipe, {"3.11.18": self.runtime / "missing"}, "INVALID_HOST_DIRECTORY"),
+            ):
+                with self.subTest(reason=reason, recipe=recipe):
+                    with self.assertRaisesRegex(LocalVerificationError, reason):
+                        run_python_verify(self.repo, self.source, self.tree, recipe, runtimes)
+            run.assert_not_called()
+
+    def test_post_execution_tree_revalidation(self):
+        def fake_run(args, argv, deadline):
+            if "-c" in argv:
+                return 0, b"3.11.18\n", 1
+            if "unittest" in argv:
+                return 0, b"Ran 1 test in 0.1s\n", 2
+            if "--help" in argv:
+                (self.source / "src/example.py").write_text("tampered\n")
+            return 0, b"", 3
+        with patch("tools.ci_local_python.os.geteuid", return_value=1000), patch(
+            "tools.ci_local_python._run", side_effect=fake_run,
+        ):
+            with self.assertRaisesRegex(LocalVerificationError, "MATERIALIZED_BLOB_MISMATCH"):
+                run_python_verify(self.repo, self.source, self.tree, self.recipe,
+                                  {"3.11.18": self.runtime})
+
+    def test_sandbox_exact_security_arguments(self):
+        expected = ["/usr/bin/prlimit", "--cpu=120:125", "--as=1073741824:1073741824",
+                    "--fsize=33554432:33554432", "--core=0:0", "--",
+                    "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+                    "--cap-drop", "ALL", "--clearenv",
+                    "--ro-bind", "/usr/lib", "/usr/lib",
+                    "--ro-bind", "/usr/lib64", "/usr/lib64",
+                    "--ro-bind", "/usr/bin", "/usr/bin",
+                    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                    "--symlink", "usr/bin", "/bin",
+                    "--ro-bind", str(self.runtime), "/runtime",
+                    "--ro-bind", str(self.source), "/candidate",
+                    "--proc", "/proc", "--dev", "/dev", "--size", "268435456", "--tmpfs", "/tmp",
+                    "--dir", "/tmp/home", "--dir", "/home",
+                    "--setenv", "HOME", "/tmp/home",
+                    "--setenv", "PATH", "/runtime/bin:/usr/bin",
+                    "--setenv", "PYTHONPATH", "/candidate/src",
+                    "--setenv", "PYTHONPYCACHEPREFIX", "/tmp/pycache",
+                    "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
+                    "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",
+                    "--setenv", "GIT_TERMINAL_PROMPT", "0",
+                    "--chdir", "/candidate"]
+        if Path("/usr/share/git-core").is_dir():
+            expected += ["--ro-bind", "/usr/share/git-core", "/usr/share/git-core"]
+        self.assertEqual(_sandbox(self.source, self.runtime), expected)
+
+    def test_child_stdin_environment_and_timeout(self):
+        with patch("tools.ci_local_python.subprocess.run") as run:
+            run.return_value.returncode = 0
+            code, output, _ = _run(["sandbox"], ["--help"], 5)
+            self.assertEqual((code, output), (0, b""))
+            self.assertEqual(run.call_args.args[0], ["sandbox", "/runtime/bin/python3", "--help"])
+            kw = run.call_args.kwargs
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kw["env"], {"PATH": "/usr/bin"})
+            self.assertEqual(kw["timeout"], 5)
+            run.side_effect = subprocess.TimeoutExpired("sandbox", 5)
+            code, _, _ = _run(["sandbox"], ["--help"], 5)
+            self.assertEqual(code, 124)

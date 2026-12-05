@@ -42,7 +42,9 @@ class StepResult:
     version: str
     step: str
     exit_code: int
+    # Digest of this invocation, not a deterministic equivalence fingerprint.
     output_sha256: str
+    # Diagnostic count reported by the candidate, not trusted evidence.
     tests: int | None
     elapsed_ms: int
 
@@ -58,10 +60,13 @@ class LocalVerification:
 
 
 def _directory(path: Path) -> Path:
-    if (not isinstance(path, Path) or not path.is_absolute()
-            or path.resolve(strict=True) != path or not path.is_dir()
-            or path == Path("/")):
-        raise LocalVerificationError("INVALID_HOST_DIRECTORY")
+    try:
+        if (not isinstance(path, Path) or not path.is_absolute()
+                or path.resolve(strict=True) != path or not path.is_dir()
+                or path == Path("/")):
+            raise LocalVerificationError("INVALID_HOST_DIRECTORY")
+    except (OSError, RuntimeError):
+        raise LocalVerificationError("INVALID_HOST_DIRECTORY") from None
     return path
 
 
@@ -81,7 +86,7 @@ def verify_materialized_tree(git_repository: Path, source: Path, tree_sha: str,
             or not isinstance(tree_sha, str) or not _SHA.fullmatch(tree_sha)
             or not isinstance(workflow_blob, str) or not _SHA.fullmatch(workflow_blob)):
         raise LocalVerificationError("INVALID_SOURCE_IDENTITY")
-    git = ["/usr/bin/git", "-C", str(git_repository)]
+    git = ["/usr/bin/git", "--no-replace-objects", "-C", str(git_repository)]
     env = {"PATH": "/usr/bin", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
     # ls-tree accepts a commit as well as a tree. Do not mislabel a commit
@@ -147,7 +152,7 @@ def _sandbox(source: Path, runtime: Path) -> list[str]:
             "--symlink", "usr/bin", "/bin",
             "--ro-bind", str(runtime), "/runtime",
             "--ro-bind", str(source), "/candidate",
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--proc", "/proc", "--dev", "/dev", "--size", "268435456", "--tmpfs", "/tmp",
             "--dir", "/tmp/home", "--dir", "/home",
             "--setenv", "HOME", "/tmp/home",
             "--setenv", "PATH", "/runtime/bin:/usr/bin",
