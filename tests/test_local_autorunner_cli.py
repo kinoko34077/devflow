@@ -38,6 +38,24 @@ class CommonCliTests(unittest.TestCase):
             self.assertEqual(json.loads((root/"state.json").read_text())["sample"]["status"], "SUCCESS")
             self.assertEqual(len((root/"activity.jsonl").read_text().splitlines()), 1)
 
+    def test_once_real_cli_and_existing_periodic_job_share_registry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            self.registry(root)
+            cfg = json.loads((root/"jobs.json").read_text())
+            cfg["jobs"].append({**cfg["jobs"][0], "id":"one-request", "schedule":{"type":"once"}})
+            (root/"jobs.json").write_text(json.dumps(cfg))
+            for _ in range(2):
+                r = self.invoke("tick", "--state-dir", str(root))
+                self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual((root/"effect").read_text(),"xx")
+            r = self.invoke("run","--job","one-request","--state-dir",str(root))
+            self.assertEqual(r.returncode,2,r.stderr)
+            self.assertEqual((root/"effect").read_text(),"xx")
+            state=json.loads((root/"state.json").read_text())
+            self.assertEqual(state["one-request"]["attempts"],1)
+            self.assertEqual(state["one-request"]["slot"],"once")
+
     def test_tracked_entry_requires_explicit_state(self):
         self.assertEqual(self.invoke("tick").returncode, 2)
         self.assertEqual(self.invoke("tick", "--state-dir", ".").returncode, 2)

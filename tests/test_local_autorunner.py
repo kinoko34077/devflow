@@ -115,5 +115,49 @@ class RunnerTests(unittest.TestCase):
         j = {"argv":[console_python,"-c",nested],"cwd":str(Path(__file__).parent),"timeout_minutes":1}
         self.assertEqual(runner.execute(j),0)
 
+    def test_once_never_repeats_after_success_failure_or_restart(self):
+        for code in (0, 1, 2, 124):
+            with self.subTest(code=code), TemporaryDirectory() as d:
+                root=Path(d)
+                j={"id":"request-a","enabled":True,"schedule":{"type":"once"}}
+                seen=[]
+                def run(job):
+                    seen.append(job["id"])
+                    return code
+                self.assertEqual(runner.dispatch([j],root,clock=lambda:T,run=run),int(code!=0))
+                before=(root/"state.json").read_bytes()
+                for at in (T, T+dt.timedelta(minutes=5), T+dt.timedelta(days=2), T-dt.timedelta(days=2)):
+                    self.assertEqual(runner.dispatch([j],root,clock=lambda:at,run=run),0)
+                    self.assertEqual((root/"state.json").read_bytes(),before)
+                self.assertEqual(runner.dispatch([j],root,only=j["id"],force=True,clock=lambda:T,run=run),2)
+                self.assertEqual(seen,["request-a"])
+                self.assertEqual(len((root/"activity.jsonl").read_text().splitlines()),1)
+                # A separately admitted request may use the same fixed recipe.
+                k={**j,"id":"request-b"}
+                self.assertEqual(runner.dispatch([j,k],root,clock=lambda:T,run=run),int(code!=0))
+                self.assertEqual(seen,["request-a","request-b"])
+
+    def test_once_uncertain_or_malformed_existing_state_blocks(self):
+        for old in ({},None,{"slot":"once","status":"RUNNING","attempts":1},
+                    {"slot":"invalid","status":"UNKNOWN"}):
+            with self.subTest(old=old), TemporaryDirectory() as d:
+                root=Path(d)
+                j={"id":"a","enabled":True,"schedule":{"type":"once"}}
+                runner.save(root/"state.json",{"a":old})
+                before=(root/"state.json").read_bytes()
+                seen=[]
+                self.assertEqual(runner.dispatch([j],root,clock=lambda:T+dt.timedelta(days=2),run=lambda j:seen.append(j)),0)
+                self.assertEqual(runner.dispatch([j],root,only="a",force=True,clock=lambda:T,run=lambda j:seen.append(j)),2)
+                self.assertEqual(seen,[])
+                self.assertEqual((root/"state.json").read_bytes(),before)
+
+    def test_once_rejects_clock_parameters(self):
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            j={"id":"a","enabled":False,"schedule":{"type":"once","minutes":30}}
+            runner.save(root/"jobs.json",{"schema_version":1,"jobs":[j]})
+            with self.assertRaisesRegex(ValueError,"once schedule"):
+                runner.jobs_from(root/"jobs.json")
+
 if __name__=="__main__":
     unittest.main()

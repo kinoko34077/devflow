@@ -1,10 +1,12 @@
-"""Local fixed periodic jobs; no remote input, AI dispatch or Claim authority.
+"""Local fixed periodic and one-shot jobs; no remote input, AI dispatch or Claim authority.
 
 Run the common entry as:
     python tools/local_autorunner.py tick --state-dir ABSOLUTE_LOCAL_DIRECTORY
 Use an existing operator-owned jobs.json outside Git worktrees. The OS owns
 wake scheduling; this program processes due local jobs and exits. Only use
-jobs safe to retry under the existing periodic-slot contract. This is not
+jobs safe to retry under the existing periodic-slot contract. A one-shot job
+ID is reserved once, with no automatic retry, including after an interrupted
+start. An operator must resolve uncertainty before admitting a new request. This is not
 a sandbox, an execution authorization mechanism, or a durable task queue.
 The historical standalone runner.py filename retains its original local default.
 """
@@ -66,6 +68,9 @@ def jobs_from(path):
         elif s["type"] == "interval":
             if type(s["minutes"]) is not int or not 5 <= s["minutes"] <= 1440:
                 raise ValueError("invalid interval")
+        elif s["type"] == "once":
+            if set(s) != {"type"}:
+                raise ValueError("once schedule has no clock parameters")
         else:
             raise ValueError("invalid schedule type")
         if not j["enabled"]:
@@ -84,6 +89,8 @@ def jobs_from(path):
     return jobs
 
 def slot_for(schedule, t):
+    if schedule["type"] == "once":
+        return "once"
     if schedule["type"] == "daily":
         times = schedule["at"] if isinstance(schedule["at"],list) else [schedule["at"]]
         due_list = []
@@ -109,6 +116,10 @@ def compare_slots(slot, previous):
 
 
 def eligible(j, old, t):
+    if j["schedule"]["type"] == "once":
+        # The caller must use a fresh ID for a new admitted request. A clock
+        # tick, crash, failure or force-run cannot create another attempt.
+        return not old
     slot = slot_for(j["schedule"], t)
     if not old:
         return True
@@ -205,6 +216,13 @@ def dispatch(jobs, state_dir, *, only=None, force=False, clock=now, run=execute)
                 continue
             t = clock()
             old = state.get(ident,{})
+            if j["schedule"]["type"] == "once" and ident in state:
+                # Even malformed/empty prior state is evidence of a possible
+                # attempt. Never let force or elapsed time erase it.
+                if only == ident and force:
+                    print("HOLD "+ident+" ONE_SHOT_ALREADY_RESERVED")
+                    return 2
+                continue
             if not force and not eligible(j,old,t):
                 continue
             slot = slot_for(j["schedule"], t)

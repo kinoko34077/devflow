@@ -11,3 +11,7 @@ python -m tools.ci_local_pr_job --policy ABSOLUTE_FILE --policy-sha256 FULL_SHA2
 既存AutoRunnerの固定argvから一回起動できる。実行前後にnative GETでowner/PR/head/live mainを照合し、exact compare merge-base、Git commit、ローカル合成treeを検証。候補から環境/コマンドを選ばない。archiveを私有一時領域へコピーしdigest照合して展開、共通隔離検証部を利用。作業領域は終了時削除。結果は0600の新規ファイルに排他的・原子的に作成し、既存結果を上書きしない。stdoutは有限ステータスだけ。既存AutoRunnerの周期・排他を再利用し、新ledgerを作らない。
 
 成功は同じローカル固定レシピの実行測定。GitHub hosted imageとの完全等価・保護collectorの真正性・正式merge/skip権限を証明しない。#1121のExecutionInputsに不完全な環境測定を流用しない。既存required Checkの維持、真正証拠の採否・保護供給・本番登録は別の受入。Privateレポの詳細は当該ownerに限定する。
+
+## 必要時のみの起動
+
+CIには固定30分周期を設けない。保護された要求発行側が、必要な保証について既存有効証拠と候補の変更を判定し、必要な場合だけ不変のローカルpolicyと一意なJob IDを既存AutoRunnerへ登録する。scheduleは `{"type":"once"}`。即時の既存 `run --job`、または通常tickで未予約の要求を1回処理する。成功・失敗・中断・未知の既存予約は日付や時刻が変わっても再発火させない。新しい要求には新IDと必要性の確認が必要。同じIDの強制runもHOLD。完了済み測定が現候補と一致する場合は新しい実行要求自体を作らない。発行・正式証拠受入・不明attempt解決はAutoRunnerの責務ではない。新規schedulerや無条件pollingなし。既存tickは保守用・未予約要求回収用のまま。
