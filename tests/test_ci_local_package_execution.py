@@ -55,14 +55,46 @@ class PackagePolicyTests(unittest.TestCase):
     def test_protected_policy_passed_to_existing_resolver(self):
         p = package_policy()
         with patch.object(job, "stage_fixed_package") as stage, patch.object(
-                job.GitHubReader, "from_env"):
+                job, "_package_native_get", return_value={"verified": True}) as get:
             job._stage_policy_package(p, Path("/protected"))
+            reader = stage.call_args.args[0]
+            self.assertEqual(reader._read("https://api.github.com/repos/kinoko34077/devflow/git/commits/" + PIN),
+                             {"verified": True})
+            self.assertEqual(get.call_args.args[0], PIN)
             self.assertEqual(stage.call_args.kwargs["approved_policy"], SOURCE.encode())
             self.assertEqual(stage.call_args.kwargs["approved_digest"],
                              hashlib.sha256(SOURCE.encode()).hexdigest())
             self.assertEqual(stage.call_args.kwargs["commit"], PIN)
             self.assertIsNone(job._stage_policy_package(policy(), Path("/protected")))
             self.assertEqual(stage.call_count, 1)
+
+    def test_public_source_reads_reuse_existing_authenticated_gh_get(self):
+        prefix = "https://api.github.com/repos/kinoko34077/devflow/"
+        valid = ["actions/workflows/123/runs?head_sha=" + PIN + "&event=push&branch=main&per_page=100",
+                 "actions/runs/456/jobs?filter=latest&per_page=100",
+                 "actions/runs/456", "git/commits/" + PIN]
+        with patch.object(job.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b"{}"
+            for suffix in valid:
+                self.assertEqual(job._package_native_get(PIN, prefix + suffix), {})
+                self.assertEqual(run.call_args.args[0],
+                    ["/usr/bin/gh", "api", "--hostname", "github.com", "--method", "GET",
+                     "-H", "Accept: application/vnd.github+json",
+                     "repos/kinoko34077/devflow/" + suffix])
+            for url in [prefix + "issues", prefix + "git/commits/" + "b"*40,
+                        prefix + "actions/runs/456?extra=1",
+                        prefix + valid[0].replace(PIN, "b"*40),
+                        prefix + valid[0] + "&head_sha=" + PIN,
+                        prefix + valid[1].replace("latest", "all"),
+                        prefix.replace("devflow/", "private/") + valid[2],
+                        "https://example.com/" + valid[2]]:
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    job._package_native_get(PIN, url)
+            self.assertEqual(run.call_count, len(valid))
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(job.JobError, "NATIVE_READ_UNAVAILABLE"):
+                job._package_native_get(PIN, prefix + valid[2])
 
     @unittest.skipUnless(os.name == "posix", "local host")
     def test_measured_dependency_and_mutation(self):
