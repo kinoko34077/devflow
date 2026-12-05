@@ -147,6 +147,7 @@ def verify_materialized_tree(git_repository: Path, source: Path, tree_sha: str,
 _HOST_FILES = {
     "usr/bin/git": "/usr/bin/git",
     "usr/bin/sh": "/usr/bin/dash",
+    "usr/share/git-core/templates/info/exclude": "/usr/share/git-core/templates/info/exclude",
     "usr/lib64/ld-linux-x86-64.so.2": "/lib64/ld-linux-x86-64.so.2",
     **{"usr/lib/x86_64-linux-gnu/" + name: "/usr/lib/x86_64-linux-gnu/" + name
        for name in ("libc.so.6", "libcrypt.so.1", "libdl.so.2", "libm.so.6",
@@ -263,7 +264,7 @@ def _run(args: list[str], argv: list[str], deadline: int) -> tuple[int, bytes, i
 
 def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                       recipe: PythonVerifyRecipe,
-                      runtimes: dict[str, Path], *, host_root: Path) -> LocalVerification:
+                      runtimes: dict[str, Path], *, host_root: Path, failure_sink=None) -> LocalVerification:
     """Run fixed matrix steps on Linux, returning non-authorizing measurements.
 
     Runtime roots must be previously verified against their immutable supply.
@@ -300,6 +301,8 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
         rc, output, _ = _run(sandbox, ["-I", "-B", "-c",
                                       "import sys; print(sys.version.split()[0])"], 15)
         if rc or output.strip() != version.encode("ascii"):
+            if failure_sink is not None:
+                failure_sink(version, "runtime", output)
             raise LocalVerificationError("RUNTIME_VERSION_UNVERIFIED")
         for label, argv in (
             ("unit", ["-m", "unittest", "discover", "-s", "tests", "-v"]),
@@ -314,6 +317,8 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
             steps.append(StepResult(version, label, rc,
                                     hashlib.sha256(output).hexdigest(), count, elapsed))
             if rc:
+                if failure_sink is not None:
+                    failure_sink(version, label, output)
                 break
     host_profile_files(host_root)
     verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)

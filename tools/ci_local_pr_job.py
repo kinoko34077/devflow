@@ -336,7 +336,7 @@ def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directo
 
 
 def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None,
-            expected_recipe_sha256: str | None = None) -> dict:
+            expected_recipe_sha256: str | None = None, failure_sink=None) -> dict:
     if os.name != "posix" or os.geteuid() == 0:
         raise JobError("UNSUPPORTED_HOST")
     _private_dir(work_root)
@@ -361,7 +361,7 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
         if expected_recipe_sha256 is not None and inputs.recipe_sha256 != expected_recipe_sha256:
             raise JobError("REQUEST_RECIPE_CHANGED")
         measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes,
-                                        host_root=host_root)
+                                        host_root=host_root, failure_sink=failure_sink)
         if inputs != _local_input_measurement(tree, policy, host_root, directory):
             raise JobError("LOCAL_EXECUTION_INPUTS_CHANGED")
         if not _owner(get("https://api.github.com/user")):
@@ -400,6 +400,29 @@ def write_receipt(path: Path, receipt: dict) -> None:
         os.link(name, path, follow_symlinks=False)
     finally:
         os.unlink(name)
+
+
+def private_failure_sink(receipt: Path):
+    """Keep only bounded failing output outside the candidate sandbox.
+
+    Never print candidate output in the public/runner log. Preserve a new
+    file exclusively; a repeated invocation cannot replace prior diagnostics.
+    """
+    _private_dir(receipt.parent)
+
+    def save_failure(version, step, output):
+        if (not _match(_VERSION, version)
+                or step not in ("runtime", "unit", "compile", "cli")
+                or type(output) is not bytes or len(output) > 32 * 1024**2):
+            raise JobError("FAILURE_LOG_INVALID")
+        path = receipt.with_name(receipt.name + "." + version + "." + step + ".log")
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(output)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    return save_failure
 
 
 def register_request(policy: Policy, policy_path: Path, work_root: Path,
@@ -512,7 +535,8 @@ def main(argv=None):
         if args.receipt_dir is not None:
             raise JobError("UNEXPECTED_RECEIPT_DIR")
         receipt = run_job(policy, args.work_root, expected_base=args.expected_base,
-                          expected_recipe_sha256=args.expected_recipe_sha256)
+                          expected_recipe_sha256=args.expected_recipe_sha256,
+                          failure_sink=private_failure_sink(args.receipt))
         write_receipt(args.receipt, receipt)
         good = receipt["measurement"]["all_steps_success"]
         print("LOCAL_VERIFICATION_PASS" if good else "LOCAL_VERIFICATION_FAILED")

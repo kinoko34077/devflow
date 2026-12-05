@@ -296,3 +296,21 @@ class EntryTests(unittest.TestCase):
             with self.assertRaisesRegex(JobError,"REQUEST_RECIPE_CHANGED"):
                 run_job(p,Path(td).resolve(),expected_recipe_sha256="1"*64)
             get.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_failure_log_private_bounded_and_exclusive(self):
+        from tools.ci_local_pr_job import private_failure_sink
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()
+            receipt=root/"receipt.json"
+            sink=private_failure_sink(receipt)
+            sink("3.11.18","unit",b"private failure")
+            log=root/"receipt.json.3.11.18.unit.log"
+            self.assertEqual(log.read_bytes(),b"private failure")
+            self.assertEqual(log.stat().st_mode & 0o777,0o600)
+            with self.assertRaises(FileExistsError):
+                sink("3.11.18","unit",b"overwrite")
+            with self.assertRaisesRegex(JobError,"FAILURE_LOG_INVALID"):
+                sink("../escape","unit",b"x")
+            with self.assertRaisesRegex(JobError,"FAILURE_LOG_INVALID"):
+                sink("3.11.18","other",b"x")
