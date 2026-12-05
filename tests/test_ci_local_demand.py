@@ -121,3 +121,25 @@ class DemandTests(unittest.TestCase):
             self.assertFalse(demand.job.native_route_inactive(self.p))
         with patch.object(demand.job,"_native_read",side_effect=[packet,jobs,dict(packet,total_count=2)]):
             self.assertFalse(demand.job.native_route_inactive(self.p))
+
+    def test_projected_current_read_revalidates_actual_new_tree_not_base_sha(self):
+        from tools.ci_local_pr_job import RuntimeAsset
+        p=policy(schema="local-python-pr-job.v2",source_roots=[".github","src","tests"])
+        asset=self.root/"python.tar.gz";asset.write_bytes(b"runtime");asset.chmod(0o600)
+        p=replace(p,assets=(RuntimeAsset(p.assets[0].version,asset,hashlib.sha256(b"runtime").hexdigest()),))
+        newer=Snapshot(HEAD,"d"*40)
+        with patch.object(demand.job,"observe_snapshot",side_effect=[Snapshot(HEAD,BASE),newer,newer]),patch.object(
+            demand.job,"_merge_base",return_value=BASE),patch.object(demand.job,"_materialize",
+            return_value=(self.root,self.root,TREE)) as materialize,patch.object(
+            demand,"verify_materialized_tree"),patch.object(demand,"snapshot_host_profile",return_value=self.root),patch.object(
+            demand.job,"_local_input_measurement",return_value=self.inputs):
+            snapshot,inputs=demand.current_inputs(p,self.root)
+            self.assertEqual((snapshot,inputs),(newer,self.inputs))
+            self.assertEqual(materialize.call_count,2)
+        with patch.object(demand.job,"observe_snapshot",side_effect=[Snapshot(HEAD,BASE),newer]),patch.object(
+            demand.job,"_merge_base",return_value=BASE),patch.object(demand.job,"_materialize",
+            side_effect=[(self.root,self.root,TREE),(self.root,self.root,"a"*40)]),patch.object(
+            demand,"verify_materialized_tree"),patch.object(demand,"snapshot_host_profile",return_value=self.root),patch.object(
+            demand.job,"_local_input_measurement",return_value=self.inputs):
+            with self.assertRaisesRegex(JobError,"REQUEST_CANDIDATE_CHANGED"):
+                demand.current_inputs(p,self.root)

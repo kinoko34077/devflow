@@ -33,3 +33,7 @@ Git初期化の必要な互換性を保つため、標準templates/info/exclude�
 `python -m tools.ci_local_demand` は既存owner-hostの認証済み直接観測を前提に、独立に固定した成功receipt digestと一回予約を照合し、現在候補・実環境・検証済みruntime archiveを再測定して既存#1121比較器へ渡す。CLIは通常の候補やremote eventに公開しない。既存実行結果をその場でhashして真正性とするのは禁止。信頼基盤は既存管理host/認証済みcollectorであり、同UID任意processやhost侵害に耐える第三者attestationではない。比較結果はnative CI/merge authorityではない。必要性RUNかつ既許可の固定local routeを保護callerが明示選択し、現在のnative未起動を照合した場合のみ `--enqueue-if-needed` で既存登録器へ接続する。その他はHOLD又はread-only判定。新timerや自動権限は追加しない。
 
 一回要求v3は全ExecutionInputs（実tree・recipe・環境・依存・policy）のdigestを既存登録器に渡して同一保証をcoalesceする。baseのみの変化はIDに含めず、実行開始時に現在のbaseから合成して全入力digestを照合し、不一致なら試験前にHOLD。v2の過去予約は同一request_specで復元照合し保持する。新規登録とv3の試験開始前にexact headの現native run/jobをGETし、active・成功・開始済み試験・不足/変化した観測があればHOLD。既に人間が承認・選択した同一固定local routeには課金UI cacheの追加構成を要求しない。これは無料の読取・隔離試験だけであり、アカウント全体の自動route選択、現在のquota枯渇の主張、月次flag、native状態・課金・権限変更を認めない。自動route選択は#752の既存契約のまま。
+
+## 検証対象の実投影（限定保証）
+
+既定の v1 全tree保証は維持する。保護された明示選択Private policy v2には `source_roots`（昇順の重複なしtop-level名、.github/src/tests必須）を指定可能。既存Git合成treeからその実tree entryだけを `git mktree` で新しいtreeへ投影してcheckoutし、既存全blob/mode/extra-file検証・readonly sandboxをその投影treeに適用する。非選択データは試験から見えない。これは `fixed-local-stdlib-git-projection.v1` という別保証であり、旧全tree成功を転用せず、対象ごとの必要入力・互換性・代表実測を別途受入する。候補からscopeを選ばない。欠落root・不正entry・全tree合成競合はHOLD。receiptのhead/base/merge-baseは実合成時の原典、測定treeは投影treeのみ。baseが実行中に進んでも固定head再確認済みの過去測定は保存し、最新候補との同等性は主張しない。現在入力観測中にbaseが進んだ場合だけ1回、新baseの実投影を再計算し一致・観測安定を要求。実行登録後のbase進行は全入力pinで実行直前照合する。新しい保証の実本番採用・正式gate・Private全体への展開は別の受入。データ整合性/全tree保証を省略したとは扱わない。

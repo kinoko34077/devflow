@@ -36,6 +36,9 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _VERSION = re.compile(r"3\.[0-9]+\.[0-9]+\Z")
 _MODULE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*\Z")
+_ROOT = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
+_FULL_GUARANTEE = "fixed-local-stdlib-git.v1"
+_PROJECTED_GUARANTEE = "fixed-local-stdlib-git-projection.v1"
 _MAX_ARCHIVE = 128 * 1024**2
 _MAX_JSON = 16 * 1024**2
 _GH = "/usr/bin/gh"
@@ -101,6 +104,11 @@ class Policy:
     recipe: PythonVerifyRecipe
     assets: tuple[RuntimeAsset, ...]
     digest: str
+    source_roots: tuple[str, ...] = ()
+
+
+def guarantee(policy: Policy) -> str:
+    return _PROJECTED_GUARANTEE if policy.source_roots else _FULL_GUARANTEE
 
 
 @dataclass(frozen=True)
@@ -117,7 +125,16 @@ def parse_policy(raw: bytes, expected_sha256: str) -> Policy:
     keys = {"schema", "repository", "repository_id", "private", "pr", "head",
             "workflow_blob", "cli_module", "runtime_assets"}
     repo = obj.get("repository")
-    if (set(obj) != keys or obj.get("schema") != "local-python-pr-job.v1"
+    schema = obj.get("schema")
+    roots = obj.get("source_roots") if schema == "local-python-pr-job.v2" else []
+    if schema == "local-python-pr-job.v2":
+        keys.add("source_roots")
+        if (obj.get("private") is not True or type(roots) is not list
+                or not 3 <= len(roots) <= 64
+                or not all(_match(_ROOT, root) and root not in (".", "..", ".git") for root in roots)
+                or roots != sorted(set(roots)) or not {".github", "src", "tests"} <= set(roots)):
+            raise JobError("PROJECTION_SCOPE_INVALID")
+    if (set(obj) != keys or schema not in ("local-python-pr-job.v1", "local-python-pr-job.v2")
             or not _match(_REPO, repo) or ".." in repo or repo.endswith(".git")
             or not _positive(obj["repository_id"]) or type(obj["private"]) is not bool
             or not _positive(obj["pr"]) or not _match(_SHA, obj["head"])
@@ -139,7 +156,7 @@ def parse_policy(raw: bytes, expected_sha256: str) -> Policy:
         raise JobError("POLICY_INVALID")
     recipe = PythonVerifyRecipe(obj["workflow_blob"], versions, obj["cli_module"])
     return Policy(repo, obj["repository_id"], obj["private"], obj["pr"], obj["head"],
-                  recipe, tuple(parsed), expected_sha256)
+                  recipe, tuple(parsed), expected_sha256, tuple(roots))
 
 
 def _host_env():
@@ -215,12 +232,12 @@ def _merge_base(policy: Policy, snapshot: Snapshot, get):
     return ancestor
 
 
-def _git(repo: Path, *args, timeout=90):
+def _git(repo: Path, *args, timeout=90, input_bytes=None):
     proc = subprocess.run(
         [_GIT, "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
          "-c", "http.followRedirects=false", "-C", str(repo), *args],
-        env=_host_env(), stdin=subprocess.DEVNULL, capture_output=True,
-        timeout=timeout, check=False,
+        env=_host_env(), capture_output=True, timeout=timeout, check=False,
+        **({"stdin": subprocess.DEVNULL} if input_bytes is None else {"input": input_bytes}),
     )
     if proc.returncode:
         raise JobError("GIT_STEP_FAILED")
@@ -234,12 +251,51 @@ def _object_sha(raw):
     return value
 
 
-def assemble_candidate(git_repo: Path, source: Path, snapshot: Snapshot, merge_base: str) -> str:
+def project_candidate_tree(git_repo: Path, tree: str, roots: tuple[str, ...]) -> str:
+    """Construct exactly the tree visible to a separately scoped guarantee.
+
+    Full-tree verification is the default. A protected projection policy
+    positively enumerates top-level entries, never a candidate path-ignore
+    rule. Git supplies the object IDs and modes; the existing materialized
+    tree verifier checks every file before and after isolated execution.
+    """
+    if not roots:
+        return tree
+    if (not _match(_SHA, tree) or _git(git_repo, "cat-file", "-t", tree) != b"tree\n"
+            or roots != tuple(sorted(set(roots)))
+            or not all(_match(_ROOT, r) and r not in (".", "..", ".git") for r in roots)
+            or not {".github", "src", "tests"} <= set(roots)):
+        raise JobError("PROJECTION_SCOPE_INVALID")
+    records = _git(git_repo, "ls-tree", "-z", tree).split(b"\0")
+    selected = {}
+    required = {root.encode("ascii") for root in roots}
+    for record in records:
+        if not record:
+            continue
+        meta, name = record.split(b"\t", 1)
+        if name in required:
+            mode, kind, sha = meta.split()
+            if ((mode, kind) not in ((b"040000", b"tree"), (b"100644", b"blob"),
+                                    (b"100755", b"blob")) or not _match(_SHA, sha.decode("ascii"))
+                    or name in selected):
+                raise JobError("PROJECTION_ENTRY_UNSUPPORTED")
+            if name in (b".github", b"src", b"tests") and kind != b"tree":
+                raise JobError("PROJECTION_ENTRY_UNSUPPORTED")
+            selected[name] = record
+    if set(selected) != required:
+        raise JobError("PROJECTION_ROOT_MISSING")
+    return _object_sha(_git(git_repo, "mktree", "-z",
+                           input_bytes=b"".join(selected[name]+b"\0" for name in sorted(selected))))
+
+
+def assemble_candidate(git_repo: Path, source: Path, snapshot: Snapshot, merge_base: str,
+                       roots: tuple[str, ...] = ()) -> str:
     for sha in (snapshot.base, snapshot.head, merge_base):
         if not _match(_SHA, sha) or _object_sha(_git(git_repo, "rev-parse", sha + "^{commit}")) != sha:
             raise JobError("FETCHED_COMMIT_MISMATCH")
     tree = _object_sha(_git(git_repo, "merge-tree", "--write-tree",
                             "--merge-base=" + merge_base, snapshot.base, snapshot.head))
+    tree = project_candidate_tree(git_repo, tree, roots)
     _git(git_repo, "read-tree", tree)
     _git(git_repo, "checkout-index", "--all", "--prefix=" + str(source) + "/")
     return tree
@@ -255,7 +311,7 @@ def _materialize(policy, snapshot, merge_base, directory):
          "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1",
          f"https://github.com/{policy.repository}.git",
          *dict.fromkeys((snapshot.base, snapshot.head, merge_base)), timeout=180)
-    return repo, source, assemble_candidate(repo, source, snapshot, merge_base)
+    return repo, source, assemble_candidate(repo, source, snapshot, merge_base, policy.source_roots)
 
 
 def _runtime(asset: RuntimeAsset, directory: Path) -> Path:
@@ -310,8 +366,8 @@ def _local_input_measurement(tree: str, policy: Policy, host_root: Path, directo
                       "assets": {a.version: a.sha256 for a in policy.assets}}),
         (environment, {"schema": "fixed-local-linux-x86-64.v1",
                        "kernel": list(os.uname())[:1] + [os.uname().release, os.uname().machine]}),
-        (contract, {"schema": "fixed-local-stdlib-git.v1",
-                    "recipe": asdict(policy.recipe)}),
+        (contract, {"schema": guarantee(policy), "recipe": asdict(policy.recipe),
+                    **({"source_roots": list(policy.source_roots)} if policy.source_roots else {})}),
     )
     for path, value in manifests:
         raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -433,7 +489,11 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
         if not _owner(get("https://api.github.com/user")):
             raise JobError("LOCAL_OWNER_UNVERIFIED")
         after = read_snapshot(reader, policy)
-    if before != after:
+    # A projected execution is evidence of the immutable *observed* input,
+    # not of the latest full base. The fixed head is revalidated by
+    # read_snapshot. Keep historical evidence on base advance; the caller
+    # must freshly measure the current projection before any reuse.
+    if before != after and (not policy.source_roots or before.head != after.head):
         raise JobError("PR_CANDIDATE_CHANGED_DURING_EXECUTION")
     if measurement.tree_sha != tree or measurement.workflow_blob != policy.recipe.workflow_blob:
         raise JobError("MEASUREMENT_IDENTITY_MISMATCH")
@@ -446,7 +506,8 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "measurement": asdict(measurement),
         "local_execution_inputs": asdict(inputs),
-        "guarantee": "fixed-local-stdlib-git.v1",
+        "guarantee": guarantee(policy),
+        **({"source_roots": list(policy.source_roots)} if policy.source_roots else {}),
         "native_ci": False, "can_authorize_merge": False,
         "trusted_collector": False,
     }
@@ -554,7 +615,7 @@ def register_request(policy: Policy, policy_path: Path, work_root: Path,
     # Verify the current fixed PR before recording a request, including the
     # observed base supplied by the caller who determined verification need.
     snapshot = observe_snapshot(policy)
-    if snapshot.base != expected_base:
+    if snapshot.base != expected_base and (not policy.source_roots or expected_inputs is None):
         raise JobError("REQUEST_BASE_CHANGED")
     recipe_sha256 = measure_input_group(_local_recipe_files())
     job = request_spec(policy, policy_path, work_root, receipt_dir,

@@ -382,3 +382,68 @@ class EntryTests(unittest.TestCase):
                 run_job(p,Path(td).resolve(),expected_inputs_sha256=input_identity(inputs))
             native.assert_called_once_with(p)
             run.assert_not_called()
+
+    def test_projection_policy_is_explicit_private_and_scoped(self):
+        from tools.ci_local_pr_job import guarantee
+        p=policy(schema="local-python-pr-job.v2",source_roots=[".github","src","tests"])
+        self.assertEqual(p.source_roots,(".github","src","tests"))
+        self.assertNotEqual(guarantee(p),guarantee(policy()))
+        for roots in ([],[".github","src"],[".github","src","tests","../escape"],
+                      [".github","src","src","tests"],["src",".github","tests"],
+                      [".github",".git","src","tests"]):
+            with self.assertRaisesRegex(JobError,"PROJECTION_SCOPE_INVALID"):
+                policy(schema="local-python-pr-job.v2",source_roots=roots)
+        with self.assertRaisesRegex(JobError,"PROJECTION_SCOPE_INVALID"):
+            policy(schema="local-python-pr-job.v2",private=False,source_roots=[".github","src","tests"])
+
+    @unittest.skipUnless(os.name=="posix" and Path("/usr/bin/git").is_file(),"Git host")
+    def test_projection_is_actual_visible_tree_not_a_diff_exception(self):
+        from tools.ci_local_pr_job import _git,_object_sha,project_candidate_tree
+        from tools.ci_local_python import verify_materialized_tree,LocalVerificationError
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/"git";repo.mkdir()
+            _git(repo,"init","-q","--template=")
+            for name,data in {".github/workflows/verify.yml":"verify", "src/example.py":"x=1",
+                              "tests/test_example.py":"test", "archive/record":"v1"}.items():
+                f=repo/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_text(data)
+            _git(repo,"add",".");full1=_object_sha(_git(repo,"write-tree"))
+            roots=(".github","src","tests")
+            projected=project_candidate_tree(repo,full1,roots)
+            (repo/"archive/record").write_text("v2");_git(repo,"add",".")
+            full2=_object_sha(_git(repo,"write-tree"))
+            self.assertNotEqual(full1,full2)
+            self.assertEqual(project_candidate_tree(repo,full2,roots),projected)
+            source=root/"candidate";source.mkdir()
+            _git(repo,"read-tree",projected);_git(repo,"checkout-index","--all","--prefix="+str(source)+"/")
+            workflow=_object_sha(_git(repo,"rev-parse",projected+":.github/workflows/verify.yml"))
+            verify_materialized_tree(repo,source,projected,workflow)
+            self.assertFalse((source/"archive").exists())
+            (source/"archive").mkdir();(source/"archive/record").write_text("v2")
+            with self.assertRaises(LocalVerificationError):
+                verify_materialized_tree(repo,source,projected,workflow)
+            _git(repo,"read-tree",full2)
+            (repo/"src/example.py").write_text("x=2");_git(repo,"add",".")
+            full3=_object_sha(_git(repo,"write-tree"))
+            self.assertNotEqual(project_candidate_tree(repo,full3,roots),projected)
+            with self.assertRaisesRegex(JobError,"PROJECTION_ROOT_MISSING"):
+                project_candidate_tree(repo,full3,(".github","missing","src","tests"))
+
+    @unittest.skipUnless(os.name=="posix","Linux host")
+    def test_projected_success_is_historical_when_base_advances(self):
+        p=policy(schema="local-python-pr-job.v2",source_roots=[".github","src","tests"])
+        with tempfile.TemporaryDirectory() as td, patch(
+            "tools.ci_local_pr_job.os.geteuid",return_value=1000
+        ),patch("tools.ci_local_pr_job._native_get",return_value=OWNER),patch(
+            "tools.ci_local_pr_job.read_snapshot",side_effect=[Snapshot(HEAD,BASE),Snapshot(HEAD,OLD)]
+        ),patch("tools.ci_local_pr_job._merge_base",return_value=OLD),patch(
+            "tools.ci_local_pr_job._materialize",return_value=(Path(td),Path(td),TREE)
+        ),patch("tools.ci_local_pr_job._runtime",return_value=Path(td)),patch(
+            "tools.ci_local_pr_job.snapshot_host_profile",return_value=Path(td)
+        ),patch("tools.ci_local_pr_job._local_input_measurement",return_value=ExecutionInputs(TREE,*("f"*64,)*4)),patch(
+            "tools.ci_local_pr_job.run_python_verify",return_value=LocalVerification(TREE,p.recipe.workflow_blob,(),True)
+        ):
+            result=run_job(p,Path(td).resolve())
+        self.assertEqual(result["base"],BASE)
+        self.assertEqual(result["source_roots"],[".github","src","tests"])
+        self.assertNotEqual(result["guarantee"],"fixed-local-stdlib-git.v1")
+        self.assertFalse(result["can_authorize_merge"])

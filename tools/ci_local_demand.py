@@ -23,7 +23,7 @@ from tools.ci_github_evidence import (
 from tools.ci_local_python import snapshot_host_profile, verify_materialized_tree
 from tools.safe_dispatch_contract import parse_json_object
 
-_GUARANTEE = "fixed-local-stdlib-git.v1"
+_GUARANTEE = job._FULL_GUARANTEE
 
 
 def _read(path: Path, limit: int = job._MAX_JSON) -> bytes:
@@ -78,7 +78,8 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
             or state["exit_code"] != 0 or len(records) != 1):
         raise job.JobError("WITNESS_ATTEMPT_NOT_SUCCESSFUL")
     if (value.get("schema") != "local-ci-measurement.v3"
-            or value.get("guarantee") != _GUARANTEE
+            or value.get("guarantee") != job.guarantee(policy)
+            or (value.get("source_roots", []) != list(policy.source_roots))
             or value.get("repository") != policy.repository
             or type(value.get("repository_id")) is not int
             or value["repository_id"] != policy.repository_id
@@ -127,7 +128,7 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
             and completed.timestamp() < finished.timestamp()+1):
         raise job.JobError("WITNESS_TIME_INVALID")
     return TrustedLocalExecutionReceipt(
-        policy.repository, policy.repository_id, policy.pr, _GUARANTEE,
+        policy.repository, policy.repository_id, policy.pr, job.guarantee(policy),
         value["head"], value["base"], inputs, "success",
         "owner-host:sha256:"+observed_sha256, None,
     )
@@ -149,8 +150,22 @@ def current_inputs(policy: job.Policy, work_root: Path):
                     raise job.JobError("RUNTIME_ASSET_DIGEST_MISMATCH")
         host=snapshot_host_profile(directory/"host-profile")
         inputs=job._local_input_measurement(tree,policy,host,directory)
-        if before!=job.observe_snapshot(policy):
-            raise job.JobError("REQUEST_CANDIDATE_CHANGED")
+        after=job.observe_snapshot(policy)
+        if before != after:
+            if not policy.source_roots or before.head != after.head:
+                raise job.JobError("REQUEST_CANDIDATE_CHANGED")
+            # One bounded revalidation, not a loop. Measure the actual newer
+            # projection and require equality and a stable observation.
+            # All other inputs were already measured; only the immutable Git
+            # tree identity can differ across this source observation.
+            refresh=directory/"refresh"
+            refresh.mkdir()
+            new_ancestor=job._merge_base(policy,after,get)
+            new_git,new_source,new_tree=job._materialize(policy,after,new_ancestor,refresh)
+            verify_materialized_tree(new_git,new_source,new_tree,policy.recipe.workflow_blob)
+            if new_tree != tree or after != job.observe_snapshot(policy):
+                raise job.JobError("REQUEST_CANDIDATE_CHANGED")
+            before=after
     return before,inputs
 
 
@@ -169,7 +184,7 @@ def assess_and_register(policy,policy_path,work_root,state_dir,receipt_dir,
                               attempt,observed_sha256,now=now)
     snapshot,required=current_inputs(policy,work_root)
     decision=assess_local_execution_verification(
-        policy.repository,policy.repository_id,policy.pr,_GUARANTEE,required,receipt,
+        policy.repository,policy.repository_id,policy.pr,job.guarantee(policy),required,receipt,
         now=now)["decision"]
     action=decision["action"]
     result={"action":action,"reason":decision["reason"],"registration":"NONE",
