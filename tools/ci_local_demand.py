@@ -149,7 +149,8 @@ def current_inputs(policy: job.Policy, work_root: Path):
                 if hashlib.file_digest(stream,"sha256").hexdigest()!=asset.sha256:
                     raise job.JobError("RUNTIME_ASSET_DIGEST_MISMATCH")
         host=snapshot_host_profile(directory/"host-profile")
-        inputs=job._local_input_measurement(tree,policy,host,directory)
+        fixed_package=job._stage_policy_package(policy,directory)
+        inputs=job._local_input_measurement(tree,policy,host,directory,fixed_package)
         after=job.observe_snapshot(policy)
         if before != after:
             if not policy.source_roots or before.head != after.head:
