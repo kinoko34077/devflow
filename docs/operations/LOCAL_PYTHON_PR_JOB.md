@@ -15,3 +15,7 @@ python -m tools.ci_local_pr_job --policy ABSOLUTE_FILE --policy-sha256 FULL_SHA2
 ## 必要時のみの起動
 
 CIには固定30分周期を設けない。保護された要求発行側が、必要な保証について既存有効証拠と候補の変更を判定し、必要な場合だけ不変のローカルpolicyと一意なJob IDを既存AutoRunnerへ登録する。scheduleは `{"type":"once"}`。即時の既存 `run --job`、または通常tickで未予約の要求を1回処理する。成功・失敗・中断・未知の既存予約は日付や時刻が変わっても再発火させない。新しい要求には新IDと必要性の確認が必要。同じIDの強制runもHOLD。完了済み測定が現候補と一致する場合は新しい実行要求自体を作らない。発行・正式証拠受入・不明attempt解決はAutoRunnerの責務ではない。新規schedulerや無条件pollingなし。既存tickは保守用・未予約要求回収用のまま。
+
+### 一回要求の登録入口
+
+既存の承認側が必要保証の不足を判定した時点でのみ、同じCLIの `--enqueue-state-dir STATE --receipt-dir RECEIPTS --expected-base FULL_SHA` を指定する（既存のpolicy/work-root引数も必要）。定期監視を追加しない。現在のowner/PR/head/baseを確認し、固定policyと候補から一意なIDを決定、既存runner.lockの下で同じjobs.jsonへ一回要求を登録する。登録済み・予約済み・結果存在時は再登録しない。次の既存tickで起動し、実行開始時にも要求baseを照合する。任意PR本文や外部未認証イベントから直接呼ばない。CI必要性の判断は既存#1121側の責務であり、この入口は自動merge・正式な証拠受入を付与しない。
