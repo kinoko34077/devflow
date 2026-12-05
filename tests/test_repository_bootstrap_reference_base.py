@@ -1,5 +1,13 @@
+import base64
 import json
+import subprocess
+import tempfile
 import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from tools.reference_seed_provider import make_reference_seed_provider
 
 from tools import repository_bootstrap as rb
 from tests.test_repository_bootstrap import request_payload
@@ -143,3 +151,93 @@ class ReferenceBaseBootstrapTests(unittest.TestCase):
             request(reference_base={"manifest": {"project": {"name": "other"}}, "defaults": DEFAULTS})
         with self.assertRaises(rb.BootstrapError):
             request(devflow_managed=False)
+
+class ReferenceSeedProcessProviderTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.executable = root / "pwsh"
+        self.executable.touch()
+        self.entry = root / "base-source" / "project" / "src" / "reference-cli.ps1"
+        self.entry.parent.mkdir(parents=True)
+        self.entry.touch()
+        self.host_env = {"PATH": "trusted-host-fixture"}
+        self.provider = make_reference_seed_provider(
+            self.executable, self.entry, host_env=self.host_env, timeout_seconds=30,
+        )
+
+    def result(self, req, **overrides):
+        payload = {
+            "repository": "kinoko34077/kinotch-repository-base",
+            "repository_id": 1380962239,
+            "channel": "fixture",
+            "policy_revision": "fixture",
+            "commit": "a" * 40,
+            "mode": "CURRENT",
+            "files": fixture_seed(req, context()),
+            "doctor_exit_code": 0,
+            **overrides,
+        }
+        return subprocess.CompletedProcess([], 0, json.dumps(payload, ensure_ascii=False).encode("utf-8"), b"")
+
+    @patch("tools.reference_seed_provider.subprocess.run")
+    def test_existing_executor_accepts_only_data_from_fixed_host(self, run):
+        req = replace(request(), specification="# \u65e5\u672c\r\n2026-12-01T00:00:00Z")
+        run.return_value = self.result(req)
+        repo, devflow = FakeApi(), FakeApi()
+        rb.BootstrapExecutor(repo, devflow, reference_seed_provider=self.provider).execute(req, context())
+        self.assertEqual(repo.files[(NAME, "project/docs/SPEC.md")], req.specification)
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], [str(self.executable), "-NoProfile", "-NonInteractive", "-File", str(self.entry), "--seed"])
+        self.assertFalse(kwargs["shell"])
+        self.assertEqual(kwargs["cwd"], self.entry.parent)
+        self.assertEqual(kwargs["env"], self.host_env)
+        self.assertEqual(kwargs["timeout"], 30)
+        packet = json.loads(kwargs["input"])
+        self.assertEqual(set(packet), {"manifest_b64", "defaults_b64", "specification_b64"})
+        decode = lambda key: base64.b64decode(packet[key]).decode("utf-8")
+        self.assertEqual(json.loads(decode("manifest_b64")), req.reference_base["manifest"])
+        self.assertEqual(json.loads(decode("defaults_b64")), req.reference_base["defaults"])
+        self.assertEqual(decode("specification_b64"), req.specification)
+        self.assertEqual(repo.files[(NAME, ".github/workflows/verify.yml")], fixture_seed(req, context())[".github/workflows/verify.yml"])
+
+    @patch("tools.reference_seed_provider.subprocess.run")
+    def test_wire_rejections_never_create_repository(self, run):
+        req = request()
+        invalid = (
+            self.result(req, mode="OFFLINE"),
+            self.result(req, doctor_exit_code=False),
+            self.result(req, doctor_exit_code=1),
+            self.result(req, commit="not-sha"),
+            self.result(req, files={"unexpected": "content"}),
+            subprocess.CompletedProcess([], 0, b"not JSON", b""),
+            subprocess.CompletedProcess([], 0, b"\xff", b""),
+            subprocess.CompletedProcess([], 1, b"{}", b"secret diagnostic"),
+        )
+        for result in invalid:
+            with self.subTest(result=result):
+                run.return_value = result
+                repo, devflow = FakeApi(), FakeApi()
+                with self.assertRaises(rb.BootstrapFailure):
+                    rb.BootstrapExecutor(repo, devflow, reference_seed_provider=self.provider).execute(req, context())
+                self.assertFalse(repo.repos)
+                self.assertFalse(repo.files)
+        for error in (subprocess.TimeoutExpired("trusted", 30), subprocess.CalledProcessError(1, "trusted", stderr=b"secret diagnostic")):
+            with self.subTest(error=type(error).__name__):
+                run.side_effect = error
+                repo, devflow = FakeApi(), FakeApi()
+                with self.assertRaises(rb.BootstrapFailure) as raised:
+                    rb.BootstrapExecutor(repo, devflow, reference_seed_provider=self.provider).execute(req, context())
+                self.assertNotIn("secret diagnostic", str(raised.exception))
+                self.assertFalse(repo.repos)
+
+    @patch("tools.reference_seed_provider.subprocess.run")
+    def test_legacy_and_untrusted_host_configuration_do_not_invoke_process(self, run):
+        legacy = rb.normalize_request(request_payload(), "[REPO CREATE] example-repo")
+        rb.BootstrapExecutor(FakeApi(), FakeApi(), reference_seed_provider=self.provider).execute(legacy, context())
+        with self.assertRaises(rb.BootstrapError):
+            make_reference_seed_provider(self.executable, self.entry, host_env={"repository_bootstrap_token": "fixture"}, timeout_seconds=30)
+        with self.assertRaises(rb.BootstrapError):
+            make_reference_seed_provider(Path("relative"), self.entry, host_env={}, timeout_seconds=30)
+        run.assert_not_called()
