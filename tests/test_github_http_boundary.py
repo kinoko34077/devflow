@@ -41,6 +41,7 @@ class GitHubHTTPBoundaryTests(unittest.TestCase):
         for url in (
             "http://api.github.com",
             "https://api.github.com:444/",
+            "https://api.github.com:8443/",
             "https://api.github.com.synthetic.invalid/",
             "https://api.github.com@synthetic.invalid/",
             "https://fixture@api.github.com/",
@@ -49,6 +50,8 @@ class GitHubHTTPBoundaryTests(unittest.TestCase):
             "https://api.github.com/fixture#marker",
             "https://api.github.com\\@synthetic.invalid/",
             "https://api.github.com/\nfixture",
+            "https://api.github.com/\x00fixture",
+            "https://api.github.com/\x7ffixture",
             " https://api.github.com/",
             "//api.github.com/",
             "/repos/o/r",
