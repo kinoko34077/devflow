@@ -24,6 +24,10 @@ from tools.repository_bootstrap import (  # noqa: E402
     parse_request_body,
 )
 from tools import github_issue_trust  # noqa: E402
+from tools.reference_seed_handoff import encode_prepared_seed, decode_prepared_seed  # noqa: E402
+from tools.reference_seed_provider import make_reference_seed_provider  # noqa: E402
+from tools.reference_verify_native import prepared_reference_host, NativeVerifyError  # noqa: E402
+import subprocess
 
 DEVFLOW_REPOSITORY = "kinoko34077/devflow"
 TITLE_PREFIX = "[REPO CREATE] "
@@ -293,6 +297,7 @@ def validate_event(event_path: Path, github_output: Path) -> int:
             "valid": "true",
             "authorized": "true",
             "repository_name": request.repository.name,
+            **({"reference_base": "true"} if request.reference_base is not None else {}),
         },
     )
     print(f"validated repository-bootstrap request for {request.repository.full_name}")
@@ -320,6 +325,57 @@ def _record_missing_credential(
     )
 
 
+def _bootstrap_context(issue, repository, number, issue_url) -> BootstrapContext:
+    return BootstrapContext(
+        request_ref=f"{repository}#{number}",
+        request_url=issue_url,
+        devflow_repo=repository,
+        request_issue_number=number,
+        request_title=issue["title"],
+        author_association=str(issue.get("author_association") or ""),
+        author=issue.get("user") if isinstance(issue.get("user"), dict) else {},
+        devflow_sha=os.environ.get("GITHUB_SHA", ""),
+    )
+
+
+def prepare_reference_event(event_path: Path, github_output: Path) -> int:
+    """Only the read-only job may execute the admitted host and prepare data."""
+    event = _load_json(event_path)
+    if not _trusted_event_actor(event) or "REPOSITORY_BOOTSTRAP_TOKEN" in os.environ:
+        raise EventError("read-only reference preparation context required")
+    read_token = os.environ.get("DEVFLOW_TOKEN", "")
+    if not read_token:
+        raise EventError("read-only DEVFLOW_TOKEN is required")
+    api = GitHubApi(read_token)
+    issue, repository, number, issue_url = _current_issue_snapshot(event, api)
+    if not is_trusted_issue_author(issue) or not issue["title"].startswith(TITLE_PREFIX):
+        raise EventError("reference preparation requires a trusted request")
+    request = normalize_request(parse_request_body(issue["body"]), issue["title"])
+    if request.reference_base is None:
+        raise EventError("reference preparation requires explicit adoption")
+    context = _bootstrap_context(issue, repository, number, issue_url)
+    try:
+        with prepared_reference_host(dict(os.environ), for_seed=True) as (
+            _run, pwsh, base, _staged, clean, _consumer, _pin, _host_sha, _digest, _engine
+        ):
+            provider = make_reference_seed_provider(
+                pwsh, base / "project/src/reference-cli.ps1", host_env=clean,
+                timeout_seconds=180,
+            )
+            files = provider(request, context)
+        # An edit/close/identity change while the host ran invalidates all data.
+        current, _, _, _ = _current_issue_snapshot(event, api)
+        if not is_trusted_issue_author(current):
+            raise EventError("reference request author changed")
+        packet = encode_prepared_seed(request, current, os.environ, files)
+    except (NativeVerifyError, OSError, ValueError, KeyError, TypeError,
+            subprocess.SubprocessError):
+        raise EventError("trusted reference preparation failed; no repository created") from None
+    _write_output(github_output, {"packet": packet})
+    print("reference seed prepared for current native run")
+    return 0
+
+
 def execute_event(event_path: Path) -> int:
     event = _load_json(event_path)
     if not _trusted_event_actor(event):
@@ -344,24 +400,22 @@ def execute_event(event_path: Path) -> int:
     issue, repository, number, issue_url = _current_issue_snapshot(event, devflow_api)
     if not is_trusted_issue_author(issue):
         raise EventError("execute-event request author is not trusted after final Issue revalidation")
+    prepared = None
+    if request.reference_base is not None:
+        prepared = decode_prepared_seed(
+            request, issue, os.environ, os.environ.get("REFERENCE_SEED_PACKET", ""))
+    elif os.environ.get("REFERENCE_SEED_PACKET"):
+        raise EventError("unexpected prepared seed for legacy request")
+    context = _bootstrap_context(issue, repository, number, issue_url)
     bootstrap_token = os.environ.get("REPOSITORY_BOOTSTRAP_TOKEN", "")
     if not bootstrap_token:
         _record_missing_credential(repository, number, devflow_token)
         raise EventError("approved REPOSITORY_BOOTSTRAP_TOKEN is not configured")
 
-    context = BootstrapContext(
-        request_ref=f"{repository}#{number}",
-        request_url=issue_url,
-        devflow_repo=repository,
-        request_issue_number=number,
-        request_title=title,
-        author_association=str(issue.get("author_association") or ""),
-        author=issue.get("user") if isinstance(issue.get("user"), dict) else {},
-        devflow_sha=os.environ.get("GITHUB_SHA", ""),
-    )
     result = BootstrapExecutor(
         GitHubApi(bootstrap_token),
         devflow_api,
+        **({"reference_seed_provider": lambda _req, _ctx: prepared} if prepared is not None else {}),
     ).execute(request, context)
     print(json.dumps(asdict(result), ensure_ascii=False, sort_keys=True))
     return 0
@@ -379,6 +433,10 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--event", help="GitHub event JSON path; defaults to GITHUB_EVENT_PATH")
     validate.add_argument("--github-output", required=True, help="GitHub Actions output file")
 
+    prepare = subparsers.add_parser("prepare-reference-event")
+    prepare.add_argument("--event", help="GitHub event JSON path; defaults to GITHUB_EVENT_PATH")
+    prepare.add_argument("--github-output", required=True, help="GitHub Actions output file")
+
     execute = subparsers.add_parser("execute-event")
     execute.add_argument("--event", help="GitHub event JSON path; defaults to GITHUB_EVENT_PATH")
     return parser
@@ -392,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
             return admit_event(event_path, Path(args.github_output))
         if args.command == "validate-event":
             return validate_event(event_path, Path(args.github_output))
+        if args.command == "prepare-reference-event":
+            return prepare_reference_event(event_path, Path(args.github_output))
         if args.command == "execute-event":
             return execute_event(event_path)
         raise EventError(f"unknown command: {args.command}")

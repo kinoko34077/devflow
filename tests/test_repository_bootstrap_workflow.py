@@ -27,7 +27,7 @@ class RepositoryBootstrapWorkflowTests(unittest.TestCase):
         self.assertIn(condition, admission.splitlines())
         self.assertLess(admission.index(condition), admission.index("runs-on:"))
         self.assertIn("needs: actor-admission", text)
-        self.assertIn("needs: [actor-admission, validate]", text)
+        self.assertIn("needs: [actor-admission, validate, prepare-reference]", text)
 
     def test_validation_job_has_no_bootstrap_secret_and_provision_is_gated(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -37,7 +37,7 @@ class RepositoryBootstrapWorkflowTests(unittest.TestCase):
         provision_block = text[provision_start:]
 
         self.assertNotIn("REPOSITORY_BOOTSTRAP_TOKEN", validate_block)
-        self.assertIn("needs: [actor-admission, validate]", provision_block)
+        self.assertIn("needs: [actor-admission, validate, prepare-reference]", provision_block)
         self.assertIn("needs.validate.outputs.valid == 'true'", provision_block)
         self.assertIn("needs.validate.outputs.authorized == 'true'", provision_block)
         self.assertIn("REPOSITORY_BOOTSTRAP_TOKEN", provision_block)
@@ -65,14 +65,33 @@ class RepositoryBootstrapWorkflowTests(unittest.TestCase):
             r"(?m)^\s*if: \$\{\{ github\.triggering_actor == github\.actor "
             r"&& needs\.actor-admission\.outputs\.admitted == 'true' \}\}$",
         )
-        self.assertIn("needs: [actor-admission, validate]", provision_block)
-        self.assertRegex(
-            provision_block,
-            r"(?m)^\s*if: \$\{\{ github\.triggering_actor == github\.actor "
-            r"&& needs\.actor-admission\.outputs\.admitted == 'true' "
-            r"&& needs\.validate\.outputs\.valid == 'true' "
-            r"&& needs\.validate\.outputs\.authorized == 'true' \}\}$",
-        )
+        self.assertIn("needs: [actor-admission, validate, prepare-reference]", provision_block)
+        prepare = text[text.index("  prepare-reference:"):provision_start]
+        self.assertIn("needs: [actor-admission, validate]", prepare)
+        self.assertIn("needs.validate.outputs.reference_base == 'true'", prepare)
+        # Compare the entire job permission map, not just presence of one key.
+        permission_block = re.search(r"(?m)^    permissions:\n((?:      [^\n]+\n)+)", prepare)
+        self.assertIsNotNone(permission_block)
+        self.assertEqual(permission_block.group(1).splitlines(),
+                         ["      contents: read", "      issues: read"])
+        self.assertNotIn("REPOSITORY_BOOTSTRAP_TOKEN", prepare)
+        self.assertIn("issues: read", prepare)
+        self.assertNotIn("issues: write", prepare)
+        self.assertNotIn("secrets.", prepare)
+        self.assertIn("persist-credentials: false", prepare)
+        self.assertIn("prepare-reference-event", prepare)
+        self.assertIn("packet: ${{ steps.prepare.outputs.packet }}", prepare)
+        for gate in (
+            "!cancelled()", "github.triggering_actor == github.actor",
+            "needs.actor-admission.result == 'success'", "needs.validate.result == 'success'",
+            "needs.actor-admission.outputs.admitted == 'true'", "needs.validate.outputs.valid == 'true'",
+            "needs.validate.outputs.authorized == 'true'",
+            "(needs.validate.outputs.reference_base != 'true' && needs.prepare-reference.result == 'skipped')",
+            "(needs.validate.outputs.reference_base == 'true' && needs.prepare-reference.result == 'success' && needs.prepare-reference.outputs.packet != '')",
+            "REFERENCE_SEED_PACKET: ${{ needs.prepare-reference.outputs.packet }}",
+        ):
+            self.assertIn(gate, provision_block)
+        self.assertNotIn("prepare-reference-event", provision_block)
 
     def test_external_actions_are_pinned_to_full_commit_sha(self):
         text = WORKFLOW.read_text(encoding="utf-8")

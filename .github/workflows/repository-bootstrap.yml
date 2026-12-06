@@ -51,6 +51,7 @@ jobs:
       valid: ${{ steps.validate.outputs.valid }}
       authorized: ${{ steps.validate.outputs.authorized }}
       repository_name: ${{ steps.validate.outputs.repository_name }}
+      reference_base: ${{ steps.validate.outputs.reference_base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
@@ -70,9 +71,40 @@ jobs:
           --event "$GITHUB_EVENT_PATH"
           --github-output "$GITHUB_OUTPUT"
 
-  provision:
+  prepare-reference:
     needs: [actor-admission, validate]
-    if: ${{ github.triggering_actor == github.actor && needs.actor-admission.outputs.admitted == 'true' && needs.validate.outputs.valid == 'true' && needs.validate.outputs.authorized == 'true' }}
+    if: ${{ github.triggering_actor == github.actor && needs.actor-admission.outputs.admitted == 'true' && needs.validate.outputs.valid == 'true' && needs.validate.outputs.authorized == 'true' && needs.validate.outputs.reference_base == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      packet: ${{ steps.prepare.outputs.packet }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.11'
+      - name: Prepare admitted reference seed without write credentials
+        id: prepare
+        env:
+          DEVFLOW_TOKEN: ${{ github.token }}
+          DEVFLOW_EVENT_NAME: ${{ github.event_name }}
+          DEVFLOW_EVENT_ACTOR_ID: ${{ github.actor_id }}
+          DEVFLOW_EVENT_ACTOR_LOGIN: ${{ github.actor }}
+          DEVFLOW_EVENT_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          DEVFLOW_EVENT_REPOSITORY: ${{ github.repository }}
+        run: >-
+          python -B scripts/repository_bootstrap.py prepare-reference-event
+          --event "$GITHUB_EVENT_PATH"
+          --github-output "$GITHUB_OUTPUT"
+
+  provision:
+    needs: [actor-admission, validate, prepare-reference]
+    if: ${{ !cancelled() && github.triggering_actor == github.actor && needs.actor-admission.result == 'success' && needs.validate.result == 'success' && needs.actor-admission.outputs.admitted == 'true' && needs.validate.outputs.valid == 'true' && needs.validate.outputs.authorized == 'true' && ((needs.validate.outputs.reference_base != 'true' && needs.prepare-reference.result == 'skipped') || (needs.validate.outputs.reference_base == 'true' && needs.prepare-reference.result == 'success' && needs.prepare-reference.outputs.packet != '')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -86,6 +118,7 @@ jobs:
         env:
           DEVFLOW_TOKEN: ${{ github.token }}
           REPOSITORY_BOOTSTRAP_TOKEN: ${{ secrets.REPOSITORY_BOOTSTRAP_TOKEN }}
+          REFERENCE_SEED_PACKET: ${{ needs.prepare-reference.outputs.packet }}
           DEVFLOW_EVENT_NAME: ${{ github.event_name }}
           DEVFLOW_EVENT_ACTOR_ID: ${{ github.actor_id }}
           DEVFLOW_EVENT_ACTOR_LOGIN: ${{ github.actor }}
