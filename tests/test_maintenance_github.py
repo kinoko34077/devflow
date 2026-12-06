@@ -96,8 +96,11 @@ class MaintenanceGitHubTests(unittest.TestCase):
                 "https://api.github.com.synthetic.invalid/next",
                 "https://api.github.com@synthetic.invalid/next",
                 "https://api.github.com:444/next",
+                "https://api.github.com:8443/next",
                 "http://api.github.com/next",
                 "//synthetic.invalid/next",
+                "/next\x00",
+                "/next\x7f",
             ):
                 with self.subTest(keyed=keyed, target=target):
                     calls = []
@@ -125,6 +128,21 @@ class MaintenanceGitHubTests(unittest.TestCase):
             transport.get_json("https://synthetic.invalid/fixture")
         with self.assertRaises(mg.GitHubReadError):
             mg.GitHubReadTransport("fixture-token", api_base="https://synthetic.invalid")
+        self.assertEqual(calls, [])
+
+    def test_relative_destination_is_validated_after_api_base_join(self):
+        calls = []
+        transport = mg.GitHubReadTransport(
+            "fixture-token",
+            opener=lambda *a, **kw: calls.append(a),
+        )
+        for path in ("/repos/o/r\x00", "/repos/o/r\x7f"):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(
+                    mg.GitHubReadError,
+                    "^GitHub API destination rejected$",
+                ):
+                    transport.get_json(path)
         self.assertEqual(calls, [])
 
     def test_default_transport_uses_shared_no_follow(self):
