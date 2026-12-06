@@ -65,7 +65,29 @@ try {
             Write-Host ("STEP "+$cmd+" code="+$result.exit_code+" seconds="+[Math]::Round($sw.Elapsed.TotalSeconds,2))
             foreach ($line in $result.output) {Write-Host $line}
             if ($result.exit_code -ne 0) {throw "Candidate $cmd failed"}
-            if ($cmd -eq "verify" -and (($result.output -join "\n") -notmatch '(?m)^[#ℹ]?\s*tests\s+\d+')) {throw "Actual project test count missing"}
+            if ($cmd -eq "verify") {
+                $plain = [regex]::Replace(($result.output -join [Environment]::NewLine), '\x1b\[[0-?]*[ -/]*[@-~]', '')
+                foreach ($expected in @('tests 33','pass 33','fail 0')) {
+                    if ($plain -notmatch ('(?m)^\s*(?:[#ℹ]\s*)?'+[regex]::Escape($expected)+'\s*
+        }
+        if ([string](Run-Git $candidateRoot @("write-tree")) -cne $candidateTree -or
+            @(Run-Git $candidateRoot @("diff","--name-only")).Count -ne 0 -or
+            @(Run-Git $candidateRoot @("ls-files","--others","--exclude-standard")).Count -ne 0) {throw "Candidate verification changed tree"}
+        "reference-migration-proof-pass"
+    }
+    Write-Host ("PROOF="+($proof|ConvertTo-Json -Compress -Depth 10))
+    if ($proof.applied_to_consumer -or $proof.restored_tree -cne $consumerTree -or $proof.result[0] -cne "reference-migration-proof-pass" -or
+        @(Get-ChildItem -LiteralPath $stages -Force).Count -ne 0 -or
+        [string](Run-Git $baseRoot @("rev-parse","HEAD^{tree}")) -cne $baseTree -or @(Run-Git $baseRoot @("status","--porcelain")).Count -ne 0 -or
+        [string](Run-Git $consumer @("rev-parse","HEAD^{tree}")) -cne $consumerTree -or @(Run-Git $consumer @("status","--porcelain")).Count -ne 0) {throw "Original or rollback boundary failed"}
+    Write-Host "ISOLATED_REFERENCE_MIGRATION_PASS"
+}
+finally {
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
+}
+)) {throw "Actual project test summary missing: $expected"}
+                }
+            }
         }
         if ([string](Run-Git $candidateRoot @("write-tree")) -cne $candidateTree -or
             @(Run-Git $candidateRoot @("diff","--name-only")).Count -ne 0 -or
