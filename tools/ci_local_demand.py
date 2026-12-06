@@ -9,6 +9,8 @@ independently attested. No raw remote request or receipt is an authority.
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
+import io
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -188,16 +190,19 @@ def wake_registered_once(state_dir: Path, expected: dict) -> str:
     if records != [expected]:
         raise job.JobError("IMMEDIATE_REQUEST_REGISTRY_MISMATCH")
     # No force, no new ID, no separate executor, no other due jobs.
-    local_autorunner.dispatch(records, state_dir, only=ident)
+    # Preserve the demand CLI's single JSON response; dispatch diagnostics
+    # are internal and the durable runner state is the execution observation.
+    with redirect_stdout(io.StringIO()):
+        local_autorunner.dispatch(records, state_dir, only=ident)
     state_path = state_dir / "state.json"
     if not state_path.exists():
         return "PENDING_OR_BUSY"
     state = _object(state_path).get(ident)
     if state is None:
         return "PENDING_OR_BUSY"
-    if type(state) is not dict or state.get("slot") != "once" or state.get("attempts") != 1:
+    if type(state) is not dict or state.get("slot") != "once" or type(state.get("attempts")) is not int or state["attempts"] != 1:
         return "RESERVATION_UNKNOWN"
-    if state.get("status") == "SUCCESS" and state.get("exit_code") == 0:
+    if state.get("status") == "SUCCESS" and type(state.get("exit_code")) is int and state["exit_code"] == 0:
         return "COMPLETED_SUCCESS"
     if state.get("status") == "FAILED":
         return "COMPLETED_FAILURE"

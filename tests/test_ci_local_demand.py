@@ -163,8 +163,13 @@ class DemandTests(unittest.TestCase):
             self.assertFalse((self.root/"effect").exists())
         finally:
             lock.close()
-        self.assertEqual(demand.wake_registered_once(self.root,spec),"COMPLETED_SUCCESS")
-        self.assertEqual(demand.wake_registered_once(self.root,spec),"COMPLETED_SUCCESS")
+        from contextlib import redirect_stdout
+        import io
+        output=io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(demand.wake_registered_once(self.root,spec),"COMPLETED_SUCCESS")
+            self.assertEqual(demand.wake_registered_once(self.root,spec),"COMPLETED_SUCCESS")
+        self.assertEqual(output.getvalue(),"")
         self.assertEqual((self.root/"effect").read_text(),"x")
         self.assertNotIn("other",json.loads((self.root/"state.json").read_text()))
         with self.assertRaisesRegex(JobError,"REGISTRY_MISMATCH"):
