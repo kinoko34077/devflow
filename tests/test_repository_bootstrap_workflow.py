@@ -69,6 +69,12 @@ class RepositoryBootstrapWorkflowTests(unittest.TestCase):
         prepare = text[text.index("  prepare-reference:"):provision_start]
         self.assertIn("needs: [actor-admission, validate]", prepare)
         self.assertIn("needs.validate.outputs.reference_base == 'true'", prepare)
+        # Compare the entire job permission map, not just presence of one key.
+        permission_block = re.search(r"(?m)^    permissions:\n((?:      [^\n]+\n)+)", prepare)
+        self.assertIsNotNone(permission_block)
+        self.assertEqual(permission_block.group(1).splitlines(),
+                         ["      contents: read", "      issues: read"])
+        self.assertNotIn("REPOSITORY_BOOTSTRAP_TOKEN", prepare)
         self.assertIn("issues: read", prepare)
         self.assertNotIn("issues: write", prepare)
         self.assertNotIn("secrets.", prepare)

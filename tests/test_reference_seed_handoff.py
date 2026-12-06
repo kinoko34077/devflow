@@ -11,7 +11,7 @@ from tools import repository_bootstrap as rb
 from tools.reference_seed_handoff import encode_prepared_seed, decode_prepared_seed
 from tests.test_repository_bootstrap import issue_body, request_payload
 from tests.test_repository_bootstrap_reference_base import MANIFEST, DEFAULTS, SPEC, fixture_seed, context
-from tests.test_repository_bootstrap_stale_event import issue_event, OWNER_EVENT_ENV, FakeIssueReadApi
+from tests.test_repository_bootstrap_stale_event import issue_event, OWNER_EVENT_ENV, FakeIssueReadApi, SequencedIssueReadApi
 
 
 ENV = dict(OWNER_EVENT_ENV, GITHUB_ACTIONS="true", GITHUB_REPOSITORY="kinoko34077/devflow",
@@ -119,5 +119,73 @@ class PreparedSeedHandoffTests(unittest.TestCase):
             provider.return_value.return_value = self.files
             self.assertEqual(cli.prepare_reference_event(self.path, out), 0)
             executor.assert_not_called()
+            host.assert_called_once_with(dict(ENV), for_seed=True)
             self.assertEqual(provider.call_args.kwargs["host_env"], {"PATH": "/trusted"})
         self.assertEqual(out.read_text().strip(), "packet=" + self.packet)
+
+    def test_prepare_rejects_untrusted_actor_author_or_title_before_host(self):
+        out = Path(self.temp.name) / "output"
+        for env, issue in (
+            (dict(ENV, DEVFLOW_EVENT_ACTOR_ID="42"), self.issue),
+            (ENV, dict(self.issue, user={"id": 42, "login": "untrusted"})),
+            (ENV, dict(self.issue, title="unrelated")),
+        ):
+            event = dict(self.event, issue=issue)
+            self.path.write_text(json.dumps(event), encoding="utf-8")
+            with self.subTest(issue=issue["title"], actor=env["DEVFLOW_EVENT_ACTOR_ID"]), \
+                 patch.dict(os.environ, env, clear=True), \
+                 patch.object(cli, "GitHubApi", return_value=FakeIssueReadApi(issue)), \
+                 patch.object(cli, "prepared_reference_host") as host:
+                with self.assertRaises(cli.EventError):
+                    cli.prepare_reference_event(self.path, out)
+                host.assert_not_called()
+            self.assertFalse(out.exists())
+
+    def test_prepare_rechecks_original_snapshot_after_host(self):
+        out = Path(self.temp.name) / "output"
+        for change in ({"body": self.issue["body"] + " "}, {"updated_at": "changed"},
+                       {"title": "changed"}, {"state": "closed"}, {"id": 42},
+                       {"user": {"id": 42, "login": "untrusted"}}):
+            api = SequencedIssueReadApi([self.issue, dict(self.issue, **change)])
+            with self.subTest(change=change), patch.dict(os.environ, ENV, clear=True), \
+                 patch.object(cli, "GitHubApi", return_value=api), \
+                 patch.object(cli, "prepared_reference_host") as host, \
+                 patch.object(cli, "make_reference_seed_provider") as provider:
+                host.return_value.__enter__.return_value = (
+                    None, Path("/host/pwsh"), Path("/host/base-source"), None,
+                    {"PATH": "/trusted"}, None, None, None, None, None)
+                provider.return_value.return_value = self.files
+                with self.assertRaises(cli.EventError):
+                    cli.prepare_reference_event(self.path, out)
+                self.assertEqual(len(api.reads), 2)
+                provider.return_value.assert_called_once()
+            self.assertFalse(out.exists())
+
+    def test_packet_context_and_wire_contract_fail_closed(self):
+        for change in ({"GITHUB_ACTIONS": "false"}, {"GITHUB_REPOSITORY": "other/repo"},
+                       {"DEVFLOW_EVENT_NAME": "push"}, {"GITHUB_RUN_ID": "0"},
+                       {"GITHUB_RUN_ATTEMPT": "01"}):
+            with self.subTest(change=change), self.assertRaises(rb.BootstrapError):
+                encode_prepared_seed(self.req, self.issue, dict(ENV, **change), self.files)
+        data = json.loads(base64.b64decode(self.packet))
+        for bad in (
+            base64.b64encode(json.dumps(data).encode()).decode(),
+            base64.b64encode(json.dumps(dict(data, schema="wrong"), ensure_ascii=False,
+                                        sort_keys=True, separators=(",", ":")).encode()).decode(),
+            self.packet + "!",
+        ):
+            with self.assertRaises(rb.BootstrapError):
+                decode_prepared_seed(self.req, self.issue, ENV, bad)
+
+    def test_writer_rejects_packet_for_legacy_request(self):
+        event = issue_event()
+        self.path.write_text(json.dumps(event), encoding="utf-8")
+        with patch.dict(os.environ, dict(ENV, REPOSITORY_BOOTSTRAP_TOKEN="fixture",
+                                        REFERENCE_SEED_PACKET=self.packet), clear=True), \
+             patch.object(cli, "GitHubApi", return_value=FakeIssueReadApi(event["issue"])), \
+             patch.object(cli, "BootstrapExecutor") as executor, \
+             patch.object(cli, "prepared_reference_host") as host:
+            with self.assertRaises(cli.EventError):
+                cli.execute_event(self.path)
+            executor.assert_not_called()
+            host.assert_not_called()

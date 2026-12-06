@@ -198,3 +198,35 @@ class NativeExecutionBoundaryTests(unittest.TestCase):
                 self.assertEqual(native.main(), 1)
         self.assertEqual(err.getvalue().strip(), "Trusted native reference verification failed")
         self.assertEqual(list(self.temp.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix" and native.sys.platform.startswith("linux"),
+                         "seed host is Linux only")
+    def test_seed_host_guards_and_fixed_staging(self):
+        (self.source / ".git").mkdir()
+        (self.source / ".git/config").write_text("fixture", encoding="utf-8")
+        (self.source / "__pycache__").mkdir()
+        self.consumer = self.source
+        env = dict(self.env, GITHUB_WORKSPACE=str(self.source),
+                   GITHUB_REPOSITORY="kinoko34077/devflow",
+                   GITHUB_REF="refs/heads/main", DEVFLOW_EVENT_NAME="issues",
+                   KNT_VERIFY_SHELL="invalid")
+        for change in ({"GITHUB_WORKSPACE": str(self.root)},
+                       {"GITHUB_REF": "refs/heads/other"},
+                       {"GITHUB_REPOSITORY": "other/repo"},
+                       {"DEVFLOW_EVENT_NAME": "push"},
+                       {"REPOSITORY_BOOTSTRAP_TOKEN": ""}):
+            with self.subTest(change=change), self.assertRaises(native.NativeVerifyError):
+                with native.prepared_reference_host(dict(env, **change), for_seed=True):
+                    self.fail("invalid seed host was prepared")
+        self.assertEqual(self.calls, [])
+        with native.prepared_reference_host(env, for_seed=True) as prepared:
+            _, pwsh, _, staged, clean, consumer, pin, _, _, engine = prepared
+            self.assertEqual(pwsh, self.pwsh)
+            self.assertEqual(engine, "pwsh")
+            self.assertEqual(pin, env["GITHUB_SHA"])
+            self.assertEqual(consumer, self.source)
+            self.assertFalse((staged / ".git").exists())
+            self.assertFalse((staged / "__pycache__").exists())
+            self.assertNotIn("DEVFLOW_TOKEN", clean)
+            self.assertIn("--admitted-native-verify", self.calls[-1][0])
+        self.assertEqual(list(self.temp.iterdir()), [])
