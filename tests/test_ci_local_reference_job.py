@@ -82,6 +82,18 @@ class ReferenceRuntimeTests(unittest.TestCase):
             self.assertEqual((dest/"script.ps1").read_bytes(),b"Write-Output 1\n")
             self.assertEqual((dest/"script.ps1").stat().st_mode&0o777,0o400)
 
+    def test_icu_selection_requires_complete_soname_set(self):
+        with tempfile.TemporaryDirectory() as n:
+            lib=Path(n)
+            for prefix in ("libicuuc","libicui18n","libicudata"):
+                (lib/(prefix+".so.74")).write_bytes(b"fixture")
+            (lib/"libicuuc.so.78").write_bytes(b"incomplete")
+            self.assertEqual(runtime._icu_libraries(lib),
+                             ("libicuuc.so.74","libicui18n.so.74","libicudata.so.74"))
+            (lib/"libicudata.so.74").unlink()
+            with self.assertRaisesRegex(local.JobError,"REFERENCE_HOST_ICU_UNAVAILABLE"):
+                runtime._icu_libraries(lib)
+
     def test_sandbox_reuses_isolation_with_fixed_readonly_mounts(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as n:

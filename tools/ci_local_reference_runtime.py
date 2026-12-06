@@ -37,7 +37,7 @@ _CALLER = "kinoko34077/devflow"
 _POLICY_FILE = "actions/reference-verify/reference-host-policy.toml"
 _MAX_OUTPUT = 2 * 1024**2
 _EXTRA_LIBS = (
-    "libstdc++.so.6", "libicuuc.so.78", "libicui18n.so.78", "libicudata.so.78",
+    "libstdc++.so.6",
     "libssl.so.3", "libcrypto.so.3", "libgssapi_krb5.so.2", "libkrb5.so.3",
     "libk5crypto.so.3", "libcom_err.so.2", "libkrb5support.so.0", "libkeyutils.so.1",
     "libresolv.so.2", "libunwind.so.8", "liblzma.so.5", "libnss_files.so.2",
@@ -161,15 +161,31 @@ def _powershell(asset, directory):
     return target
 
 
+def _icu_libraries(lib):
+    # Select a complete host SONAME set, not a distribution-specific version.
+    # A missing set is an admission failure, before an once reservation.
+    prefixes = ("libicuuc.so.", "libicui18n.so.", "libicudata.so.")
+    majors = {int(match.group(1)) for path in lib.glob("libicuuc.so.*")
+              if (match := re.fullmatch(r"libicuuc\.so\.([1-9][0-9]{0,2})", path.name))}
+    for major in sorted(majors, reverse=True):
+        names = tuple(prefix + str(major) for prefix in prefixes)
+        if all((lib/name).is_file() for name in names):
+            return names
+    raise local.JobError("REFERENCE_HOST_ICU_UNAVAILABLE")
+
+
 def _host_profile(root):
     # Preserve the existing Python/Git profile. Extend only the separately
     # identified local PowerShell guarantee with its required system libraries.
     python_ci.snapshot_host_profile(root)
     files = python_ci.host_profile_files(root)
     lib = Path("/usr/lib/x86_64-linux-gnu")
-    for name in _EXTRA_LIBS:
+    icu = _icu_libraries(lib)
+    for name in (*_EXTRA_LIBS, *icu):
         source = lib / name
         if not source.exists():
+            if name in icu:
+                raise local.JobError("REFERENCE_HOST_ICU_UNAVAILABLE")
             continue
         source = source.resolve(strict=True)
         if not source.is_relative_to(lib):
