@@ -46,6 +46,13 @@ class RequiredOwnerMetadataTests(unittest.TestCase):
             ("INVALID", "OWNER_RELATION_REQUIRED"),
         )
 
+    def test_neutral_refs_link_does_not_satisfy_owner_relation(self):
+        result = self.check("Refs #726\n")
+        self.assertEqual(
+            (result["status"], result["reason"]),
+            ("INVALID", "OWNER_RELATION_REQUIRED"),
+        )
+
     def test_single_owner_declaration_is_valid(self):
         result = self.check("- Closes #\n- Owning-Issue: #726\n")
         self.assertEqual(result["status"], "VALID")
