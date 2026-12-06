@@ -6,40 +6,22 @@ permissions: {}
 jobs:
   verify:
     if: github.repository == 'kinoko34077/devflow' && github.actor_id == '79015263'
-    name: verify (${{ matrix.os }}, ${{ matrix.engine }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            engine: powershell
-    runs-on: ${{ matrix.os }}
+    name: legacy reference migration (isolated Linux)
+    runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
           persist-credentials: false
-      - name: Check pushed commit formatting
-        shell: pwsh
-        env:
-          HEAD_SHA: ${{ github.sha }}
+      - name: Prepare fixed reference caller
+        shell: bash
         run: |
-          git diff --check "$($env:HEAD_SHA)^" "$env:HEAD_SHA"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Run admitted central Base verification
-        uses: kinoko34077/devflow/actions/reference-verify@def60d72ee93532c9c9424147d0e24aa3636d45a
-        with:
-          verification-shell: ${{ matrix.engine }}
-        env:
-          PYTHONPATH: /nonexistent/caller-pythonpath
-          GH_TOKEN: fixture-must-not-reach-child
-          DEVFLOW_GITHUB_TOKEN: fixture-must-not-reach-child
-      - name: Check fixture worktree unchanged
+          python3 -B -c 'from tools.reference_host_stage import render_reference_verify_caller; import os; from pathlib import Path; (Path(os.environ["RUNNER_TEMP"])/"legacy-reference-verify.yml").write_bytes(render_reference_verify_caller("ec2093eb280694b54ae7d1a70ce77ca391d833e2"))'
+      - name: Exact legacy consumer migration and rollback
         shell: pwsh
-        run: |
-          git diff --exit-code
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (@(git status --porcelain --untracked-files=all).Count -ne 0) { throw "Fixture worktree changed" }
+        run: ./project/legacy-reference-migration-proof.ps1
+      - name: Scratch worktree unchanged
+        shell: bash
+        run: test -z "$(git status --porcelain)"
