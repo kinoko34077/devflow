@@ -119,18 +119,9 @@ def _public_repo(root, repository, pins):
 def _public_tree(repo, commit, tree, dest):
     if local._object_sha(package._git(repo, "rev-parse", commit + "^{tree}")) != tree:
         raise local.JobError("REFERENCE_PUBLIC_TREE_CHANGED")
-    for item in filter(None, package._git(repo, "ls-tree", "-rz", tree).split(b"\0")):
-        meta, name = item.split(b"\t", 1)
-        mode, kind, digest = meta.split()
-        if (mode not in (b"100644", b"100755") or kind != b"blob"
-                or not local._match(local._SHA, digest.decode("ascii"))
-                or name.startswith(b"/") or b".." in name.split(b"/")):
-            raise local.JobError("REFERENCE_PUBLIC_TREE_UNSUPPORTED")
     dest.mkdir(mode=0o700)
-    package._git(repo, "read-tree", tree)
-    package._git(repo, "checkout-index", "--all", "--prefix=" + str(dest) + "/")
     blob = local._object_sha(package._git(repo, "rev-parse", tree + ":.github/workflows/verify.yml"))
-    python_ci.verify_materialized_tree(repo, dest, tree, blob)
+    push.materialize_exact_tree(package._git,repo,dest,tree,blob)
     return blob
 
 
@@ -235,6 +226,17 @@ def measure(policy, prepared):
                                        prepared.host_decision["tree_sha"], prepared.host_blob)
     python_ci.verify_materialized_tree(prepared.base_git, prepared.stable,
                                        prepared.stable_decision["tree_sha"], prepared.stable_blob)
+    expected={path for path in prepared.groups["environment"].values()
+              if path.is_relative_to(prepared.host_root)}
+    observed=set()
+    for folder,dirs,files in os.walk(prepared.host_root,followlinks=False):
+        for name in dirs:
+            if (Path(folder)/name).is_symlink():
+                raise local.JobError("REFERENCE_HOST_PROFILE_CHANGED")
+        for name in files:
+            observed.add(Path(folder)/name)
+    if observed!=expected:
+        raise local.JobError("REFERENCE_HOST_PROFILE_CHANGED")
     for asset in (policy.python, policy.powershell):
         _archive_verified(asset)
     package.package_files(prepared.mapper)

@@ -62,6 +62,26 @@ class ReferenceRuntimeTests(unittest.TestCase):
                 with self.subTest(change=change),self.assertRaises(local.JobError):
                     runtime.parse_policy(raw,hashlib.sha256(raw).hexdigest())
 
+    @unittest.skipUnless(os.name=="posix" and Path("/usr/bin/git").is_file(),"Linux Git")
+    def test_public_raw_tree_ignores_checkout_eol_filters(self):
+        from tools import ci_local_package as pkg
+        with tempfile.TemporaryDirectory() as n:
+            root=Path(n).resolve();repo=root/"repo";repo.mkdir()
+            pkg._git(repo,"init","-q","--template=")
+            (repo/".gitattributes").write_bytes(b"*.ps1 text eol=crlf\n")
+            (repo/"script.ps1").write_bytes(b"Write-Output 1\n")
+            (repo/".github/workflows").mkdir(parents=True)
+            (repo/".github/workflows/verify.yml").write_bytes(b"name: verify\n")
+            pkg._git(repo,"add",".")
+            pkg._git(repo,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
+                     "commit","-q","-m","fixture")
+            commit=local._object_sha(pkg._git(repo,"rev-parse","HEAD"))
+            tree=local._object_sha(pkg._git(repo,"rev-parse","HEAD^{tree}"))
+            dest=root/"raw"
+            runtime._public_tree(repo,commit,tree,dest)
+            self.assertEqual((dest/"script.ps1").read_bytes(),b"Write-Output 1\n")
+            self.assertEqual((dest/"script.ps1").stat().st_mode&0o777,0o400)
+
     def test_sandbox_reuses_isolation_with_fixed_readonly_mounts(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as n:
@@ -73,7 +93,7 @@ class ReferenceRuntimeTests(unittest.TestCase):
             self.assertNotIn("--as=1073741824:1073741824",argv)
             self.assertNotIn("--bind",argv)
             for dest in ("/candidate","/runtime","/pwsh","/base-source","/devflow-source","/snapshot/.kinotch"):
-                self.assertEqual(argv[argv.index(dest)-2],"--ro-bind")
+                self.assertIn(dest,[argv[i+2] for i,a in enumerate(argv) if a=="--ro-bind"])
             self.assertEqual(argv[-5:],["/pwsh/pwsh","-NoProfile","-NonInteractive","-File","/driver/verify.ps1"])
 
 
