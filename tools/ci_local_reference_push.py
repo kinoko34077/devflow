@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 
@@ -46,6 +47,7 @@ _FIELDS = {"schema", "repository", "private", *_SHA_FIELDS, *_ID_FIELDS,
 def _require_scope(scope: ReferencePushScope):
     if (type(scope) is not ReferencePushScope
             or not local._match(local._REPO, scope.repository)
+            or '..' in scope.repository or scope.repository.endswith('.git')
             or scope.private is not True
             or not all(local._match(local._SHA, getattr(scope, n)) for n in _SHA_FIELDS)
             or scope.head == scope.parent
@@ -157,6 +159,45 @@ def observe_prestart(scope: ReferencePushScope) -> ReferencePushScope:
     return scope
 
 
+def materialize_exact_tree(git, repo: Path, source: Path, tree: str, workflow_blob: str):
+    """Read raw Git blobs without checkout filters or platform EOL conversion.
+
+    Shared by fixed public Base and Private push supply. Bounds constrain
+    host memory/disk usage; no symlink, submodule, .git or alternate path.
+    The existing full tree verifier independently checks the result.
+    """
+    local._private_dir(source)
+    if any(source.iterdir()) or not local._match(local._SHA,tree):
+        raise local.JobError("REFERENCE_TREE_DESTINATION_INVALID")
+    if git(repo,"cat-file","-t",tree)!=b"tree\n":
+        raise local.JobError("REFERENCE_TREE_IDENTITY_INVALID")
+    entries=git(repo,"ls-tree","-rz",tree).split(b"\0")
+    total=0
+    for item in filter(None,entries):
+        meta,name=item.split(b"\t",1)
+        mode,kind,digest=meta.split()
+        relative=Path(os.fsdecode(name))
+        sha=digest.decode("ascii")
+        if (mode not in (b"100644",b"100755") or kind!=b"blob"
+                or not local._match(local._SHA,sha) or relative.is_absolute()
+                or any(x in (b"",b".",b"..",b".git") for x in name.split(b"/"))):
+            raise local.JobError("REFERENCE_TREE_ENTRY_UNSUPPORTED")
+        size=int(git(repo,"cat-file","-s",sha).strip())
+        total+=size
+        if not 0<=size<=32*1024**2 or total>128*1024**2:
+            raise local.JobError("REFERENCE_TREE_SIZE_UNSUPPORTED")
+        payload=git(repo,"cat-file","blob",sha)
+        if (len(payload)!=size or
+                hashlib.sha1(b"blob "+str(size).encode("ascii")+b"\0"+payload).hexdigest()!=sha):
+            raise local.JobError("REFERENCE_TREE_BLOB_CHANGED")
+        path=source/relative
+        path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(payload)
+        path.chmod(0o500 if mode==b"100755" else 0o400)
+    verify_materialized_tree(repo,source,tree,workflow_blob)
+
+
 def materialize_push(scope: ReferencePushScope, directory: Path, workflow: bytes):
     """Fetch and verify the actual pushed tree, not a synthetic PR merge."""
     _require_scope(scope)
@@ -181,16 +222,7 @@ def materialize_push(scope: ReferencePushScope, directory: Path, workflow: bytes
     if not parents or parents[0] != scope.parent.encode("ascii"):
         raise local.JobError("REFERENCE_PUSH_PARENT_CHANGED")
     local._git(repo, "diff", "--check", scope.parent, scope.head)
-    for item in filter(None, local._git(repo, "ls-tree", "-rz", scope.tree_sha).split(b"\0")):
-        meta, name = item.split(b"\t", 1)
-        mode, kind, digest = meta.split()
-        if (mode not in (b"100644", b"100755") or kind != b"blob"
-                or not local._match(local._SHA, digest.decode("ascii"))
-                or name.startswith(b"/") or b".." in name.split(b"/")):
-            raise local.JobError("REFERENCE_PUSH_TREE_ENTRY_UNSUPPORTED")
-    local._git(repo, "read-tree", scope.tree_sha)
-    local._git(repo, "checkout-index", "--all", "--prefix=" + str(source) + "/")
-    verify_materialized_tree(repo, source, scope.tree_sha, scope.workflow_blob)
+    materialize_exact_tree(local._git,repo,source,scope.tree_sha,scope.workflow_blob)
     if (source / ".github/workflows/verify.yml").read_bytes() != workflow:
         raise local.JobError("REFERENCE_PUSH_WORKFLOW_CHANGED")
     return repo, source
