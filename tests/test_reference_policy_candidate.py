@@ -108,6 +108,25 @@ class ReferencePolicyCandidateTests(unittest.TestCase):
         self.assertNotIn("policy", r)
         self.assertEqual(self.calls, [f"/repos/{BASE}/branches/main"])
 
+    def test_all_entries_validated_before_unchanged_or_candidate_observation(self):
+        for baseline in (self.policy, self.policy.replace(b"a"*40, HEAD.encode()).replace(b"b"*40, HEAD.encode())):
+            other = baseline[baseline.rindex(b"[[sources]]"):]
+            for raw in (
+                    baseline.replace(b'required_jobs = ["verify", "mcp-stdio-python311"]',
+                                     b'required_jobs = []'),
+                    baseline.replace(b"repository_id = 1385584542", b"repository_id = true"),
+                    baseline + b"\nunknown = true\n",
+                    baseline + b"\n" + other,
+                    baseline.replace(b"repository_id = 1380962239", b"repository_id = true"),
+                    baseline.replace(b'schema_version = 1', b'schema_version = true')):
+                with self.subTest(raw=raw[-120:]):
+                    result = self.propose(raw)
+                    self.assertEqual(result["status"], "HOLD")
+                    self.assertEqual(result["reason"], "BASELINE_INVALID")
+                    self.assertFalse(result["can_authorize_execution"])
+                    self.assertEqual(self.calls, [])
+                    self.assertNotIn("policy", result)
+
     def test_native_failure_and_missing_job_do_not_return_policy(self):
         self.run["conclusion"] = "failure"
         r = self.propose()
