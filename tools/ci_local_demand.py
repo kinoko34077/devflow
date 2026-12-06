@@ -9,6 +9,8 @@ independently attested. No raw remote request or receipt is an authority.
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
+import io
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -170,9 +172,48 @@ def current_inputs(policy: job.Policy, work_root: Path):
     return before,inputs
 
 
+def wake_registered_once(state_dir: Path, expected: dict) -> str:
+    """Immediately offer one exact, already registered request to AutoRunner.
+
+    Registration has released the common lock. The same dispatch/reservation
+    path as a periodic tick prevents duplicate execution. BUSY is not a
+    successful execution: keep the durable request for the next recovery tick.
+    Only the protected caller may supply the expected fixed record.
+    Dispatch is synchronous up to the registered job timeout; callers must
+    budget that duration. A BUSY request remains available to the timer.
+    """
+    job._private_dir(state_dir)
+    ident = expected["id"]
+    if expected.get("schedule") != {"type": "once"} or expected.get("enabled") is not True:
+        raise job.JobError("IMMEDIATE_REQUEST_NOT_ONCE")
+    registry = state_dir / "jobs.json"
+    with job._private_open(registry, job._MAX_JSON):
+        records = [r for r in local_autorunner.jobs_from(registry) if r["id"] == ident]
+    if records != [expected]:
+        raise job.JobError("IMMEDIATE_REQUEST_REGISTRY_MISMATCH")
+    # No force, no new ID, no separate executor, no other due jobs.
+    # Preserve the demand CLI's single JSON response; dispatch diagnostics
+    # are internal and the durable runner state is the execution observation.
+    with redirect_stdout(io.StringIO()):
+        local_autorunner.dispatch(records, state_dir, only=ident)
+    state_path = state_dir / "state.json"
+    if not state_path.exists():
+        return "PENDING_OR_BUSY"
+    state = _object(state_path).get(ident)
+    if state is None:
+        return "PENDING_OR_BUSY"
+    if type(state) is not dict or state.get("slot") != "once" or type(state.get("attempts")) is not int or state["attempts"] != 1:
+        return "RESERVATION_UNKNOWN"
+    if state.get("status") == "SUCCESS" and type(state.get("exit_code")) is int and state["exit_code"] == 0:
+        return "COMPLETED_SUCCESS"
+    if state.get("status") == "FAILED":
+        return "COMPLETED_FAILURE"
+    return "RESERVED_OR_RUNNING"
+
+
 def assess_and_register(policy,policy_path,work_root,state_dir,receipt_dir,
                         attempt,observed_sha256,*,enqueue=False,now=None):
-    """Single approved caller invocation. No recurring observer or scheduler.
+    """Single approved caller invocation with immediate dispatch after registration. No recurring observer or scheduler.
 
     Only a witnessed receipt and actual current input measurement enter the
     common comparator. For a RUN candidate, an explicit protected caller
@@ -188,7 +229,7 @@ def assess_and_register(policy,policy_path,work_root,state_dir,receipt_dir,
         policy.repository,policy.repository_id,policy.pr,job.guarantee(policy),required,receipt,
         now=now)["decision"]
     action=decision["action"]
-    result={"action":action,"reason":decision["reason"],"registration":"NONE",
+    result={"action":action,"reason":decision["reason"],"registration":"NONE","immediate_execution":"NOT_REQUESTED",
             "changed_inputs":[k for k in vars(required)
                               if getattr(required,k)!=getattr(receipt.inputs,k)],
             "native_ci":False,"can_authorize_merge":False}
@@ -203,7 +244,18 @@ def assess_and_register(policy,policy_path,work_root,state_dir,receipt_dir,
     # execution, checks the full input identity and current native route.
     status=job.register_request(policy,policy_path,work_root,state_dir,receipt_dir,
                                 expected_base=snapshot.base,expected_inputs=required)
-    return result | {"registration":status}
+    if status not in ("REQUEST_REGISTERED", "ALREADY_REGISTERED"):
+        return result | {"registration":status}
+    expected=job.request_spec(policy,policy_path,work_root,receipt_dir,
+                              expected_base=snapshot.base,recipe_sha256=required.recipe_sha256,
+                              cwd=Path(job.__file__).resolve().parents[1],expected_inputs=required)
+    try:
+        immediate=wake_registered_once(state_dir,expected)
+    except (ValueError,TypeError,KeyError,OSError,RuntimeError):
+        # The registration is durable even if the immediate wake fails.
+        # Report it distinctly; never enqueue a fresh identity to retry.
+        immediate="WAKE_UNAVAILABLE"
+    return result | {"registration":status,"immediate_execution":immediate}
 
 
 def main(argv=None):
