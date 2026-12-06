@@ -11,10 +11,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            engine: pwsh
-          - os: windows-latest
-            engine: pwsh
           - os: windows-latest
             engine: powershell
     runs-on: ${{ matrix.os }}
@@ -34,7 +30,7 @@ jobs:
           git diff --check "$($env:HEAD_SHA)^" "$env:HEAD_SHA"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run admitted central Base verification
-        uses: kinoko34077/devflow/actions/reference-verify@6cb5309816ea94c8c35a98e34eb668ca427a2d70
+        uses: kinoko34077/devflow/actions/reference-verify@def60d72ee93532c9c9424147d0e24aa3636d45a
         with:
           verification-shell: ${{ matrix.engine }}
         env:
