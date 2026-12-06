@@ -183,5 +183,214 @@ class ReferenceRegistrationTests(unittest.TestCase):
             self.assertEqual(reg.call_count,1)
 
 
+    def test_reservation_conflict_and_orphan_are_not_requeued(self):
+        ident=job.request_id(self.p,self.inputs)
+        with patch.object(push_module(),"observe_prestart",return_value=self.p.scope), \
+                patch.object(local.os,"geteuid",return_value=1000):
+            for name,value in (("state.json",{ident:{"slot":"once"}}),(ident+".json",{})):
+                path=self.write(name,value)
+                with self.assertRaisesRegex(local.JobError,"REFERENCE_REQUEST_ALREADY_RESERVED"):
+                    job.register_request(*self.args,self.inputs)
+                self.assertEqual(json.loads((self.root/"jobs.json").read_text())["jobs"],[])
+                path.unlink()
+            _,spec=job.register_request(*self.args,self.inputs)
+            self.write("jobs.json",{"schema_version":1,"jobs":[dict(spec,timeout_minutes=4)]})
+            before=(self.root/"jobs.json").read_bytes()
+            with self.assertRaisesRegex(local.JobError,"REFERENCE_REQUEST_REGISTRY_CONFLICT"):
+                job.register_request(*self.args,self.inputs)
+            self.assertEqual((self.root/"jobs.json").read_bytes(),before)
+
+    def test_run_job_refuses_existing_receipt_and_identity_drift(self):
+        @contextmanager
+        def prepared(*args):
+            yield None,self.inputs
+        ident=job.request_id(self.p,self.inputs)
+        receipt=self.root/(ident+".json")
+        digest=local.input_identity(self.inputs)
+        with patch.object(runtime,"prepared_reference",prepared), \
+                patch.object(runtime,"execute") as execute:
+            receipt.write_text("existing")
+            with self.assertRaisesRegex(local.JobError,"RECEIPT_ALREADY_EXISTS"):
+                job.run_job(self.p,self.root,receipt,digest)
+            self.assertEqual(receipt.read_text(),"existing")
+            receipt.unlink()
+            with self.assertRaisesRegex(local.JobError,"REFERENCE_REQUEST_INPUTS_CHANGED"):
+                job.run_job(self.p,self.root,receipt,"0"*64)
+            with self.assertRaisesRegex(local.JobError,"REFERENCE_REQUEST_RECEIPT_MISMATCH"):
+                job.run_job(self.p,self.root,self.root/("a"*64+".json"),digest)
+            execute.assert_not_called()
+            self.assertFalse(receipt.exists())
+
+    def test_witness_rejects_invalid_evidence_even_with_matching_digest(self):
+        from copy import deepcopy
+        with patch.object(push_module(),"observe_prestart",return_value=self.p.scope), \
+                patch.object(local.os,"geteuid",return_value=1000):
+            _,spec=job.register_request(*self.args,self.inputs)
+        ident=spec["id"]
+        state={"slot":"once","status":"SUCCESS","attempts":1,"exit_code":0,
+               "started_at":"2026-12-06T11:00:00+00:00","finished_at":"2026-12-06T11:00:01+00:00"}
+        meta,data=result_fixture()
+        original={"schema":"local-reference-measurement.v1","guarantee":runtime.GUARANTEE,
+                  "scope":asdict(self.p.scope),"policy_sha256":self.p.digest,
+                  "local_execution_inputs":asdict(self.inputs),
+                  "measurement":runtime.summarize_result(runtime._json(data),0,meta),
+                  "completed_at":"2026-12-06T11:00:01+00:00",
+                  "native_ci":False,"can_authorize_merge":False,"trusted_collector":False}
+        self.write("state.json",{ident:state})
+        for field in ("native_ci","can_authorize_merge","trusted_collector"):
+            changed=dict(original,**{field:True})
+            receipt=self.write(ident+".json",changed)
+            with self.subTest(field=field),self.assertRaisesRegex(local.JobError,"WITNESS_SCOPE_MISMATCH"):
+                job.witnessed_observation(*self.args,ident,hashlib.sha256(receipt.read_bytes()).hexdigest(),now=self.now)
+        changes=(
+            ("local_execution_inputs","tree_sha","a"*40,"WITNESS_RESERVATION_MISMATCH"),
+            ("local_execution_inputs","recipe_sha256","a"*64,"WITNESS_RESERVATION_MISMATCH"),
+            ("measurement","all_steps_success",False,"WITNESS_MEASUREMENT_INVALID"),
+            ("measurement","exit_code",1,"WITNESS_MEASUREMENT_INVALID"),
+            ("measurement","output_sha256","bad","WITNESS_MEASUREMENT_INVALID"),
+        )
+        for group,field,value,error in changes:
+            changed=deepcopy(original)
+            changed[group][field]=value
+            receipt=self.write(ident+".json",changed)
+            with self.subTest(field=field),self.assertRaisesRegex(local.JobError,error):
+                job.witnessed_observation(*self.args,ident,hashlib.sha256(receipt.read_bytes()).hexdigest(),now=self.now)
+        changed=deepcopy(original)
+        changed["measurement"]["steps"][0]["step"]="verify"
+        receipt=self.write(ident+".json",changed)
+        with self.assertRaisesRegex(local.JobError,"WITNESS_STEPS_INVALID"):
+            job.witnessed_observation(*self.args,ident,hashlib.sha256(receipt.read_bytes()).hexdigest(),now=self.now)
+        receipt=self.write(ident+".json",dict(original,completed_at="2026-12-06T10:59:59+00:00"))
+        with self.assertRaisesRegex(local.JobError,"WITNESS_TIME_INVALID"):
+            job.witnessed_observation(*self.args,ident,hashlib.sha256(receipt.read_bytes()).hexdigest(),now=self.now)
+        receipt=self.write(ident+".json",original)
+        for change in ({"status":"FAILED"},{"attempts":2},{"exit_code":1},{"slot":"other"}):
+            self.write("state.json",{ident:dict(state,**change)})
+            with self.subTest(change=change),self.assertRaisesRegex(local.JobError,"WITNESS_ATTEMPT_NOT_SUCCESSFUL"):
+                job.witnessed_observation(*self.args,ident,hashlib.sha256(receipt.read_bytes()).hexdigest(),now=self.now)
+
+
 def push_module():
     return runtime.push
+
+
+class ReferenceBoundaryRegressionTests(unittest.TestCase):
+    def test_result_rejects_inconsistent_exit_order_and_oversize(self):
+        meta,data=result_fixture()
+        rows=data["steps"]
+        cases=(
+            (dict(data,exit_code=7),0),
+            (dict(data,steps=[rows[1],rows[0],rows[2]]),0),
+            (dict(data,steps=[dict(rows[0],exit_code=7),*rows[1:]]),0),
+            (dict(data,steps=[*rows[:2],dict(rows[2],exit_code=7)]),0),
+            (dict(data,steps=[dict(rows[0],mode="OFFLINE"),*rows[1:]]),0),
+            (dict(data,steps=[dict(rows[0],commit="d"*40),*rows[1:]]),0),
+        )
+        for payload,code in cases:
+            with self.subTest(payload=payload,code=code):
+                result=runtime.summarize_result(runtime._json(payload),code,meta)
+                self.assertFalse(result["all_steps_success"])
+                self.assertEqual(result["steps"],[])
+                self.assertEqual(result["exit_code"],125)
+        raw=runtime._json(data)
+        with patch.object(runtime,"_MAX_OUTPUT",len(raw)-1):
+            self.assertFalse(runtime.summarize_result(raw,0,meta)["all_steps_success"])
+        for index in range(3):
+            failed=dict(data,exit_code=7,steps=[*rows[:index],dict(rows[index],exit_code=7)])
+            result=runtime.summarize_result(runtime._json(failed),7,meta)
+            self.assertFalse(result["all_steps_success"])
+            self.assertEqual(len(result["steps"]),index+1)
+            self.assertEqual(result["steps"][-1]["exit_code"],7)
+
+    def test_execution_rechecks_inputs_and_native_before_and_after(self):
+        from types import SimpleNamespace
+        import subprocess
+        with tempfile.TemporaryDirectory() as n:
+            root=Path(n).resolve()
+            p,_=policy(root)
+            inputs=ExecutionInputs(p.scope.tree_sha,*("f"*64,)*4)
+            drift=replace(inputs,dependencies_sha256="a"*64)
+            meta,data=result_fixture()
+            prepared=SimpleNamespace(directory=root,stable_decision=meta)
+            def run(*args,**kwargs):
+                kwargs["stdout"].write(runtime._json(data))
+                self.assertEqual(kwargs["timeout"],120)
+                self.assertEqual(kwargs["env"],{"PATH":"/usr/bin"})
+                self.assertEqual(kwargs["stdin"],subprocess.DEVNULL)
+                return SimpleNamespace(returncode=0)
+            for measurements,expected_calls in (((drift,),0),((inputs,drift),1)):
+                with self.subTest(measurements=measurements), \
+                        patch.object(local,"_runtime",return_value=root), \
+                        patch.object(runtime,"_powershell",return_value=root), \
+                        patch.object(runtime,"measure",side_effect=measurements), \
+                        patch.object(runtime.push,"observe_prestart") as observe, \
+                        patch.object(runtime,"sandbox",return_value=["fixture"]), \
+                        patch.object(runtime.subprocess,"run",side_effect=run) as invoke:
+                    with self.assertRaisesRegex(local.JobError,"REFERENCE_INPUTS_CHANGED"):
+                        runtime.execute(p,prepared,inputs)
+                    self.assertEqual(invoke.call_count,expected_calls)
+                    self.assertEqual(observe.call_count,expected_calls)
+            for error,code in ((None,0),(subprocess.TimeoutExpired("fixture",120),124),
+                               (OSError("fixture"),125)):
+                with self.subTest(code=code), \
+                        patch.object(local,"_runtime",return_value=root), \
+                        patch.object(runtime,"_powershell",return_value=root), \
+                        patch.object(runtime,"measure",return_value=inputs) as measure, \
+                        patch.object(runtime.push,"observe_prestart") as observe, \
+                        patch.object(runtime,"sandbox",return_value=["fixture"]), \
+                        patch.object(runtime.subprocess,"run",side_effect=error or run):
+                    result=runtime.execute(p,prepared,inputs)
+                    self.assertEqual(result["exit_code"],code)
+                    self.assertIs(result["all_steps_success"],code==0)
+                    self.assertEqual(measure.call_count,2)
+                    self.assertEqual(observe.call_count,2)
+
+    def test_policy_digest_and_public_read_boundary(self):
+        with tempfile.TemporaryDirectory() as n:
+            _,obj=policy(Path(n).resolve())
+            with self.assertRaisesRegex(local.JobError,"REFERENCE_JOB_POLICY_IDENTITY_MISMATCH"):
+                runtime.parse_policy(runtime._json(obj),"0"*64)
+        for url in ("http://api.github.com/repos/kinoko34077/devflow/actions/runs/1",
+                    "https://example.invalid/repos/kinoko34077/devflow/actions/runs/1",
+                    "https://api.github.com/repos/other/devflow/actions/runs/1",
+                    "https://api.github.com/repos/kinoko34077/devflow/actions/runs/1#fragment"):
+            with self.subTest(url=url),patch.object(local,"_native_json") as read:
+                with self.assertRaisesRegex(local.JobError,"REFERENCE_PUBLIC_READ_SCOPE_DENIED"):
+                    runtime._public_get(url)
+                read.assert_not_called()
+
+    def test_raw_tree_rejects_unsafe_entry_and_changed_blob(self):
+        tree="a"*40
+        payload=b"ok"
+        sha=hashlib.sha1(b"blob 2\0"+payload).hexdigest()
+        for mode,name,size,body,error in (
+            ("120000","link",2,payload,"REFERENCE_TREE_ENTRY_UNSUPPORTED"),
+            ("160000","submodule",2,payload,"REFERENCE_TREE_ENTRY_UNSUPPORTED"),
+            ("100644",".git/config",2,payload,"REFERENCE_TREE_ENTRY_UNSUPPORTED"),
+            ("100644","../escape",2,payload,"REFERENCE_TREE_ENTRY_UNSUPPORTED"),
+            ("100644","file",32*1024**2+1,payload,"REFERENCE_TREE_SIZE_UNSUPPORTED"),
+            ("100644","file",2,b"no","REFERENCE_TREE_BLOB_CHANGED"),
+        ):
+            with self.subTest(mode=mode,name=name,error=error),tempfile.TemporaryDirectory() as n:
+                source=Path(n).resolve()
+                def git(repo,*args):
+                    if args==("cat-file","-t",tree): return b"tree\n"
+                    if args==("ls-tree","-rz",tree):
+                        return (f"{mode} blob {sha}\t{name}").encode()+b"\0"
+                    if args==("cat-file","-s",sha): return str(size).encode()
+                    if args==("cat-file","blob",sha): return body
+                    raise AssertionError(args)
+                with patch.object(local,"_private_dir"), \
+                        patch.object(runtime.push,"verify_materialized_tree") as verify:
+                    with self.assertRaisesRegex(local.JobError,error):
+                        runtime.push.materialize_exact_tree(git,source,source,tree,"b"*40)
+                    verify.assert_not_called()
+                self.assertEqual(list(source.iterdir()),[])
+        with tempfile.TemporaryDirectory() as n:
+            source=Path(n).resolve()
+            (source/"existing").write_text("fixture")
+            with patch.object(local,"_private_dir"), \
+                    patch.object(runtime.push,"verify_materialized_tree") as verify:
+                with self.assertRaisesRegex(local.JobError,"REFERENCE_TREE_DESTINATION_INVALID"):
+                    runtime.push.materialize_exact_tree(None,source,source,tree,"b"*40)
+                verify.assert_not_called()
