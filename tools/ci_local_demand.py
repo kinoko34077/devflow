@@ -179,6 +179,8 @@ def wake_registered_once(state_dir: Path, expected: dict) -> str:
     path as a periodic tick prevents duplicate execution. BUSY is not a
     successful execution: keep the durable request for the next recovery tick.
     Only the protected caller may supply the expected fixed record.
+    Dispatch is synchronous up to the registered job timeout; callers must
+    budget that duration. A BUSY request remains available to the timer.
     """
     job._private_dir(state_dir)
     ident = expected["id"]

@@ -176,3 +176,59 @@ class DemandTests(unittest.TestCase):
             demand.wake_registered_once(self.root,dict(spec,argv=[sys.executable,"-V"]))
         with self.assertRaisesRegex(JobError,"NOT_ONCE"):
             demand.wake_registered_once(self.root,dict(spec,schedule={"type":"interval","minutes":5}))
+
+    def test_immediate_state_classification_never_promotes_incomplete_execution(self):
+        import sys
+        spec={"id":"sample","enabled":True,"schedule":{"type":"once"},
+              "argv":[sys.executable,"-V"],"cwd":str(self.root),"timeout_minutes":1}
+        registry=self.root/"jobs.json"
+        registry.write_text(json.dumps({"schema_version":1,"jobs":[spec]}))
+        registry.chmod(0o600)
+        path=self.root/"state.json"
+        base={"slot":"once","attempts":1,"status":"SUCCESS","exit_code":0}
+        cases=[
+            (dict(base,status="FAILED",exit_code=7),"COMPLETED_FAILURE"),
+            (dict(base,status="RUNNING",exit_code=None),"RESERVED_OR_RUNNING"),
+            (dict(base,exit_code=7),"RESERVED_OR_RUNNING"),
+            (dict(base,exit_code=False),"RESERVED_OR_RUNNING"),
+            (dict(base,slot="wrong"),"RESERVATION_UNKNOWN"),
+            (dict(base,attempts=2),"RESERVATION_UNKNOWN"),
+            (dict(base,attempts=True),"RESERVATION_UNKNOWN"),
+            ("wrong","RESERVATION_UNKNOWN"),
+        ]
+        with patch.object(demand.local_autorunner,"dispatch") as dispatch:
+            for state,expected in cases:
+                with self.subTest(state=state):
+                    path.write_text(json.dumps({"sample":state}))
+                    path.chmod(0o600)
+                    self.assertEqual(demand.wake_registered_once(self.root,spec),expected)
+            self.assertEqual(dispatch.call_count,len(cases))
+
+    def test_immediate_registration_status_and_wake_failure_are_distinct(self):
+        changed=replace(self.inputs,tree_sha="a"*40)
+        with patch.object(demand,"witnessed_receipt",return_value=self.receipt), patch.object(
+            demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),changed)), patch.object(
+            demand.job,"native_route_inactive",return_value=True), patch.object(
+            demand.job,"register_request") as reg, patch.object(demand,"wake_registered_once") as wake:
+            result=demand.assess_and_register(*self.args,now=self.now)
+            self.assertEqual(result["immediate_execution"],"NOT_REQUESTED")
+            reg.assert_not_called()
+            for status in ("HOLD","REQUEST_REJECTED"):
+                reg.return_value=status
+                result=demand.assess_and_register(*self.args,enqueue=True,now=self.now)
+                self.assertEqual(result["registration"],status)
+                self.assertEqual(result["immediate_execution"],"NOT_REQUESTED")
+            wake.assert_not_called()
+            reg.return_value="ALREADY_REGISTERED"
+            wake.return_value="PENDING_OR_BUSY"
+            result=demand.assess_and_register(*self.args,enqueue=True,now=self.now)
+            self.assertEqual(result["registration"],"ALREADY_REGISTERED")
+            self.assertEqual(result["immediate_execution"],"PENDING_OR_BUSY")
+            wake.assert_called_once()
+            reg.return_value="REQUEST_REGISTERED"
+            wake.side_effect=JobError("fixture")
+            result=demand.assess_and_register(*self.args,enqueue=True,now=self.now)
+            self.assertEqual(result["registration"],"REQUEST_REGISTERED")
+            self.assertEqual(result["immediate_execution"],"WAKE_UNAVAILABLE")
+            self.assertFalse(result["native_ci"])
+            self.assertFalse(result["can_authorize_merge"])
