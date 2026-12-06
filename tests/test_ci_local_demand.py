@@ -41,7 +41,8 @@ class DemandTests(unittest.TestCase):
         with patch.object(demand,"witnessed_receipt",return_value=self.receipt), patch.object(
             demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),changed)), patch.object(
             demand.job,"register_request",return_value="REQUEST_REGISTERED") as reg, patch.object(
-            demand.job,"native_route_inactive",return_value=False) as native:
+            demand.job,"native_route_inactive",return_value=False) as native, patch.object(
+            demand,"wake_registered_once",return_value="COMPLETED_SUCCESS") as wake:
             result=demand.assess_and_register(*self.args,now=self.now)
             self.assertEqual(result["action"],"RUN")
             self.assertEqual(result["changed_inputs"],["tree_sha"])
@@ -49,7 +50,10 @@ class DemandTests(unittest.TestCase):
             self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration_reason"],"NATIVE_ROUTE_ACTIVE_OR_UNKNOWN")
             reg.assert_not_called()
             native.return_value=True
-            self.assertEqual(demand.assess_and_register(*self.args,enqueue=True,now=self.now)["registration"],"REQUEST_REGISTERED")
+            result=demand.assess_and_register(*self.args,enqueue=True,now=self.now)
+            self.assertEqual(result["registration"],"REQUEST_REGISTERED")
+            self.assertEqual(result["immediate_execution"],"COMPLETED_SUCCESS")
+            wake.assert_called_once()
             reg.assert_called_once_with(self.p,self.policy_path,self.root,self.root,self.root,expected_base=BASE,expected_inputs=changed)
 
     def test_missing_or_invalid_witness_never_measures_or_enqueues(self):
@@ -143,3 +147,27 @@ class DemandTests(unittest.TestCase):
             demand.job,"_local_input_measurement",return_value=self.inputs):
             with self.assertRaisesRegex(JobError,"REQUEST_CANDIDATE_CHANGED"):
                 demand.current_inputs(p,self.root)
+
+    def test_immediate_once_targets_registered_job_and_does_not_replay(self):
+        import sys
+        ident="sample"
+        spec={"id":ident,"enabled":True,"schedule":{"type":"once"},
+              "argv":[sys.executable,"-c","from pathlib import Path; p=Path('effect'); p.write_text(p.read_text()+'x' if p.exists() else 'x')"],
+              "cwd":str(self.root),"timeout_minutes":1}
+        registry=self.root/"jobs.json"
+        registry.write_text(json.dumps({"schema_version":1,"jobs":[spec,dict(spec,id="other")]}))
+        registry.chmod(0o600)
+        lock=demand.local_autorunner.acquire(self.root/"runner.lock")
+        try:
+            self.assertEqual(demand.wake_registered_once(self.root,spec),"PENDING_OR_BUSY")
+            self.assertFalse((self.root/"effect").exists())
+        finally:
+            lock.close()
+        self.assertEqual(demand.wake_registered_once(self.root,spec),"COMPLETED_SUCCESS")
+        self.assertEqual(demand.wake_registered_once(self.root,spec),"COMPLETED_SUCCESS")
+        self.assertEqual((self.root/"effect").read_text(),"x")
+        self.assertNotIn("other",json.loads((self.root/"state.json").read_text()))
+        with self.assertRaisesRegex(JobError,"REGISTRY_MISMATCH"):
+            demand.wake_registered_once(self.root,dict(spec,argv=[sys.executable,"-V"]))
+        with self.assertRaisesRegex(JobError,"NOT_ONCE"):
+            demand.wake_registered_once(self.root,dict(spec,schedule={"type":"interval","minutes":5}))
