@@ -14,7 +14,10 @@ import re
 import tomllib
 
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader
-from tools.reference_host_policy import resolve_fixed_reference
+from tools.reference_host_policy import (
+    FixedPolicyError, fixed_policy_identity_matches, parse_fixed_policy_structure,
+    resolve_fixed_reference,
+)
 
 _BASE = "kinoko34077/kinotch-repository-base"
 _CHANNELS = frozenset(("stable-v1", "host-entry-v1"))
@@ -29,16 +32,13 @@ def _result(status, reason, **details):
 
 def propose_base_update(reader: GitHubReader, policy: bytes, approved_digest: str) -> dict:
     """Prepare exact policy bytes without granting authority or writing files."""
-    if (type(policy) is not bytes or not 0 < len(policy) <= _LIMIT
-            or hashlib.sha256(policy).hexdigest() != approved_digest):
+    if not fixed_policy_identity_matches(policy, approved_digest):
         return _result("HOLD", "BASELINE_IDENTITY_MISMATCH")
     try:
-        old = tomllib.loads(policy.decode("utf-8"))
-        if (set(old) != {"schema_version", "sources"}
-                or type(old["schema_version"]) is not int or old["schema_version"] != 1
-                or type(old["sources"]) is not list
-                or not all(type(row) is dict for row in old["sources"])):
-            return _result("HOLD", "BASELINE_INVALID")
+        old, _ = parse_fixed_policy_structure(policy, approved_digest)
+    except FixedPolicyError:
+        return _result("HOLD", "BASELINE_INVALID")
+    try:
         selected = [row for row in old["sources"]
                     if row.get("repository") == _BASE and row.get("channel") in _CHANNELS]
         if len(selected) != 2 or {row["channel"] for row in selected} != _CHANNELS:

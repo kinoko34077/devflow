@@ -38,6 +38,53 @@ def _blocked(reason: str) -> dict:
     return {"status": "BLOCKED", "reason": reason}
 
 
+
+class FixedPolicyError(ValueError):
+    """Structural policy rejection; not an admission decision."""
+
+
+def fixed_policy_identity_matches(policy_bytes: bytes, approved_digest: str) -> bool:
+    return (type(policy_bytes) is bytes and 0 < len(policy_bytes) <= _MAX_POLICY_BYTES
+            and type(approved_digest) is str and _DIGEST.fullmatch(approved_digest) is not None
+            and hashlib.sha256(policy_bytes).hexdigest() == approved_digest)
+
+
+def parse_fixed_policy_structure(policy_bytes: bytes, policy_revision: str) -> tuple[dict, dict]:
+    """Validate every source entry, without native reads or approval.
+
+    Callers check exact policy identity separately. A valid structure does
+    not establish that the bytes or the source revision are authorized.
+    """
+    try:
+        policy = tomllib.loads(policy_bytes.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError):
+        raise FixedPolicyError("HOST_POLICY_INVALID")
+    if (set(policy) != {"schema_version", "sources"}
+            or type(policy["schema_version"]) is not int or policy["schema_version"] != 1
+            or type(policy["sources"]) is not list or not policy["sources"]):
+        raise FixedPolicyError("HOST_POLICY_INVALID")
+    entries = {}
+    for source in policy["sources"]:
+        if (type(source) is not dict or set(source) != _FIELDS
+                or type(source["required_jobs"]) is not list
+                or type(source["tree_sha"]) is not str or not _TREE.fullmatch(source["tree_sha"])):
+            raise FixedPolicyError("HOST_POLICY_INVALID")
+        required = FixedSourceRequirement(
+            repository=source["repository"], repository_id=source["repository_id"],
+            channel=source["channel"], policy_revision=policy_revision,
+            commit=source["commit"], branch=source["branch"],
+            workflow_id=source["workflow_id"], workflow_path=source["workflow_path"],
+            required_jobs=tuple(source["required_jobs"]),
+        )
+        if not valid_fixed_source_requirement(required):
+            raise FixedPolicyError("HOST_POLICY_INVALID")
+        key = (required.repository, required.channel)
+        if key in entries:
+            raise FixedPolicyError("HOST_POLICY_SOURCE_AMBIGUOUS")
+        entries[key] = (required, source["tree_sha"])
+    return policy, entries
+
+
 def resolve_fixed_reference(
     reader: GitHubReader, policy_bytes: bytes, approved_digest: str,
     *, repository: str, channel: str, policy_revision: str, pinned_commit: str = "",
@@ -48,42 +95,17 @@ def resolve_fixed_reference(
     are approved, the implementation is trusted, and the host is protected.
     Native success alone never adds a policy entry. No automatic OFFLINE.
     """
-    if (type(policy_bytes) is not bytes or not 0 < len(policy_bytes) <= _MAX_POLICY_BYTES
-            or type(approved_digest) is not str or not _DIGEST.fullmatch(approved_digest)
-            or policy_revision != approved_digest
-            or hashlib.sha256(policy_bytes).hexdigest() != approved_digest):
+    if (not fixed_policy_identity_matches(policy_bytes, approved_digest)
+            or policy_revision != approved_digest):
         return _blocked("HOST_POLICY_IDENTITY_MISMATCH")
     if (type(repository) is not str or type(channel) is not str
             or type(pinned_commit) is not str
             or pinned_commit and not _TREE.fullmatch(pinned_commit)):
         return _blocked("REFERENCE_REQUEST_INVALID")
     try:
-        policy = tomllib.loads(policy_bytes.decode("utf-8"))
-    except (UnicodeError, ValueError, RecursionError):
-        return _blocked("HOST_POLICY_INVALID")
-    if (set(policy) != {"schema_version", "sources"}
-            or type(policy["schema_version"]) is not int or policy["schema_version"] != 1
-            or type(policy["sources"]) is not list or not policy["sources"]):
-        return _blocked("HOST_POLICY_INVALID")
-    entries = {}
-    for source in policy["sources"]:
-        if (type(source) is not dict or set(source) != _FIELDS
-                or type(source["required_jobs"]) is not list
-                or type(source["tree_sha"]) is not str or not _TREE.fullmatch(source["tree_sha"])):
-            return _blocked("HOST_POLICY_INVALID")
-        required = FixedSourceRequirement(
-            repository=source["repository"], repository_id=source["repository_id"],
-            channel=source["channel"], policy_revision=approved_digest,
-            commit=source["commit"], branch=source["branch"],
-            workflow_id=source["workflow_id"], workflow_path=source["workflow_path"],
-            required_jobs=tuple(source["required_jobs"]),
-        )
-        if not valid_fixed_source_requirement(required):
-            return _blocked("HOST_POLICY_INVALID")
-        key = (required.repository, required.channel)
-        if key in entries:
-            return _blocked("HOST_POLICY_SOURCE_AMBIGUOUS")
-        entries[key] = (required, source["tree_sha"])
+        _, entries = parse_fixed_policy_structure(policy_bytes, approved_digest)
+    except FixedPolicyError as exc:
+        return _blocked(str(exc))
     entry = entries.get((repository, channel))
     if entry is None:
         return _blocked("REFERENCE_SOURCE_NOT_APPROVED")
