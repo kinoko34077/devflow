@@ -5,8 +5,10 @@ import json
 import tempfile
 from pathlib import Path
 import unittest
+from unittest import mock
 from urllib.error import HTTPError, URLError
 
+from tools import private_ci_billing_readonly as billing_reader
 from tools.private_ci_billing_readonly import fetch_actions_summary_once
 from tools.private_ci_billing_store import LocalBillingObservationStore
 
@@ -76,6 +78,41 @@ def query(opener, token=TOKEN, account=ACCOUNT, now=NOW):
 
 
 class BillingReadOnlyTests(unittest.TestCase):
+    def test_default_transport_uses_shared_boundary(self):
+        fake = FakeOpener()
+        with mock.patch.object(
+            billing_reader, "open_no_redirect", side_effect=fake.open
+        ) as send:
+            result = query(None)
+        self.assertEqual(result.status, "REPORT_RECEIVED_INCONCLUSIVE")
+        send.assert_called_once()
+        request = send.call_args.args[0]
+        self.assertEqual(send.call_args.kwargs["timeout"], 10)
+        self.assertEqual(
+            request.full_url,
+            "https://api.github.com/users/kinoko34077/settings/billing/usage/summary"
+            "?year=2026&month=10&product=Actions",
+        )
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.get_header("Authorization"), "Bearer " + TOKEN)
+
+    def test_noncanonical_default_origin_is_rejected_before_send(self):
+        fake = FakeOpener()
+        with (
+            mock.patch.object(
+                billing_reader, "_API", "https://attacker.invalid"
+            ),
+            mock.patch.object(
+                billing_reader, "open_no_redirect", side_effect=fake.open
+            ) as send,
+        ):
+            result = query(None)
+        self.assertEqual(result.status, "HOLD")
+        self.assertEqual(result.reason, "GITHUB_API_DESTINATION_REJECTED")
+        self.assertFalse(result.request_attempted)
+        self.assertEqual(fake.requests, [])
+        send.assert_not_called()
+
     def test_documented_year_only_period_is_valid_for_pinned_month(self):
         # GitHub official summary schema includes timePeriod.year only.
         # The request itself includes year/month, and no competing period.
