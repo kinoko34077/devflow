@@ -251,7 +251,7 @@ def main() -> int:
                         default="all")
     parser.add_argument("--require-auto", action="store_true")
     parser.add_argument("--recovery-window-sec", type=float, default=6.0,
-                        help="bounded wait for automatic recovery (1–60 seconds)")
+                        help="bounded wait for automatic recovery (1-60 seconds)")
     args = parser.parse_args()
     if not 1 <= args.recovery_window_sec <= 60:
         parser.error("--recovery-window-sec must be between 1 and 60")
