@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
 try:
+    from .github_http_boundary import open_no_redirect, require_github_api_url
     from .markdown_scalar import strip_scalar as _strip_scalar
     from .markdown_sections import iter_h2_sections
     from .repository_bootstrap import (
@@ -46,6 +47,7 @@ except ImportError:  # direct script execution
     if _repository_root not in sys.path:
         sys.path.insert(0, _repository_root)
 
+    from github_http_boundary import open_no_redirect, require_github_api_url
     from repository_bootstrap import (
         BootstrapError,
         normalize_request,
@@ -168,18 +170,17 @@ def normalize_repository(repository: str) -> str:
     return value
 
 
-class _RejectGitHubRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # The identity check after a request cannot protect credentials that
-        # have already been forwarded. Refuse before a second request.
-        return None
-
-
 def _default_transport(url: str, headers: dict[str, str]) -> Any:
-    request = urllib.request.Request(url, headers=headers, method="GET")
-    opener = urllib.request.build_opener(_RejectGitHubRedirect())
     try:
-        response = opener.open(request, timeout=30)
+        url = require_github_api_url(url)
+    except ValueError:
+        raise DevflowMCPError(
+            "GitHub API destination rejected.",
+            reason_code="GITHUB_API_DESTINATION_REJECTED",
+        ) from None
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        response = open_no_redirect(request, timeout=30)
     except urllib.error.HTTPError as exc:
         if exc.code in {301, 302, 303, 307, 308}:
             exc.close()
@@ -260,7 +261,26 @@ class GitHubReader:
         transport: Callable[[str, dict[str, str]], Any] | None = None,
     ) -> None:
         self._token = token.strip()
-        self._api_base = api_base.rstrip("/")
+        if not isinstance(api_base, str):
+            raise DevflowMCPError(
+                "GitHub API destination rejected.",
+                reason_code="GITHUB_API_DESTINATION_REJECTED",
+            )
+        base = api_base[:-1] if api_base.endswith("/") else api_base
+        try:
+            base = require_github_api_url(base)
+            parts = urllib.parse.urlsplit(base)
+        except ValueError:
+            raise DevflowMCPError(
+                "GitHub API destination rejected.",
+                reason_code="GITHUB_API_DESTINATION_REJECTED",
+            ) from None
+        if parts.path or parts.query or "?" in base:
+            raise DevflowMCPError(
+                "GitHub API destination rejected.",
+                reason_code="GITHUB_API_DESTINATION_REJECTED",
+            )
+        self._api_base = base
         self._transport = transport or _default_transport
 
     @classmethod

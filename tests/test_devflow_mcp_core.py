@@ -2459,17 +2459,84 @@ class ObservedIssueIdentityTests(unittest.TestCase):
             def read(self):
                 raise AssertionError("body must not be consumed after a redirect")
 
-        with mock.patch("urllib.request.build_opener") as build:
-            build.return_value.open.return_value = Response()
+        with mock.patch.object(
+            devflow_mcp_core, "open_no_redirect", return_value=Response()
+        ) as open_no_redirect:
             with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
                 devflow_mcp_core._default_transport(
                     "https://api.github.com/repos/kinoko34077/devflow/issues/7",
                     {"Authorization": "Bearer secret"},
                 )
+        request = open_no_redirect.call_args.args[0]
+        timeout = open_no_redirect.call_args.kwargs["timeout"]
+        self.assertEqual(
+            request.full_url,
+            "https://api.github.com/repos/kinoko34077/devflow/issues/7",
+        )
+        self.assertEqual(timeout, 30)
         message = str(ctx.exception)
         self.assertIn("redirected", message)
         self.assertNotIn("leak", message)
         self.assertNotIn("secret", message)
+
+
+    def test_reader_rejects_noncanonical_api_base_before_custom_transport(self):
+        rejected = (
+            "http://api.github.com",
+            "https://api.github.com:444",
+            "https://attacker.invalid",
+            "https://api.github.com.attacker.invalid",
+            "https://user@api.github.com",
+            "https://api.github.com/other",
+            "https://api.github.com?",
+            "https://api.github.com#",
+        )
+        calls = []
+
+        def transport(url, headers):
+            calls.append((url, headers))
+            return None
+
+        for base in rejected:
+            with self.subTest(api_base=base):
+                with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
+                    devflow_mcp_core.GitHubReader(
+                        token="SYNTHETIC_ONLY", api_base=base, transport=transport
+                    )
+                self.assertEqual(
+                    ctx.exception.reason_code, "GITHUB_API_DESTINATION_REJECTED"
+                )
+        with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
+            devflow_mcp_core.GitHubReader(
+                token="SYNTHETIC_ONLY", api_base=None, transport=transport
+            )
+        self.assertEqual(ctx.exception.reason_code, "GITHUB_API_DESTINATION_REJECTED")
+        self.assertEqual(calls, [])
+        for base in (
+            "https://api.github.com",
+            "https://api.github.com/",
+            "https://api.github.com:443",
+            "https://api.github.com:443/",
+        ):
+            with self.subTest(api_base=base):
+                reader = devflow_mcp_core.GitHubReader(
+                    token="SYNTHETIC_ONLY", api_base=base, transport=transport
+                )
+                expected = base[:-1] if base.endswith("/") else base
+                self.assertEqual(reader._api_base, expected)
+
+    def test_default_transport_rejects_noncanonical_origin_before_send(self):
+        from unittest import mock
+
+        with mock.patch.object(devflow_mcp_core, "open_no_redirect") as send:
+            with self.assertRaises(devflow_mcp_core.DevflowMCPError) as ctx:
+                devflow_mcp_core._default_transport(
+                    "https://attacker.invalid/repos/kinoko34077/devflow/issues/7",
+                    {"Authorization": "Bearer SYNTHETIC_ONLY"},
+                )
+        self.assertEqual(ctx.exception.reason_code, "GITHUB_API_DESTINATION_REJECTED")
+        self.assertNotIn("SYNTHETIC_ONLY", str(ctx.exception))
+        send.assert_not_called()
 
 
     def test_default_transport_rejects_before_following_any_redirect(self):
