@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
 import unittest
+from unittest import mock
 from urllib.error import HTTPError
 
 from tools.private_ci_authenticated_job_read import observe_github_job_launch_once
@@ -95,17 +96,52 @@ class FakeOpener:
         return Response(url, self.resources[url[len(ROOT):]], redirected=url == self.redirected)
 
 
-def observe(opener, **change):
+def observe(opener=None, **change):
     values = dict(
         account=OWNER, repository=REPO, run_id=RUN_ID, job_id=JOB_ID,
         expected_head_sha=SHA, now_utc=NOW,
-        token="synthetic-token-never-log", opener=opener,
+        token="synthetic-token-never-log",
     )
+    if opener is not None:
+        values["opener"] = opener
     values.update(change)
     return observe_github_job_launch_once(**values)
 
 
 class AuthenticatedJobReadTests(unittest.TestCase):
+    def test_default_transport_uses_shared_boundary_for_all_six_reads(self):
+        fake = FakeOpener()
+        with mock.patch(
+            "tools.private_ci_authenticated_job_read.open_no_redirect",
+            side_effect=fake.open,
+        ) as send:
+            result = observe()
+        self.assertEqual((result.status, result.action),
+                         ("PLAN_ONLY", "RECORD_BILLING_BLOCK"))
+        self.assertEqual(send.call_count, 6)
+        self.assertEqual([call.kwargs["timeout"] for call in send.call_args_list],
+                         [10] * 6)
+        self.assertTrue(all(
+            call.args[0].full_url.startswith(ROOT + "/")
+            and call.args[0].get_method() == "GET"
+            and call.args[0].get_header("Authorization")
+            == "Bearer synthetic-token-never-log"
+            for call in send.call_args_list
+        ))
+
+    def test_noncanonical_default_origin_is_rejected_before_send(self):
+        with mock.patch(
+            "tools.private_ci_authenticated_job_read._API",
+            "https://attacker.invalid",
+        ), mock.patch(
+            "tools.private_ci_authenticated_job_read.open_no_redirect",
+        ) as send:
+            result = observe()
+        self.assertEqual(result.status, "HOLD")
+        self.assertEqual(result.reason, "GITHUB_API_DESTINATION_REJECTED")
+        self.assertEqual(result.requests_attempted, 1)
+        send.assert_not_called()
+
     def test_exact_private_unstarted_billing_job_is_plan_only(self):
         fake = FakeOpener()
         result = observe(fake)

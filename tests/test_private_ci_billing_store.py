@@ -1,4 +1,5 @@
 """SQLite journal regressions for devflow #752, all using temporary files."""
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -128,7 +129,7 @@ class ObservationJournalTests(unittest.TestCase):
     def test_database_contains_no_annotation_or_token(self):
         self.store.record_launch_block(receipt(), NOW)
         self.store.record_daily(ACCOUNT, NOW, "REPORT_RECEIVED_INCONCLUSIVE")
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn:
             rows = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
@@ -143,7 +144,7 @@ class ObservationJournalTests(unittest.TestCase):
 
     def test_corrupted_stored_month_record_fails_closed(self):
         self.store.record_launch_block(receipt(), NOW)
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute(
                 "UPDATE monthly_billing_blocks SET check_run_id = 0 WHERE account = ?",
                 (ACCOUNT,),
@@ -164,7 +165,7 @@ class ObservationJournalTests(unittest.TestCase):
         for thread in threads:
             thread.join()
         self.assertEqual(errors, [])
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) FROM daily_observations").fetchone()[0],
                 1,

@@ -13,16 +13,14 @@ from json import JSONDecodeError
 import json
 import re
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
+from tools.github_http_boundary import open_no_redirect, require_github_api_url
+
+_API = "https://api.github.com"
 _ACCOUNT = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _MAX_RESPONSE = 1024 * 1024
 _TIMEOUT_SECONDS = 10
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 @dataclass(frozen=True)
@@ -54,10 +52,16 @@ def fetch_actions_summary_once(
         return BillingReadResult("AUTH_UNAVAILABLE", "MISSING_OR_INVALID_EPHEMERAL_TOKEN", account, month)
 
     url = (
-        "https://api.github.com/users/" + account
+        _API + "/users/" + account
         + "/settings/billing/usage/summary?year=" + str(now_utc.year)
         + "&month=" + str(now_utc.month) + "&product=Actions"
     )
+    try:
+        url = require_github_api_url(url)
+    except ValueError:
+        return BillingReadResult(
+            "HOLD", "GITHUB_API_DESTINATION_REJECTED", account, month,
+        )
     request = Request(
         url, method="GET", headers={
             "Accept": "application/vnd.github+json",
@@ -66,9 +70,12 @@ def fetch_actions_summary_once(
             "User-Agent": "kinotch-devflow-billing-preflight",
         },
     )
-    opener = build_opener(_NoRedirect()) if opener is None else opener
     try:
-        with opener.open(request, timeout=_TIMEOUT_SECONDS) as response:
+        response = (
+            open_no_redirect(request, timeout=_TIMEOUT_SECONDS)
+            if opener is None else opener.open(request, timeout=_TIMEOUT_SECONDS)
+        )
+        with response:
             if response.geturl() != url:
                 return BillingReadResult("HOLD", "UNEXPECTED_FINAL_ENDPOINT", account, month, request_attempted=True)
             if response.status != 200:

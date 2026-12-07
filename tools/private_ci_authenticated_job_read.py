@@ -15,11 +15,12 @@ from datetime import datetime, timedelta
 import json
 import re
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
 from tools.private_ci_billing_block import (
     JobLaunchReceipt, classify_job_launch,
 )
+from tools.github_http_boundary import open_no_redirect, require_github_api_url
 
 _API = "https://api.github.com"
 _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
@@ -31,11 +32,6 @@ _BLOCK = (
 )
 _MAX_RESPONSE = 1024 * 1024
 _TIMEOUT = 10
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class _Hold(ValueError):
@@ -91,14 +87,21 @@ def _iso(value: object) -> datetime:
 
 
 def _get_json(opener, token: str, path: str) -> object:
-    url = _API + path
+    try:
+        url = require_github_api_url(_API + path)
+    except ValueError as exc:
+        raise _Hold("GITHUB_API_DESTINATION_REJECTED") from exc
     req = Request(url, headers={
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "Authorization": "Bearer " + token,
     }, method="GET")
     try:
-        with opener.open(req, timeout=_TIMEOUT) as response:
+        response = (
+            open_no_redirect(req, timeout=_TIMEOUT)
+            if opener is None else opener.open(req, timeout=_TIMEOUT)
+        )
+        with response:
             if response.status != 200 or response.geturl() != url:
                 raise _Hold("GITHUB_RESPONSE_ORIGIN_NOT_VERIFIED")
             raw = response.read(_MAX_RESPONSE + 1)
@@ -142,7 +145,6 @@ def observe_github_job_launch_once(
             or any(c.isspace() for c in token)):
         return _hold("INVALID_PINNED_READ_CONTEXT", 0)
 
-    opener = build_opener(_NoRedirect()) if opener is None else opener
     base = "/repos/" + repository
     calls = 0
 
