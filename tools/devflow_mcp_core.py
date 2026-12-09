@@ -597,11 +597,15 @@ class GitHubReader:
             return False
         return True
 
-    def get_file(self, repository: str, path: str) -> dict[str, Any] | None:
+    def get_file(self, repository: str, path: str, *, ref: str | None = None) -> dict[str, Any] | None:
         if not isinstance(path, str) or not path.strip():
             raise DevflowMCPError("Repository file path is required.")
         encoded_path = urllib.parse.quote(path, safe="/")
         url = self._repository_url(repository, f"contents/{encoded_path}")
+        if ref is not None:
+            if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{40}", ref):
+                raise DevflowMCPError("Repository file ref must be an exact commit SHA.")
+            url += "?" + urllib.parse.urlencode({"ref": ref})
         result = self._read(url, allow_404=True)
         if result is None:
             return None

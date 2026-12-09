@@ -14,6 +14,7 @@ from tools.ci_github_evidence import (
     measure_execution_input_files,
     read_execution_verification, read_fixed_source_verification,
     read_pr_verification, read_run_verification, read_run_artifact_observation,
+    ArtifactProducer, read_retained_artifact_candidate,
 )
 from tools.devflow_mcp_core import GitHubReader, DevflowMCPError
 
@@ -786,6 +787,107 @@ class NativeArtifactObservationTests(unittest.TestCase):
             return dict(run, run_attempt=3) if self.f.run_reads >= 3 else run
         with patch.object(self.reader, "get_action_run", side_effect=get_run):
             self.assertEqual(self.observe()["reason"], "ARTIFACT_RUN_CHANGED_DURING_READ")
+
+
+
+class RetainedArtifactCandidateTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = NativeArtifactObservationTests()
+        self.fixture.setUp()
+        f = self.fixture.f
+        f.jobs["jobs"][0].update(run_attempt=2, steps=[
+            {"name": "checkout " + MERGE, "number": 2,
+             "status": "completed", "conclusion": "success"},
+            {"name": "upload " + MERGE, "number": 38,
+             "status": "completed", "conclusion": "success",
+             "started_at": "2026-12-08T23:58:00Z",
+             "completed_at": "2026-12-08T23:59:00Z"},
+        ])
+        self.fixture.artifact["created_at"] = "2026-12-08T23:58:59Z"
+        f.run["pull_requests"] = [{
+            "number": 7, "head": {"sha": HEAD, "repo": {"id": 100}},
+            "base": {"sha": BASE, "ref": "main", "repo": {"id": 100}},
+        }]
+        self.blob = "9" * 40
+        self.target = "8" * 40
+        self.target_tree = TREE
+        self.producer = ArtifactProducer(100, "main", 13, RUN["path"], self.blob,
+                                         "verify", "checkout ", "upload ", "github-pages")
+        def transport(url, headers):
+            path = urlsplit(url).path
+            if path.endswith("/contents/" + RUN["path"]):
+                self.assertEqual(urlsplit(url).query, "ref=" + MERGE)
+                return {"type": "file", "sha": self.blob, "content": "YQ=="}
+            if path.endswith("/git/commits/" + self.target):
+                return {"sha": self.target, "tree": {"sha": self.target_tree},
+                        "parents": [{"sha": BASE}]}
+            if path.endswith("/actions/runs/42/artifacts"):
+                return self.fixture.packet
+            return f.get(url, headers)
+        self.reader = GitHubReader(transport=transport)
+
+    def observe(self, target=MERGE):
+        return read_retained_artifact_candidate(
+            self.reader, REPO, 7, target, 42, self.producer, now=self.fixture.now)
+
+    def merged(self):
+        f = self.fixture.f
+        f.pr.update(state="closed", merged=True, merge_commit_sha=self.target)
+        f.branch["commit"]["sha"] = self.target
+
+    def test_exact_open_candidate_is_observation_only(self):
+        r = self.observe()
+        self.assertEqual(r["decision"]["action"], "REUSE_CANDIDATE")
+        self.assertEqual(r["candidate_kind"], "SYNTHETIC_MERGE")
+        self.assertEqual(r["source_tree"], TREE)
+        self.assertFalse(r["can_skip_verification"])
+        self.assertFalse(r["can_authorize_publication"])
+
+    def test_different_merge_sha_same_tree_reuses_saved_output(self):
+        self.merged()
+        r = self.observe(self.target)
+        self.assertEqual(r["decision"]["action"], "REUSE_CANDIDATE")
+        self.assertEqual(r["candidate_kind"], "MERGED_COMMIT")
+        self.assertEqual(r["artifact"]["id"], 51)
+        self.assertNotEqual(r["target_sha"], r["checkout_sha"])
+
+    def test_different_tree_or_recipe_does_not_reuse(self):
+        self.merged()
+        self.target_tree = "7" * 40
+        self.assertEqual(self.observe(self.target)["decision"]["action"], "RUN")
+        self.target_tree = TREE
+        self.blob = "6" * 40
+        self.assertEqual(self.observe(self.target)["decision"]["action"], "RUN")
+
+    def test_wrong_pr_or_fork_is_rejected(self):
+        f = self.fixture.f
+        f.run["pull_requests"][0]["number"] = 8
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_PR_ASSOCIATION_UNPROVEN")
+        f.run["pull_requests"][0]["number"] = 7
+        f.run["head_repository"]["id"] = 200
+        self.fixture.artifact["workflow_run"]["head_repository_id"] = 200
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_PRODUCER_RUN_MISMATCH")
+
+    def test_checkout_and_upload_must_match_and_succeed(self):
+        upload = self.fixture.f.jobs["jobs"][0]["steps"][1]
+        upload["name"] = "upload " + BASE
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_CHECKOUT_UPLOAD_MISMATCH")
+        upload["name"] = "upload " + MERGE
+        upload["conclusion"] = "skipped"
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_PRODUCER_STEPS_UNPROVEN")
+
+    def test_prior_attempt_or_outside_upload_window_rejected(self):
+        job = self.fixture.f.jobs["jobs"][0]
+        job["run_attempt"] = 1
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_PRODUCER_JOB_UNPROVEN")
+        job["run_attempt"] = 2
+        self.fixture.artifact["created_at"] = "2026-12-08T23:57:59Z"
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_UPLOAD_ATTEMPT_UNPROVEN")
+
+    def test_merged_target_must_still_be_current(self):
+        self.merged()
+        self.fixture.f.branch["commit"]["sha"] = BASE
+        self.assertEqual(self.observe(self.target)["reason"], "ARTIFACT_TARGET_NOT_CURRENT")
 
 
 if __name__ == "__main__":
