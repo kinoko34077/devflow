@@ -141,6 +141,41 @@ def read_pr_verification(reader: GitHubReader, repository: str, number: int,
     return result
 
 
+def _canonical_source_scope(paths: tuple[str, ...]) -> tuple[str, ...] | None:
+    def valid_path(path: object) -> bool:
+        return isinstance(path, str) and bool(path) and (
+            path == "." or (
+                not any(ord(c) < 32 or ord(c) == 127 or c == "\\" for c in path)
+                and all(part not in ("", ".", "..") for part in path.split("/"))
+                and re.match(r"^[A-Za-z]:", path) is None
+            )
+        )
+
+    if type(paths) is not tuple or not paths or not all(valid_path(path) for path in paths):
+        return None
+    selected = []
+    for path in sorted(set(paths)):
+        if "." in selected or any(path.startswith(parent + "/") for parent in selected):
+            continue
+        selected.append(path)
+    return (".",) if "." in selected else tuple(selected)
+
+
+def bind_execution_source_scope(policy_sha256: str, paths: tuple[str, ...]) -> str:
+    """Bind measured protected policy bytes to its canonical source scope.
+
+    Both the collector and the requirement owner must measure the underlying
+    policy independently. This hash is not receipt authentication or proof
+    that the selected scope is complete.
+    """
+    selected = _canonical_source_scope(paths)
+    if (selected is None or not isinstance(policy_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", policy_sha256) is None):
+        raise ValueError("EXECUTION_SOURCE_SCOPE_INVALID")
+    return _digest({"schema": "execution-scoped-policy.v1",
+                    "policy_sha256": policy_sha256, "paths": selected})
+
+
 def read_scoped_tree_identity(reader: GitHubReader, repository: str, commit_sha: str,
                               paths: tuple[str, ...]) -> dict:
     """Observe an owner-selected, closed source scope from exact Git objects.
@@ -159,26 +194,9 @@ def read_scoped_tree_identity(reader: GitHubReader, repository: str, commit_sha:
             "requires_source_revalidation": True,
         }
 
-    def valid_path(path: object) -> bool:
-        return isinstance(path, str) and bool(path) and (
-            path == "." or (
-                not any(ord(c) < 32 or ord(c) == 127 or c == "\\" for c in path)
-                and all(part not in ("", ".", "..") for part in path.split("/"))
-                and re.match(r"^[A-Za-z]:", path) is None
-            )
-        )
-
-    if (not _sha(commit_sha) or type(paths) is not tuple or not paths
-            or not all(valid_path(path) for path in paths)):
+    selected = _canonical_source_scope(paths)
+    if not _sha(commit_sha) or selected is None:
         return unknown("SOURCE_SCOPE_INVALID")
-    # Canonicalize redundant selections, including a whole-tree selection.
-    selected = []
-    for path in sorted(set(paths)):
-        if "." in selected or any(path.startswith(parent + "/") for parent in selected):
-            continue
-        selected.append(path)
-    if "." in selected:
-        selected = ["."]
     repository = normalize_repository(repository)
     try:
         commit = reader.get_git_commit(repository, commit_sha)
@@ -729,6 +747,7 @@ def measure_input_group(files: dict[str, Path]) -> str:
 def measure_execution_input_files(
     tree_sha: str, *, recipe: dict[str, Path], environment: dict[str, Path],
     dependencies: dict[str, Path], policy: dict[str, Path],
+    source_scope_paths: tuple[str, ...] | None = None,
 ) -> ExecutionInputs:
     """Measure actual bytes for the four complete, protected input groups.
 
@@ -740,9 +759,15 @@ def measure_execution_input_files(
     """
     if not _sha(tree_sha):
         raise ExecutionMeasurementError("EXECUTION_TREE_IDENTITY_INVALID")
+    policy_digest = measure_input_group(policy)
+    if source_scope_paths is not None:
+        try:
+            policy_digest = bind_execution_source_scope(policy_digest, source_scope_paths)
+        except ValueError as exc:
+            raise ExecutionMeasurementError("EXECUTION_SOURCE_SCOPE_INVALID") from exc
     return ExecutionInputs(
         tree_sha, measure_input_group(recipe), measure_input_group(environment),
-        measure_input_group(dependencies), measure_input_group(policy),
+        measure_input_group(dependencies), policy_digest,
     )
 
 
@@ -769,6 +794,7 @@ def read_execution_verification(
     required: ExecutionInputs, receipt: TrustedExecutionReceipt | None,
     *, now: datetime, source_scope_paths: tuple[str, ...] | None = None,
     target_checkout_sha: str | None = None,
+    source_scope_policy_sha256: str | None = None,
 ) -> dict:
     """Bind trusted, measured execution inputs to a current native job.
 
@@ -781,7 +807,8 @@ def read_execution_verification(
 
     Whole-tree identity is the default. Only an independently protected policy
     owner may select a closed source scope, bound into the measured policy
-    digest. Supply the exact target checkout together with that scope. Both
+    digest via bind_execution_source_scope. Supply the underlying measured
+    policy digest and exact target checkout together with that scope. Both
     Git trees are independently bound to their full measured identities;
     only the source dimension is projected. Recipe, environment, dependencies,
     policy, native outcome and freshness remain mandatory. Scope closure,
@@ -800,10 +827,18 @@ def read_execution_verification(
             or not _text(guarantee) or not isinstance(now, datetime)
             or now.utcoffset() is None):
         return unknown("EXECUTION_REQUIREMENT_UNKNOWN")
-    scoped = source_scope_paths is not None or target_checkout_sha is not None
-    if scoped and (type(source_scope_paths) is not tuple or not source_scope_paths
-                   or not _sha(target_checkout_sha)):
-        return unknown("EXECUTION_SOURCE_SCOPE_INVALID")
+    scoped = any(value is not None for value in (
+        source_scope_paths, target_checkout_sha, source_scope_policy_sha256))
+    if scoped:
+        if not _sha(target_checkout_sha):
+            return unknown("EXECUTION_SOURCE_SCOPE_INVALID")
+        try:
+            bound_policy = bind_execution_source_scope(
+                source_scope_policy_sha256, source_scope_paths)
+        except ValueError:
+            return unknown("EXECUTION_SOURCE_SCOPE_INVALID")
+        if required.policy_sha256 != bound_policy:
+            return unknown("EXECUTION_SOURCE_SCOPE_POLICY_MISMATCH")
     if receipt is None:
         return unknown("TRUSTED_EXECUTION_RECEIPT_UNAVAILABLE")
     if (not isinstance(receipt, TrustedExecutionReceipt)
