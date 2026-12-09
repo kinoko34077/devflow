@@ -100,25 +100,36 @@ class RetainedNativeTests(unittest.TestCase):
                              {"candidate": "false"})
 
     def test_native_action_transfer_contract(self):
-        import yaml
-        action = yaml.safe_load((SOURCE / "actions/retained-pages/action.yml").read_text())
-        steps = {s["id"]: s for s in action["runs"]["steps"]}
+        # This checks the authored step contract, not general YAML syntax.
+        # Keep the existing stdlib-only test runtime; no new YAML dependency.
+        import re
+        action = (SOURCE / "actions/retained-pages/action.yml").read_text(encoding="utf-8")
+        blocks = re.split(r"(?m)^    - name: ", action)[1:]
+        steps = {re.search(r"(?m)^      id: ([a-z]+)$", block)[1]: block for block in blocks}
+        self.assertEqual(list(steps), ["observe", "download", "stage", "upload", "complete"])
         download = steps["download"]
-        self.assertEqual(download["with"]["repository"], "${{ github.repository }}")
-        self.assertEqual(download["with"]["github-token"], "${{ github.token }}")
-        self.assertIs(download["with"]["skip-decompress"], True)
-        self.assertEqual(download["with"]["digest-mismatch"], "error")
-        self.assertTrue(download["continue-on-error"])
-        self.assertIn("candidate == 'true'", download["if"])
-        self.assertIn("download.outcome == 'success'", steps["stage"]["if"])
+        for line in (
+            "        repository: ${{ github.repository }}",
+            "        github-token: ${{ github.token }}",
+            "        skip-decompress: true",
+            "        digest-mismatch: error",
+            "      continue-on-error: true",
+            "      if: steps.observe.outputs.candidate == 'true'",
+        ):
+            self.assertIn(line, download.splitlines())
+        self.assertIn("      if: steps.download.outcome == 'success'", steps["stage"].splitlines())
         upload = steps["upload"]
         self.assertNotIn("continue-on-error", upload)
-        self.assertIn("staged == 'true'", upload["if"])
-        self.assertEqual(upload["with"]["name"], "github-pages")
-        self.assertEqual(upload["with"]["path"], "${{ steps.stage.outputs.tar_path }}")
-        self.assertFalse(upload["with"]["overwrite"])
-        self.assertIn("KNT_UPLOADED", steps["complete"]["run"])
-        self.assertNotIn("deploy-pages", str(action))
+        for line in (
+            "      if: steps.stage.outputs.staged == 'true'",
+            "        name: github-pages",
+            "        path: ${{ steps.stage.outputs.tar_path }}",
+            "        overwrite: false",
+        ):
+            self.assertIn(line, upload.splitlines())
+        self.assertIn('[[ "$KNT_UPLOADED" == success && "$KNT_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]',
+                      steps["complete"])
+        self.assertNotIn("deploy-pages", action)
 
 
 if __name__ == "__main__":
