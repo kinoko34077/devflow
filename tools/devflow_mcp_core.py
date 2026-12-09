@@ -565,6 +565,16 @@ class GitHubReader:
             raise DevflowMCPError("Invalid Actions jobs response.")
         return result
 
+    def get_action_run_artifacts(self, repository: str, run_id: int, name: str) -> dict[str, Any]:
+        """One bounded name-filtered native artifact page; no download or trust grant."""
+        if type(run_id) is not int or run_id <= 0 or not isinstance(name, str) or not name.strip():
+            raise DevflowMCPError("Invalid Actions artifact lookup identity.")
+        query = urllib.parse.urlencode({"name": name, "per_page": MAX_GITHUB_REST_PER_PAGE})
+        result = self._read(self._repository_url(repository, f"actions/runs/{run_id}/artifacts?{query}"))
+        if not isinstance(result, dict):
+            raise DevflowMCPError("Invalid Actions artifact response.")
+        return result
+
     def repository_identity_unavailable(self, repository: str, repository_id: int) -> bool:
         """Observe name AND historical numeric identity as HTTP 404.
 
