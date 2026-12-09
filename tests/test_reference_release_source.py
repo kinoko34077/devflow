@@ -68,6 +68,33 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertEqual(self.observe(replace(CHANNEL, publisher_id=True))[0]["reason"],
                          "RELEASE_CHANNEL_INVALID")
 
+    def test_malformed_or_mismatched_native_evidence_is_held(self):
+        original = self.native
+        for value in (None, [], dict(original, channel="other"),
+                      dict(original, policy_revision="other"), dict(original, commit="4"*40),
+                      dict(original, tree_sha="invalid"), dict(original, repository="other/repo")):
+            with self.subTest(value=value):
+                self.native = value
+                result, _ = self.observe()
+                self.assertEqual(result["reason"], "RELEASE_NATIVE_EVIDENCE_UNPROVEN")
+                self.assertFalse(result["can_authorize_execution"])
+
+    def test_invalid_channel_and_tag_rejected_before_native_lookup(self):
+        for channel in (None, replace(CHANNEL, channel="bad/channel"),
+                        replace(CHANNEL, repository_id=0)):
+            with self.subTest(channel=channel):
+                result, check = self.observe(channel)
+                self.assertEqual(result["reason"], "RELEASE_CHANNEL_INVALID")
+                check.assert_not_called()
+        self.reader.get_latest_release.assert_not_called()
+        bad_tag = CHANNEL.channel + "-not-a-commit"
+        self.reader.get_latest_release.return_value = dict(
+            self.release, tag_name=bad_tag,
+            html_url=f"https://github.com/{REPO}/releases/tag/{bad_tag}")
+        result, check = self.observe()
+        self.assertEqual(result["reason"], "RELEASE_CHANNEL_IDENTITY_UNPROVEN")
+        check.assert_not_called()
+
     def test_latest_release_changed_during_read(self):
         self.reader.get_latest_release.side_effect = [self.release, dict(self.release, id=43)]
         self.assertEqual(self.observe()[0]["reason"], "RELEASE_SOURCE_CHANGED")
@@ -97,6 +124,24 @@ class ReleaseReaderTests(unittest.TestCase):
         light = GitHubReader(transport=lambda url, headers: {
             "ref": "refs/tags/" + TAG, "object": {"type": "commit", "sha": COMMIT}})
         self.assertEqual(light.get_release_tag_commit(REPO, TAG), COMMIT)
+
+    def test_annotated_tag_identity_and_target_type(self):
+        prefix = f"https://api.github.com/repos/{REPO}/"
+        annotated = {"sha": TAG_OBJECT, "tag": TAG,
+                     "object": {"type": "commit", "sha": COMMIT}}
+        for value in (dict(annotated, sha="4"*40), dict(annotated, tag="other"),
+                      dict(annotated, object={"type": "tree", "sha": COMMIT}),
+                      dict(annotated, object={"type": "blob", "sha": COMMIT})):
+            with self.subTest(value=value):
+                def transport(url, headers):
+                    if url == prefix + "git/ref/tags/" + TAG:
+                        return {"ref": "refs/tags/" + TAG,
+                                "object": {"type": "tag", "sha": TAG_OBJECT}}
+                    if url == prefix + "git/tags/" + TAG_OBJECT:
+                        return value
+                    self.fail("unexpected endpoint")
+                with self.assertRaises(DevflowMCPError):
+                    GitHubReader(transport=transport).get_release_tag_commit(REPO, TAG)
 
     def test_tag_invalid_or_unrelated_ref(self):
         reader = GitHubReader(transport=lambda url, headers: {
