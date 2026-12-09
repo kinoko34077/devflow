@@ -13,7 +13,7 @@ from tools.ci_github_evidence import (
     TrustedLocalExecutionReceipt, assess_local_execution_verification,
     measure_execution_input_files,
     read_execution_verification, read_fixed_source_verification,
-    read_pr_verification, read_run_verification,
+    read_pr_verification, read_run_verification, read_run_artifact_observation,
 )
 from tools.devflow_mcp_core import GitHubReader, DevflowMCPError
 
@@ -712,6 +712,80 @@ required_jobs = ["verify"]
                                     check=False, timeout=20)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(json.loads(result.stdout), {"status": "BLOCKED", "reason": "HOST_POLICY_IDENTITY_MISMATCH"})
+
+
+
+class NativeArtifactObservationTests(unittest.TestCase):
+    def setUp(self):
+        self.f = ReaderFixture()
+        self.f.run.update(repository={"full_name": REPO, "id": 100},
+                          head_repository={"full_name": REPO, "id": 100},
+                          head_branch="feature")
+        self.now = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        self.artifact = {
+            "id": 51, "name": "github-pages", "size_in_bytes": 123,
+            "expired": False, "expires_at": "2026-12-10T00:00:00Z",
+            "digest": "sha256:" + "1" * 64,
+            "workflow_run": {"id": 42, "repository_id": 100,
+                             "head_repository_id": 100, "head_branch": "feature",
+                             "head_sha": HEAD},
+        }
+        self.packet = {"total_count": 1, "artifacts": [self.artifact]}
+        def transport(url, headers):
+            if urlsplit(url).path.endswith("/actions/runs/42/artifacts"):
+                self.f.calls.append(urlsplit(url).path)
+                self.query = urlsplit(url).query
+                return self.packet
+            return self.f.get(url, headers)
+        self.reader = GitHubReader(transport=transport)
+
+    def observe(self):
+        return read_run_artifact_observation(self.reader, REPO, 42, "github-pages", now=self.now)
+
+    def test_native_metadata_is_not_reuse_or_publication_authority(self):
+        result = self.observe()
+        self.assertEqual(result["status"], "OBSERVED")
+        self.assertEqual(result["artifact"]["id"], 51)
+        self.assertEqual(result["artifact"]["digest"], self.artifact["digest"])
+        self.assertIn("name=github-pages", self.query)
+        self.assertIsNone(result["tested_tree"])
+        self.assertFalse(result["can_skip_verification"])
+        self.assertFalse(result["can_authorize_publication"])
+        self.assertTrue(result["requires_source_revalidation"])
+
+    def test_duplicate_or_partial_artifact_page_is_unknown(self):
+        self.packet["total_count"] = 2
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_NOT_UNIQUE_OR_UNAVAILABLE")
+
+    def test_wrong_native_run_or_repository_is_rejected(self):
+        for key, value in (("id", 43), ("repository_id", 200),
+                           ("head_repository_id", 200), ("head_sha", BASE),
+                           ("head_branch", "other")):
+            with self.subTest(key=key):
+                original = self.artifact["workflow_run"][key]
+                self.artifact["workflow_run"][key] = value
+                self.assertEqual(self.observe()["reason"], "ARTIFACT_NATIVE_IDENTITY_MISMATCH")
+                self.artifact["workflow_run"][key] = original
+
+    def test_missing_digest_and_expired_artifact_rejected(self):
+        digest = self.artifact.pop("digest")
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_DIGEST_UNAVAILABLE")
+        self.artifact["digest"] = digest
+        self.artifact["expires_at"] = "2026-12-09T00:00:00Z"
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_EXPIRED_OR_EXPIRY_UNKNOWN")
+
+    def test_failed_run_never_reuses_artifact(self):
+        self.f.run["conclusion"] = "failure"
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_RUN_NOT_SUCCESSFUL")
+        self.assertNotIn(f"/repos/{REPO}/actions/runs/42/artifacts", self.f.calls)
+
+    def test_changed_run_after_artifact_read_rejected(self):
+        original = self.reader.get_action_run
+        def get_run(repository, run_id):
+            run = original(repository, run_id)
+            return dict(run, run_attempt=3) if self.f.run_reads >= 3 else run
+        with patch.object(self.reader, "get_action_run", side_effect=get_run):
+            self.assertEqual(self.observe()["reason"], "ARTIFACT_RUN_CHANGED_DURING_READ")
 
 
 if __name__ == "__main__":
