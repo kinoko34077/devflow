@@ -5,6 +5,9 @@ import tarfile
 import unittest
 import zipfile
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from tools.devflow_mcp_core import GitHubReader
 
 from tools.ci_retained_artifact import (
     ArtifactRejected, read_verified_pages_tar, discover_retained_pages_source,
@@ -159,6 +162,18 @@ class NativeSourceDiscoveryTests(unittest.TestCase):
             "workflow_runs": records, "total_count": len(records) if count is None else count}
         with patch("tools.ci_retained_artifact.read_pr_verification", return_value=self.pr):
             return discover_retained_pages_source(self.reader, self.repo, self.target, self.producer)
+
+    def test_native_lookup_requests_pull_request_event_not_push(self):
+        def transport(url, headers):
+            query = parse_qs(urlsplit(url).query)
+            self.assertEqual(query["event"], ["pull_request"])
+            self.assertEqual(query["head_sha"], [self.head])
+            self.assertEqual(query["branch"], ["feature"])
+            self.assertTrue(urlsplit(url).path.endswith("/actions/workflows/13/runs"))
+            return {"workflow_runs": [self.run], "total_count": 1}
+        reader = GitHubReader(transport=transport)
+        self.assertEqual(reader.get_fixed_pr_workflow_runs(
+            self.repo, 13, self.head, "feature")["workflow_runs"], [self.run])
 
     def test_newest_exact_head_run_not_list_order(self):
         self.assertEqual(self.discover([dict(self.run, id=41, run_number=11), self.run]), (7, 42))
