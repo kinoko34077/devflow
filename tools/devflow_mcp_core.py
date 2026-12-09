@@ -528,6 +528,15 @@ class GitHubReader:
             raise DevflowMCPError("Git commit identity unavailable.")
         return result
 
+    def get_git_tree(self, repository: str, sha: str) -> dict[str, Any]:
+        """Read one exact, nonrecursive Git tree object; no partial-as-complete."""
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise DevflowMCPError("Invalid Git tree SHA.")
+        result = self._read(self._repository_url(repository, f"git/trees/{sha}"))
+        if not isinstance(result, dict) or result.get("sha") != sha:
+            raise DevflowMCPError("Git tree identity unavailable.")
+        return result
+
     def get_action_run(self, repository: str, run_id: int) -> dict[str, Any]:
         if type(run_id) is not int or run_id <= 0:
             raise DevflowMCPError("Invalid Actions run ID.")
