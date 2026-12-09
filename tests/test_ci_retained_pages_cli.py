@@ -101,6 +101,51 @@ class NativeHandoffTests(unittest.TestCase):
             self.stage(dict(self.observation, run_id=43))
         self.assertFalse((self.root / "staged").exists())
 
+    def test_packet_context_tampering_never_stages(self):
+        self.observe()
+        (self.root / "raw/site.zip").write_bytes(self.raw)
+        record = self.root / "observation.json"
+        original = json.loads(record.read_text())
+        for key, value in (("profile_sha256", "0"*64),
+                           ("repository", "kinoko34077/other"),
+                           ("target_sha", "f"*40)):
+            with self.subTest(key=key):
+                record.write_text(json.dumps(dict(original, **{key: value})))
+                with self.assertRaises(ArtifactRejected):
+                    self.stage()
+                self.assertFalse((self.root / "staged").exists())
+
+    def test_raw_symlink_or_directory_never_stages(self):
+        self.observe()
+        raw = self.root / "raw/site.zip"
+        outside = self.root / "outside.zip"
+        outside.write_bytes(self.raw)
+        raw.mkdir()
+        with self.assertRaises(ArtifactRejected):
+            self.stage()
+        raw.rmdir()
+        try:
+            raw.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink unavailable")
+        with self.assertRaises(ArtifactRejected):
+            self.stage()
+        self.assertFalse((self.root / "staged").exists())
+
+    def test_native_archive_bound_checked_before_download_and_stage(self):
+        self.profile_data["max_archive_bytes"] = len(self.raw) - 1
+        self.write_profile()
+        with self.assertRaises(ArtifactRejected):
+            self.observe()
+        self.assertFalse((self.root / "raw").exists())
+        self.profile_data["max_archive_bytes"] = len(self.raw)
+        self.write_profile()
+        self.observe()
+        (self.root / "raw/site.zip").write_bytes(self.raw + b"x")
+        with self.assertRaises(ArtifactRejected):
+            self.stage()
+        self.assertFalse((self.root / "staged").exists())
+
     def test_wrong_bounds_or_duplicate_profile_keys_refused(self):
         self.profile_data["max_archive_bytes"] = True
         self.write_profile()
