@@ -371,6 +371,26 @@ class ArtifactProducer:
     upload_prefix: str
     artifact_name: str
 
+    def valid(self) -> bool:
+        return (_id(self.repository_id) and _id(self.workflow_id)
+                and _sha(self.workflow_blob_sha)
+                and all(_text(v) for v in (self.branch, self.workflow_path, self.job_name,
+                                           self.checkout_prefix, self.upload_prefix, self.artifact_name))
+                and self.checkout_prefix != self.upload_prefix)
+
+
+def parse_retained_artifact_request(packet: object) -> tuple[str, ArtifactProducer]:
+    """Parse caller-declared inputs for an advisory read, not policy admission."""
+    if type(packet) is not dict or set(packet) != {"target_sha", "producer"} or not _sha(packet["target_sha"]):
+        raise ValueError("INVALID_CI_ARTIFACT_REQUEST")
+    raw = packet["producer"]
+    if type(raw) is not dict or set(raw) != set(ArtifactProducer.__dataclass_fields__):
+        raise ValueError("INVALID_CI_ARTIFACT_REQUEST")
+    producer = ArtifactProducer(**raw)
+    if not producer.valid():
+        raise ValueError("INVALID_CI_ARTIFACT_REQUEST")
+    return packet["target_sha"], producer
+
 
 def _native_time(value: object) -> datetime | None:
     try:
@@ -402,12 +422,7 @@ def read_retained_artifact_candidate(
 
     if (not isinstance(producer, ArtifactProducer) or not _id(pr_number)
             or not _id(run_id) or not _sha(target_sha)
-            or not _id(producer.repository_id) or not _id(producer.workflow_id)
-            or not _sha(producer.workflow_blob_sha)
-            or not all(_text(v) for v in (producer.branch, producer.workflow_path,
-                                         producer.job_name, producer.checkout_prefix,
-                                         producer.upload_prefix, producer.artifact_name))
-            or producer.checkout_prefix == producer.upload_prefix
+            or not producer.valid()
             or not isinstance(now, datetime) or now.utcoffset() is None):
         return unknown("ARTIFACT_PRODUCER_REQUIREMENT_INVALID")
     repository = normalize_repository(repository)

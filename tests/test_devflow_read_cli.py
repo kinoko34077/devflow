@@ -874,5 +874,57 @@ class NativeCIEvidenceCLITests(unittest.TestCase):
         self.assertEqual(self.f.calls, [])
 
 
+class RetainedArtifactCLITests(unittest.TestCase):
+    def setUp(self):
+        from dataclasses import asdict
+        from tests.test_ci_github_evidence import RetainedArtifactCandidateTests, REPO, MERGE
+        self.fixture = RetainedArtifactCandidateTests()
+        self.fixture.setUp()
+        self.service = SimpleNamespace(reader=self.fixture.reader)
+        self.repo = REPO
+        self.packet = {"target_sha": MERGE, "producer": asdict(self.fixture.producer)}
+
+    def run_request(self, raw, *extra):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "request.json"
+            path.write_text(raw, encoding="utf-8")
+            out = io.StringIO()
+            with patch("tools.devflow_read_cli.default_service", return_value=self.service) as factory:
+                with patch("tools.devflow_read_cli.datetime") as clock, redirect_stdout(out):
+                    clock.now.return_value = self.fixture.fixture.now
+                    code = cli.main(["ci-artifact-evidence", "--repository", self.repo,
+                                     "--pr-number", "7", "--run-id", "42",
+                                     "--request-file", str(path), *extra])
+            return code, json.loads(out.getvalue()), factory.call_count
+
+    def test_cli_reuses_existing_candidate_and_never_admits_producer(self):
+        code, result, calls = self.run_request(json.dumps(self.packet))
+        self.assertEqual((code, calls), (0, 1))
+        self.assertEqual(result["decision"]["action"], "REUSE_CANDIDATE")
+        self.assertFalse(result["producer_approval_verified"])
+        self.assertFalse(result["can_authorize_execution"])
+        self.assertFalse(result["can_skip_verification"])
+        self.assertFalse(result["can_authorize_publication"])
+
+    def test_unknown_evidence_and_conflicting_inputs_remain_distinct(self):
+        self.fixture.fixture.f.run["pull_requests"] = []
+        code, result, calls = self.run_request(json.dumps(self.packet))
+        self.assertEqual((code, calls), (2, 1))
+        self.assertEqual(result["reason"], "ARTIFACT_PR_ASSOCIATION_UNPROVEN")
+        code, result, calls = self.run_request(json.dumps(self.packet), "--issue-number", "7")
+        self.assertEqual((code, calls, result["reason_code"]), (2, 0, "CI_OPTIONS_CONFLICT"))
+
+    def test_invalid_declarations_rejected_before_service(self):
+        for raw in ("{}", "[]", '{"target_sha": "a", "target_sha": "b"}',
+                    json.dumps(dict(self.packet, target_sha="bad")),
+                    json.dumps(dict(self.packet, producer=dict(self.packet["producer"], repository_id=True))),
+                    json.dumps(dict(self.packet, producer=dict(self.packet["producer"], approved=True)))):
+            with self.subTest(raw=raw):
+                code, result, calls = self.run_request(raw)
+                self.assertEqual((code, calls, result["reason_code"]),
+                                 (2, 0, "INVALID_CI_ARTIFACT_REQUEST"))
+        self.assertEqual(self.fixture.fixture.f.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
