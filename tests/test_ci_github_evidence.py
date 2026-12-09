@@ -795,6 +795,8 @@ class RetainedArtifactCandidateTests(unittest.TestCase):
         self.fixture = NativeArtifactObservationTests()
         self.fixture.setUp()
         f = self.fixture.f
+        f.pr["head"].update(ref=f.run["head_branch"], repo={"id": 100})
+        f.pr["base"]["repo"]["id"] = 100
         f.jobs["jobs"][0].update(run_attempt=2, steps=[
             {"name": "checkout " + MERGE, "number": 2,
              "status": "completed", "conclusion": "success"},
@@ -850,6 +852,38 @@ class RetainedArtifactCandidateTests(unittest.TestCase):
         self.assertEqual(r["candidate_kind"], "MERGED_COMMIT")
         self.assertEqual(r["artifact"]["id"], 51)
         self.assertNotEqual(r["target_sha"], r["checkout_sha"])
+
+
+    def test_merged_pr_native_association_can_disappear(self):
+        self.merged()
+        self.fixture.f.run["pull_requests"] = []
+        r = self.observe(self.target)
+        self.assertEqual(r["decision"]["action"], "REUSE_CANDIDATE")
+        self.assertEqual(r["pr_association_source"], "MERGED_PR_SOURCE_IDENTITY")
+        self.assertFalse(r["can_skip_verification"])
+        self.assertFalse(r["can_authorize_publication"])
+
+    def test_missing_association_only_for_exact_merged_source(self):
+        f = self.fixture.f
+        f.run["pull_requests"] = []
+        self.assertEqual(self.observe()["reason"], "ARTIFACT_PR_ASSOCIATION_UNPROVEN")
+        self.merged()
+        for invalid in (None, {}, [{"number": 8}]):
+            with self.subTest(invalid=invalid):
+                f.run["pull_requests"] = invalid
+                self.assertEqual(self.observe(self.target)["reason"], "ARTIFACT_PR_ASSOCIATION_UNPROVEN")
+        f.run["pull_requests"] = []
+        for key, value in (("ref", "different"), ("repo", {"id": 200}), ("repo", {"id": True})):
+            with self.subTest(key=key, value=value):
+                original = f.pr["head"][key]
+                f.pr["head"][key] = value
+                self.assertEqual(self.observe(self.target)["reason"], "ARTIFACT_PR_SOURCE_IDENTITY_MISMATCH")
+                f.pr["head"][key] = original
+        f.commit["parents"][0]["sha"] = "f" * 40
+        self.assertEqual(self.observe(self.target)["reason"], "ARTIFACT_CHECKOUT_UNPROVEN")
+        f.commit["parents"][0]["sha"] = BASE
+        self.target_tree = "7" * 40
+        self.assertEqual(self.observe(self.target)["decision"]["action"], "RUN")
 
     def test_different_tree_or_recipe_does_not_reuse(self):
         self.merged()

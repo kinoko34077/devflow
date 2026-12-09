@@ -53,7 +53,8 @@ def _digest(value: object) -> str:
                                      separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def read_pr_verification(reader: GitHubReader, repository: str, number: int) -> dict:
+def read_pr_verification(reader: GitHubReader, repository: str, number: int,
+                         *, include_source_identity: bool = False) -> dict:
     """Recheck current metadata cheaply; read the candidate tree separately."""
     repository = normalize_repository(repository)
     try:
@@ -95,6 +96,11 @@ def read_pr_verification(reader: GitHubReader, repository: str, number: int) -> 
         "tested_tree": None,
         "requires_source_revalidation": True,
     }
+    if include_source_identity:
+        result["source_identity"] = {
+            "head_ref": head.get("ref"), "head_repository_id": _object(head.get("repo")).get("id"),
+            "base_ref": base.get("ref"), "base_repository_id": base_repo.get("id"),
+        }
     merged = pr.get("merged")
     state = pr.get("state")
     candidate_sha = pr.get("merge_commit_sha")
@@ -405,7 +411,7 @@ def read_retained_artifact_candidate(
             or not isinstance(now, datetime) or now.utcoffset() is None):
         return unknown("ARTIFACT_PRODUCER_REQUIREMENT_INVALID")
     repository = normalize_repository(repository)
-    pr = read_pr_verification(reader, repository, pr_number)
+    pr = read_pr_verification(reader, repository, pr_number, include_source_identity=True)
     candidate = _object(pr.get("candidate"))
     if (pr.get("status") != "OBSERVED" or candidate.get("status") != "OBSERVED"
             or candidate.get("sha") != target_sha or not _sha(candidate.get("tree_sha"))):
@@ -427,15 +433,33 @@ def read_retained_artifact_candidate(
             "pull_request", producer.repository_id, producer.repository_id,
             pr["head_sha"], producer.workflow_id, producer.workflow_path):
         return unknown("ARTIFACT_PRODUCER_RUN_MISMATCH")
+    source = _object(pr.get("source_identity"))
+    if (source.get("head_ref") != run["head_branch"]
+            or source.get("base_ref") != producer.branch
+            or any(not _id(source.get(k)) or source[k] != producer.repository_id
+                   for k in ("head_repository_id", "base_repository_id"))):
+        return unknown("ARTIFACT_PR_SOURCE_IDENTITY_MISMATCH")
     associations = saved.get("pull_requests")
-    links = [x for x in associations if isinstance(x, dict) and x.get("number") == pr_number] if isinstance(associations, list) else []
-    if len(links) != 1:
-        return unknown("ARTIFACT_PR_ASSOCIATION_UNPROVEN")
-    head, base = _object(links[0].get("head")), _object(links[0].get("base"))
-    if (head.get("sha") != run["head_sha"] or base.get("ref") != producer.branch
-            or not _sha(base.get("sha"))
-            or any(_object(x.get("repo")).get("id") != producer.repository_id for x in (head, base))):
-        return unknown("ARTIFACT_PR_ASSOCIATION_MISMATCH")
+    if associations == [] and candidate["kind"] == "MERGED_COMMIT":
+        # GitHub can remove the run's PR association after merge. Do not
+        # re-run tests for that metadata change alone. The canonical merged
+        # PR, exact same-repository head/ref, historical base and checkout
+        # parents below still bind the retained output to the target tree.
+        # Unknown/malformed or contradictory associations never use this path.
+        historical_base = pr["base_sha"]
+        association_source = "MERGED_PR_SOURCE_IDENTITY"
+    else:
+        links = [x for x in associations if isinstance(x, dict) and x.get("number") == pr_number] if isinstance(associations, list) else []
+        if len(links) != 1:
+            return unknown("ARTIFACT_PR_ASSOCIATION_UNPROVEN")
+        head, base = _object(links[0].get("head")), _object(links[0].get("base"))
+        if (head.get("sha") != run["head_sha"] or base.get("ref") != producer.branch
+                or not _sha(base.get("sha"))
+                or any(not _id(_object(x.get("repo")).get("id"))
+                       or _object(x.get("repo")).get("id") != producer.repository_id for x in (head, base))):
+            return unknown("ARTIFACT_PR_ASSOCIATION_MISMATCH")
+        historical_base = base["sha"]
+        association_source = "RUN_PR_ASSOCIATION"
     jobs = [job for job in saved["jobs"] if job["name"] == producer.job_name]
     if (len(jobs) != 1 or jobs[0]["attempt"] != run["run_attempt"]
             or _outcome(jobs[0]) != "success" or not isinstance(jobs[0].get("steps"), list)):
@@ -468,7 +492,7 @@ def read_retained_artifact_candidate(
             parents = [_object(p).get("sha") for p in raw_parents] if isinstance(raw_parents, list) else []
             if commit.get("sha") != checkout_sha:
                 return unknown("ARTIFACT_CHECKOUT_UNPROVEN")
-        if not _sha(tree) or parents != [base["sha"], run["head_sha"]]:
+        if not _sha(tree) or parents != [historical_base, run["head_sha"]]:
             return unknown("ARTIFACT_CHECKOUT_UNPROVEN")
         workflow = reader.get_file(repository, producer.workflow_path, ref=checkout_sha)
     except DevflowMCPError:
@@ -486,6 +510,7 @@ def read_retained_artifact_candidate(
     ), now=now)
     return {
         "status": "OBSERVED", "candidate_kind": candidate["kind"],
+        "pr_association_source": association_source,
         "target_sha": target_sha, "target_tree": candidate["tree_sha"],
         "checkout_sha": checkout_sha, "source_tree": tree,
         "artifact": artifact, "job_source_ref": job["source_ref"],
