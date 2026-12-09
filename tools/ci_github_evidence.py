@@ -204,7 +204,8 @@ def read_scoped_tree_identity(reader: GitHubReader, repository: str, commit_sha:
                 name, mode, kind, oid = (row.get(k) for k in ("path", "mode", "type", "sha"))
                 if (not isinstance(name, str) or not name or "/" in name or "\\x00" in name
                         or name in (".", "..") or name in entries
-                        or not isinstance(mode, str) or mode_types.get(mode) != kind or not _sha(oid)):
+                        or not isinstance(mode, str) or mode not in mode_types
+                        or mode_types[mode] != kind or not _sha(oid)):
                     raise ValueError("invalid Git tree entry")
                 entries[name] = {"mode": mode, "type": kind, "sha": oid}
             cache[sha] = entries
