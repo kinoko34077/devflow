@@ -224,6 +224,8 @@ def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChann
             workflow_path=channel.workflow_path, required_jobs=channel.required_jobs,
         )
         evidence = read_fixed_source_verification(reader, required)
+        if not isinstance(evidence, dict):
+            return result("HOLD", "RELEASE_NATIVE_EVIDENCE_UNPROVEN")
         tree = evidence.get("tree_sha")
         if (evidence.get("status") != "NATIVE_SOURCE_CANDIDATE"
                 or evidence.get("repository") != channel.repository
