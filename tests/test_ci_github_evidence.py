@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from tools.ci_github_evidence import (
     ExecutionInputs, ExecutionMeasurementError, FixedSourceRequirement, TrustedExecutionReceipt,
     TrustedLocalExecutionReceipt, assess_local_execution_verification,
-    measure_execution_input_files,
+    measure_execution_input_files, bind_execution_source_scope,
     read_execution_verification, read_fixed_source_verification,
     read_pr_verification, read_run_verification, read_run_artifact_observation,
     ArtifactProducer, read_retained_artifact_candidate,
@@ -368,9 +368,11 @@ class ExecutionEvidenceTests(unittest.TestCase):
 
     def read_scoped(self, *, required=None, receipt="default", source_blob="e" * 40,
                     target_blob="e" * 40, target_tree="f" * 40, truncated=False,
-                    paths=("src",), target_sha=BASE):
-        required = replace(self.inputs, tree_sha="f" * 40) if required is None else required
-        receipt = self.receipt if receipt == "default" else receipt
+                    paths=("src",), target_sha=BASE, policy_digest="4" * 64):
+        scoped_inputs = replace(self.inputs, policy_sha256=bind_execution_source_scope(
+            "4" * 64, ("src",)))
+        required = replace(scoped_inputs, tree_sha="f" * 40) if required is None else required
+        receipt = replace(self.receipt, inputs=scoped_inputs) if receipt == "default" else receipt
         commits = {
             MERGE: {"sha": MERGE, "tree": {"sha": TREE}},
             BASE: {"sha": BASE, "tree": {"sha": target_tree}},
@@ -390,6 +392,7 @@ class ExecutionEvidenceTests(unittest.TestCase):
             return read_execution_verification(
                 self.f.reader, REPO, "code-verification", required, receipt,
                 now=self.now, source_scope_paths=paths, target_checkout_sha=target_sha,
+                source_scope_policy_sha256=policy_digest,
             )
 
     def test_scoped_identity_reuses_only_closed_source_dimension(self):
@@ -405,21 +408,43 @@ class ExecutionEvidenceTests(unittest.TestCase):
                          ["decision"]["action"], "RUN")
 
     def test_scoped_identity_preserves_other_dimensions_and_native_result(self):
-        for field in ("recipe_sha256", "environment_sha256",
-                      "dependencies_sha256", "policy_sha256"):
+        scoped = replace(self.inputs, policy_sha256=bind_execution_source_scope(
+            "4" * 64, ("src",)))
+        for field in ("recipe_sha256", "environment_sha256", "dependencies_sha256"):
             with self.subTest(field=field):
-                required = replace(self.inputs, tree_sha="f" * 40, **{field: "9" * 64})
+                required = replace(scoped, tree_sha="f" * 40, **{field: "9" * 64})
                 self.assertEqual(self.read_scoped(required=required)["decision"]["action"], "RUN")
-        self.assertEqual(self.read_scoped(receipt=replace(self.receipt, valid_until=self.now))
+        self.assertEqual(self.read_scoped(receipt=self.receipt)["decision"]["action"], "RUN")
+        self.assertEqual(self.read_scoped(receipt=replace(self.receipt, inputs=scoped, valid_until=self.now))
                          ["decision"]["action"], "RUN")
         self.f.jobs["jobs"][0]["conclusion"] = "failure"
         self.assertEqual(self.read_scoped()["decision"]["action"], "RUN")
+
+    def test_scope_policy_binding_uses_canonical_paths(self):
+        digest = "4" * 64
+        self.assertEqual(bind_execution_source_scope(digest, ("src",)),
+                         bind_execution_source_scope(digest, ("src/child", "src", "src")))
+        self.assertNotEqual(bind_execution_source_scope(digest, ("src",)),
+                            bind_execution_source_scope(digest, ("src/child",)))
+        self.assertEqual(self.read_scoped(paths=("src/child", "src"))["decision"]["action"],
+                         "REUSE_CANDIDATE")
+        for status_pair in (("UNKNOWN", "OBSERVED"), ("OBSERVED", "UNKNOWN")):
+            with self.subTest(status_pair=status_pair), patch(
+                    "tools.ci_github_evidence.read_scoped_tree_identity",
+                    side_effect=[{"status": status_pair[0], "tree_sha": TREE,
+                                  "scope_sha256": "1"*64},
+                                 {"status": status_pair[1], "tree_sha": "f"*40,
+                                  "scope_sha256": "1"*64}]):
+                self.assertEqual(self.read_scoped()["reason"], "EXECUTION_SOURCE_SCOPE_UNPROVEN")
 
     def test_scoped_identity_fails_closed_on_unknown_or_unbound_evidence(self):
         for changes, reason in (
             ({"paths": ()}, "EXECUTION_SOURCE_SCOPE_INVALID"),
             ({"target_sha": None}, "EXECUTION_SOURCE_SCOPE_INVALID"),
-            ({"paths": ("../src",)}, "EXECUTION_SOURCE_SCOPE_UNPROVEN"),
+            ({"paths": ("../src",)}, "EXECUTION_SOURCE_SCOPE_INVALID"),
+            ({"paths": ("src/child",)}, "EXECUTION_SOURCE_SCOPE_POLICY_MISMATCH"),
+            ({"policy_digest": "9" * 64}, "EXECUTION_SOURCE_SCOPE_POLICY_MISMATCH"),
+            ({"policy_digest": None}, "EXECUTION_SOURCE_SCOPE_INVALID"),
             ({"truncated": True}, "EXECUTION_SOURCE_SCOPE_UNPROVEN"),
             ({"target_tree": "a" * 40}, "EXECUTION_TARGET_TREE_MISMATCH"),
             ({"receipt": replace(self.receipt, inputs=replace(self.inputs, tree_sha="a" * 40))},
