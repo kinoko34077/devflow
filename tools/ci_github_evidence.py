@@ -53,7 +53,8 @@ def _digest(value: object) -> str:
                                      separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def read_pr_verification(reader: GitHubReader, repository: str, number: int) -> dict:
+def read_pr_verification(reader: GitHubReader, repository: str, number: int,
+                         *, include_source_identity: bool = False) -> dict:
     """Recheck current metadata cheaply; read the candidate tree separately."""
     repository = normalize_repository(repository)
     try:
@@ -95,6 +96,11 @@ def read_pr_verification(reader: GitHubReader, repository: str, number: int) -> 
         "tested_tree": None,
         "requires_source_revalidation": True,
     }
+    if include_source_identity:
+        result["source_identity"] = {
+            "head_ref": head.get("ref"), "head_repository_id": _object(head.get("repo")).get("id"),
+            "base_ref": base.get("ref"), "base_repository_id": base_repo.get("id"),
+        }
     merged = pr.get("merged")
     state = pr.get("state")
     candidate_sha = pr.get("merge_commit_sha")
@@ -171,7 +177,8 @@ def _native_decision(repository: str, guarantee: str, identity: dict, outcome: s
     ))
 
 
-def read_run_verification(reader: GitHubReader, repository: str, run_id: int) -> dict:
+def read_run_verification(reader: GitHubReader, repository: str, run_id: int,
+                          *, include_steps: bool = False) -> dict:
     """Observe one run and its current job attempts without claiming code equivalence."""
     repository = normalize_repository(repository)
     try:
@@ -181,11 +188,11 @@ def read_run_verification(reader: GitHubReader, repository: str, run_id: int) ->
     identity = _run_identity(run, repository, run_id)
     if identity is None:
         return _read_failure("RUN_IDENTITY_UNPROVEN")
-    return _read_run_jobs(reader, repository, run_id, run, identity)
+    return _read_run_jobs(reader, repository, run_id, run, identity, include_steps=include_steps)
 
 
 def _read_run_jobs(reader: GitHubReader, repository: str, run_id: int,
-                   run: dict, identity: dict) -> dict:
+                   run: dict, identity: dict, *, include_steps: bool = False) -> dict:
     """Use a validated native run observation; re-read the exact run after jobs."""
     source = f"https://github.com/{repository}/actions/runs/{run_id}"
     result = {
@@ -258,9 +265,274 @@ def _read_run_jobs(reader: GitHubReader, repository: str, run_id: int,
                 _outcome(job), job_source, now,
             ),
         })
+        if include_steps:
+            rows[-1]["steps"] = job.get("steps")
     result["jobs"] = rows
+    if include_steps:
+        result["pull_requests"] = run.get("pull_requests")
     result["job_coverage"] = "COMPLETE_PAGE"
     return result
+
+
+
+def read_run_artifact_observation(
+    reader: GitHubReader, repository: str, run_id: int, name: str, *, now: datetime,
+    include_steps: bool = False,
+) -> dict:
+    """Observe one current native artifact without inferring tested bytes or job provenance.
+
+    Artifact metadata identifies a run, not the creating job/attempt or checkout.
+    A protected consumer must independently bind those, authenticate the reviewed
+    producer recipe, verify the downloaded bytes and current target inputs, and
+    enforce its existing publication gate. This is not a reuse/skip receipt.
+    """
+    def unknown(reason: str) -> dict:
+        return {
+            "status": "UNKNOWN", "reason": reason, "artifact": None,
+            "tested_tree": None, "can_skip_verification": False,
+            "can_authorize_publication": False, "requires_source_revalidation": True,
+        }
+
+    if (not _id(run_id) or not _text(name) or not isinstance(now, datetime)
+            or now.utcoffset() is None):
+        return unknown("ARTIFACT_LOOKUP_IDENTITY_INVALID")
+    repository = normalize_repository(repository)
+    native = read_run_verification(reader, repository, run_id, include_steps=include_steps)
+    if native.get("status") != "OBSERVED" or native.get("job_coverage") != "COMPLETE_PAGE":
+        return unknown("ARTIFACT_RUN_EVIDENCE_UNKNOWN")
+    run = native["run"]
+    if _outcome(run) != "success":
+        return unknown("ARTIFACT_RUN_NOT_SUCCESSFUL")
+    if (not _id(run["repository_id"]) or not _id(run["head_repository_id"])
+            or not _text(run["head_branch"])):
+        return unknown("ARTIFACT_RUN_IDENTITY_UNKNOWN")
+    try:
+        packet = reader.get_action_run_artifacts(repository, run_id, name)
+        current = reader.get_action_run(repository, run_id)
+    except DevflowMCPError:
+        return unknown("ARTIFACT_READ_UNAVAILABLE")
+    if (_run_identity(current, repository, run_id) != run
+            or (include_steps and current.get("pull_requests") != native.get("pull_requests"))):
+        return unknown("ARTIFACT_RUN_CHANGED_DURING_READ")
+    records = packet.get("artifacts")
+    count = packet.get("total_count")
+    if type(count) is not int or count != 1 or not isinstance(records, list) or len(records) != 1:
+        return unknown("ARTIFACT_NOT_UNIQUE_OR_UNAVAILABLE")
+    artifact = _object(records[0])
+    owner = _object(artifact.get("workflow_run"))
+    if (not _id(artifact.get("id")) or artifact.get("name") != name
+            or not _id(artifact.get("size_in_bytes"))
+            or any(not _id(owner.get(key)) for key in ("id", "repository_id", "head_repository_id"))
+            or (owner["id"], owner["repository_id"], owner["head_repository_id"],
+                owner.get("head_branch"), owner.get("head_sha")) != (
+                run_id, run["repository_id"], run["head_repository_id"],
+                run["head_branch"], run["head_sha"])):
+        return unknown("ARTIFACT_NATIVE_IDENTITY_MISMATCH")
+    digest = artifact.get("digest")
+    if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
+        return unknown("ARTIFACT_DIGEST_UNAVAILABLE")
+    expiry = artifact.get("expires_at")
+    try:
+        expires = datetime.fromisoformat(expiry.replace("Z", "+00:00")) if isinstance(expiry, str) else None
+    except ValueError:
+        expires = None
+    if (artifact.get("expired") is not False or expires is None
+            or expires.utcoffset() is None or expires <= now):
+        return unknown("ARTIFACT_EXPIRED_OR_EXPIRY_UNKNOWN")
+    return {
+        "status": "OBSERVED", "reason": "NATIVE_ARTIFACT_METADATA_ONLY",
+        "repository": repository, "run": run,
+        "artifact": {
+            "id": artifact["id"], "name": name, "digest": digest,
+            "size_in_bytes": artifact["size_in_bytes"], "expires_at": expiry,
+            "created_at": artifact.get("created_at"),
+            "source_ref": f"https://github.com/{repository}/actions/runs/{run_id}/artifacts/{artifact['id']}",
+        },
+        "tested_tree": None, "can_skip_verification": False,
+        "can_authorize_publication": False, "requires_source_revalidation": True,
+    } | ({"jobs": native["jobs"], "pull_requests": native.get("pull_requests")} if include_steps else {})
+
+
+@dataclass(frozen=True)
+class ArtifactProducer:
+    """Approved producer recipe supplied by a protected caller, never PR JSON.
+
+    The policy owner verifies the recipe actually tests the saved site, uses
+    the explicit event checkout and has a single intended artifact producer.
+    A workflow blob hash by itself does not constitute that approval.
+    """
+    repository_id: int
+    branch: str
+    workflow_id: int
+    workflow_path: str
+    workflow_blob_sha: str
+    job_name: str
+    checkout_prefix: str
+    upload_prefix: str
+    artifact_name: str
+
+    def valid(self) -> bool:
+        return (_id(self.repository_id) and _id(self.workflow_id)
+                and _sha(self.workflow_blob_sha)
+                and all(_text(v) for v in (self.branch, self.workflow_path, self.job_name,
+                                           self.checkout_prefix, self.upload_prefix, self.artifact_name))
+                and self.checkout_prefix != self.upload_prefix)
+
+
+def parse_retained_artifact_request(packet: object) -> tuple[str, ArtifactProducer]:
+    """Parse caller-declared inputs for an advisory read, not policy admission."""
+    if type(packet) is not dict or set(packet) != {"target_sha", "producer"} or not _sha(packet["target_sha"]):
+        raise ValueError("INVALID_CI_ARTIFACT_REQUEST")
+    raw = packet["producer"]
+    if type(raw) is not dict or set(raw) != set(ArtifactProducer.__dataclass_fields__):
+        raise ValueError("INVALID_CI_ARTIFACT_REQUEST")
+    producer = ArtifactProducer(**raw)
+    if not producer.valid():
+        raise ValueError("INVALID_CI_ARTIFACT_REQUEST")
+    return packet["target_sha"], producer
+
+
+def _native_time(value: object) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return parsed if parsed is not None and parsed.utcoffset() is not None else None
+
+
+def read_retained_artifact_candidate(
+    reader: GitHubReader, repository: str, pr_number: int, target_sha: str,
+    run_id: int, producer: ArtifactProducer, *, now: datetime,
+) -> dict:
+    """Compare a saved artifact's source tree with an exact target candidate.
+
+    This reuses native evidence and the existing guarantee comparator; it
+    never grants a skip, merge or deployment. A protected consumer must
+    authenticate producer approval, preserve formal review/native gates,
+    verify the downloaded bytes against the returned digest, and revalidate
+    the current target before use. Open PRs are observation-only.
+    """
+    def unknown(reason: str) -> dict:
+        return {
+            "status": "UNKNOWN", "reason": reason, "artifact": None,
+            "decision": {"action": "HOLD", "reason": reason, "evidence_refs": ()},
+            "can_skip_verification": False, "can_authorize_publication": False,
+            "requires_source_revalidation": True,
+        }
+
+    if (not isinstance(producer, ArtifactProducer) or not _id(pr_number)
+            or not _id(run_id) or not _sha(target_sha)
+            or not producer.valid()
+            or not isinstance(now, datetime) or now.utcoffset() is None):
+        return unknown("ARTIFACT_PRODUCER_REQUIREMENT_INVALID")
+    repository = normalize_repository(repository)
+    pr = read_pr_verification(reader, repository, pr_number, include_source_identity=True)
+    candidate = _object(pr.get("candidate"))
+    if (pr.get("status") != "OBSERVED" or candidate.get("status") != "OBSERVED"
+            or candidate.get("sha") != target_sha or not _sha(candidate.get("tree_sha"))):
+        return unknown("ARTIFACT_TARGET_UNPROVEN")
+    if candidate["kind"] == "MERGED_COMMIT":
+        try:
+            if reader.get_branch_head(repository, producer.branch) != target_sha:
+                return unknown("ARTIFACT_TARGET_NOT_CURRENT")
+        except DevflowMCPError:
+            return unknown("ARTIFACT_TARGET_HEAD_UNAVAILABLE")
+
+    saved = read_run_artifact_observation(reader, repository, run_id,
+                                          producer.artifact_name, now=now, include_steps=True)
+    if saved.get("status") != "OBSERVED":
+        return unknown(saved.get("reason", "ARTIFACT_EVIDENCE_UNKNOWN"))
+    run = saved["run"]
+    if (run["event"], run["repository_id"], run["head_repository_id"],
+            run["head_sha"], run["workflow_id"], run["path"]) != (
+            "pull_request", producer.repository_id, producer.repository_id,
+            pr["head_sha"], producer.workflow_id, producer.workflow_path):
+        return unknown("ARTIFACT_PRODUCER_RUN_MISMATCH")
+    source = _object(pr.get("source_identity"))
+    if (source.get("head_ref") != run["head_branch"]
+            or source.get("base_ref") != producer.branch
+            or any(not _id(source.get(k)) or source[k] != producer.repository_id
+                   for k in ("head_repository_id", "base_repository_id"))):
+        return unknown("ARTIFACT_PR_SOURCE_IDENTITY_MISMATCH")
+    associations = saved.get("pull_requests")
+    if associations == [] and candidate["kind"] == "MERGED_COMMIT":
+        # GitHub can remove the run's PR association after merge. Do not
+        # re-run tests for that metadata change alone. The canonical merged
+        # PR, exact same-repository head/ref, historical base and checkout
+        # parents below still bind the retained output to the target tree.
+        # Unknown/malformed or contradictory associations never use this path.
+        historical_base = pr["base_sha"]
+        association_source = "MERGED_PR_SOURCE_IDENTITY"
+    else:
+        links = [x for x in associations if isinstance(x, dict) and x.get("number") == pr_number] if isinstance(associations, list) else []
+        if len(links) != 1:
+            return unknown("ARTIFACT_PR_ASSOCIATION_UNPROVEN")
+        head, base = _object(links[0].get("head")), _object(links[0].get("base"))
+        if (head.get("sha") != run["head_sha"] or base.get("ref") != producer.branch
+                or not _sha(base.get("sha"))
+                or any(not _id(_object(x.get("repo")).get("id"))
+                       or _object(x.get("repo")).get("id") != producer.repository_id for x in (head, base))):
+            return unknown("ARTIFACT_PR_ASSOCIATION_MISMATCH")
+        historical_base = base["sha"]
+        association_source = "RUN_PR_ASSOCIATION"
+    jobs = [job for job in saved["jobs"] if job["name"] == producer.job_name]
+    if (len(jobs) != 1 or jobs[0]["attempt"] != run["run_attempt"]
+            or _outcome(jobs[0]) != "success" or not isinstance(jobs[0].get("steps"), list)):
+        return unknown("ARTIFACT_PRODUCER_JOB_UNPROVEN")
+    job = jobs[0]
+    steps = [_object(step) for step in job["steps"]]
+    checkout = [step for step in steps if str(step.get("name", "")).startswith(producer.checkout_prefix)]
+    upload = [step for step in steps if str(step.get("name", "")).startswith(producer.upload_prefix)]
+    if (len(checkout) != 1 or len(upload) != 1
+            or any(_outcome(step) != "success" or not _id(step.get("number"))
+                   for step in (checkout[0], upload[0]))
+            or checkout[0]["number"] >= upload[0]["number"]):
+        return unknown("ARTIFACT_PRODUCER_STEPS_UNPROVEN")
+    checkout_sha = checkout[0]["name"][len(producer.checkout_prefix):]
+    if not _sha(checkout_sha) or upload[0]["name"] != producer.upload_prefix + checkout_sha:
+        return unknown("ARTIFACT_CHECKOUT_UPLOAD_MISMATCH")
+    artifact = saved["artifact"]
+    start, end, created = map(_native_time, (
+        upload[0].get("started_at"), upload[0].get("completed_at"), artifact["created_at"]))
+    if start is None or end is None or created is None or not start <= created <= end:
+        return unknown("ARTIFACT_UPLOAD_ATTEMPT_UNPROVEN")
+    try:
+        if candidate["kind"] == "SYNTHETIC_MERGE" and checkout_sha == target_sha:
+            tree = candidate["tree_sha"]
+            parents = [pr["base_sha"], pr["head_sha"]]
+        else:
+            commit = reader.get_git_commit(repository, checkout_sha)
+            tree = _object(commit.get("tree")).get("sha")
+            raw_parents = commit.get("parents")
+            parents = [_object(p).get("sha") for p in raw_parents] if isinstance(raw_parents, list) else []
+            if commit.get("sha") != checkout_sha:
+                return unknown("ARTIFACT_CHECKOUT_UNPROVEN")
+        if not _sha(tree) or parents != [historical_base, run["head_sha"]]:
+            return unknown("ARTIFACT_CHECKOUT_UNPROVEN")
+        workflow = reader.get_file(repository, producer.workflow_path, ref=checkout_sha)
+    except DevflowMCPError:
+        return unknown("ARTIFACT_CHECKOUT_OR_RECIPE_UNAVAILABLE")
+    if not workflow or not _sha(workflow.get("sha")):
+        return unknown("ARTIFACT_RECIPE_UNPROVEN")
+    # Compare just the saved-output guarantee, not a new execution environment.
+    guarantee = "retained-artifact:" + producer.artifact_name
+    required = Requirement(repository, guarantee, {
+        "tree_sha": candidate["tree_sha"], "workflow_blob_sha": producer.workflow_blob_sha})
+    observed = Requirement(repository, guarantee, {
+        "tree_sha": tree, "workflow_blob_sha": workflow["sha"]})
+    decision = assess_verification(required, (
+        Observation(observed, "success", artifact["source_ref"], _native_time(artifact["expires_at"])),
+    ), now=now)
+    return {
+        "status": "OBSERVED", "candidate_kind": candidate["kind"],
+        "pr_association_source": association_source,
+        "target_sha": target_sha, "target_tree": candidate["tree_sha"],
+        "checkout_sha": checkout_sha, "source_tree": tree,
+        "artifact": artifact, "job_source_ref": job["source_ref"],
+        "decision": asdict(decision),
+        "can_skip_verification": False, "can_authorize_publication": False,
+        "requires_source_revalidation": True,
+    }
 
 
 def read_native_ci_observation(

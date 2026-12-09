@@ -565,6 +565,16 @@ class GitHubReader:
             raise DevflowMCPError("Invalid Actions jobs response.")
         return result
 
+    def get_action_run_artifacts(self, repository: str, run_id: int, name: str) -> dict[str, Any]:
+        """One bounded name-filtered native artifact page; no download or trust grant."""
+        if type(run_id) is not int or run_id <= 0 or not isinstance(name, str) or not name.strip():
+            raise DevflowMCPError("Invalid Actions artifact lookup identity.")
+        query = urllib.parse.urlencode({"name": name, "per_page": MAX_GITHUB_REST_PER_PAGE})
+        result = self._read(self._repository_url(repository, f"actions/runs/{run_id}/artifacts?{query}"))
+        if not isinstance(result, dict):
+            raise DevflowMCPError("Invalid Actions artifact response.")
+        return result
+
     def repository_identity_unavailable(self, repository: str, repository_id: int) -> bool:
         """Observe name AND historical numeric identity as HTTP 404.
 
@@ -587,11 +597,15 @@ class GitHubReader:
             return False
         return True
 
-    def get_file(self, repository: str, path: str) -> dict[str, Any] | None:
+    def get_file(self, repository: str, path: str, *, ref: str | None = None) -> dict[str, Any] | None:
         if not isinstance(path, str) or not path.strip():
             raise DevflowMCPError("Repository file path is required.")
         encoded_path = urllib.parse.quote(path, safe="/")
         url = self._repository_url(repository, f"contents/{encoded_path}")
+        if ref is not None:
+            if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{40}", ref):
+                raise DevflowMCPError("Repository file ref must be an exact commit SHA.")
+            url += "?" + urllib.parse.urlencode({"ref": ref})
         result = self._read(url, allow_404=True)
         if result is None:
             return None

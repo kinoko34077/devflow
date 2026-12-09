@@ -6,12 +6,15 @@ claim, mutate GitHub state or treat incomplete data as an empty work inventory.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import sys
 from typing import Any
 
 from tools import agent_inbox
-from tools.ci_github_evidence import read_native_ci_observation
+from tools.ci_github_evidence import (
+    parse_retained_artifact_request, read_native_ci_observation, read_retained_artifact_candidate,
+)
 from tools.devflow_mcp_core import DevflowMCPError, default_service, normalize_repository
 from tools.devflow_read_errors import SAFE_READ_FAILURE_CODES, SAFE_ARGUMENT_FAILURE_CODES, failure_reason_code
 from tools.goal_plan_assessment import PlanAssessmentError, assess_plan, parse_plan_json
@@ -21,10 +24,10 @@ from devflow_mapped_read import BATCH_SCHEMA, read_mapped, read_mapped_batch
 OPERATIONS = (
     "portfolio", "human-portfolio", "bootstrap", "work-view", "scoped-task", "inbox", "workspace", "issue-goal-context",
     "assess-issue-plan", "assess-outcome-observation", "mapped-read",
-    "ci-pr-evidence", "ci-run-evidence",
+    "ci-pr-evidence", "ci-run-evidence", "ci-artifact-evidence",
 )
 MAX_INBOX_LIMIT = agent_inbox.MAX_INBOX_TASKS
-CI_OPERATIONS = frozenset({"ci-pr-evidence", "ci-run-evidence"})
+CI_OPERATIONS = frozenset({"ci-pr-evidence", "ci-run-evidence", "ci-artifact-evidence"})
 
 
 def _validate_ci_target(operation, repository, pr_number, run_id):
@@ -35,6 +38,10 @@ def _validate_ci_target(operation, repository, pr_number, run_id):
     if type(repository) is not str or not repository.strip():
         raise ValueError("INVALID_REPOSITORY")
     repo = normalize_repository(repository)
+    if operation == "ci-artifact-evidence":
+        if any(type(v) is not int or v < 1 for v in (pr_number, run_id)):
+            raise ValueError("INVALID_CI_TARGET")
+        return repo, pr_number
     target, other = (pr_number, run_id) if operation == "ci-pr-evidence" else (run_id, pr_number)
     if type(target) is not int or target < 1 or other is not None:
         raise ValueError("INVALID_CI_TARGET")
@@ -52,9 +59,12 @@ def read_operation(
     mapped_request: dict[str, Any] | None = None,
     allowed_repositories: list[str] | None = None,
     pr_number: int | None = None, run_id: int | None = None,
+    artifact_request: dict[str, Any] | None = None,
 ) -> Any:
     """Delegate directly to the accepted, read-only MCP core implementation."""
     ci_target = _validate_ci_target(operation, repository, pr_number, run_id)
+    if artifact_request is not None and operation != "ci-artifact-evidence":
+        raise ValueError("CI_OPTIONS_CONFLICT")
     if ci_target is not None:
         if (recipient != "codex" or limit != MAX_INBOX_LIMIT or offset != 0
                 or work_status is not None or issue_number is not None
@@ -62,6 +72,12 @@ def read_operation(
                 or include_recent_kaep is not False or include_published_supply is not False
                 or mapped_request is not None or allowed_repositories is not None):
             raise ValueError("CI_OPTIONS_CONFLICT")
+        if operation == "ci-artifact-evidence":
+            target_sha, producer = parse_retained_artifact_request(artifact_request)
+            return read_retained_artifact_candidate(
+                service.reader, ci_target[0], pr_number, target_sha, run_id,
+                producer, now=datetime.now(timezone.utc),
+            ) | {"producer_approval_verified": False, "can_authorize_execution": False}
         return read_native_ci_observation(
             service.reader, ci_target[0], pr_number=pr_number, run_id=run_id,
         )
@@ -160,15 +176,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Workspace only: observe published Control candidates, not Claim eligibility",
     )
     parser.add_argument("--issue-number", type=int, default=None)
-    parser.add_argument("--pr-number", type=int, default=None, help="ci-pr-evidence only.")
-    parser.add_argument("--run-id", type=int, default=None, help="ci-run-evidence only.")
+    parser.add_argument("--pr-number", type=int, default=None, help="ci-pr-evidence or ci-artifact-evidence.")
+    parser.add_argument("--run-id", type=int, default=None, help="ci-run-evidence or ci-artifact-evidence.")
     parser.add_argument("--plan-file", default=None, help="JSON file containing a declared plan (assess-issue-plan only).")
     parser.add_argument(
         "--outcome-file", default=None,
         help="JSON file containing a declared outcome observation (assess-outcome-observation only).",
     )
     parser.add_argument("--request-file", default=None,
-                        help="mapped-read only: UTF-8 JSON request file.")
+                        help="mapped-read or ci-artifact-evidence: UTF-8 JSON request file.")
     parser.add_argument("--allowed-repository", action="append", default=None,
                         help="mapped-read only: trusted caller's permitted repo (repeatable).")
     args = parser.parse_args(argv)
@@ -180,11 +196,19 @@ def main(argv: list[str] | None = None) -> int:
                     or args.work_status is not None or args.issue_number is not None
                     or args.plan_file is not None or args.outcome_file is not None
                     or args.include_recent_kaep or args.include_published_supply
-                    or args.request_file is not None or args.allowed_repository is not None):
+                    or args.allowed_repository is not None
+                    or (args.request_file is not None and args.operation != "ci-artifact-evidence")):
                 raise ValueError("CI_OPTIONS_CONFLICT")
+            artifact_request = None
+            if args.operation == "ci-artifact-evidence":
+                try:
+                    artifact_request = _read_request_file(args.request_file)
+                    parse_retained_artifact_request(artifact_request)
+                except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
+                    raise ValueError("INVALID_CI_ARTIFACT_REQUEST") from None
             result = read_operation(default_service(), operation=args.operation,
                                     repository=args.repository, pr_number=args.pr_number,
-                                    run_id=args.run_id)
+                                    run_id=args.run_id, artifact_request=artifact_request)
             print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
             return 0 if result["status"] == "OBSERVED" else 2
         if args.operation == "mapped-read":
@@ -197,14 +221,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.request_file is None or not args.allowed_repository:
                 raise ValueError("MAPPED_READ_REQUEST_OR_SCOPE_REQUIRED")
             try:
-                # Same bounded JSON-file convention as existing assessment reads.
-                with open(args.request_file, encoding="utf-8") as request_file:
-                    raw = request_file.read(100_001)
-                if len(raw) > 100_000:
-                    raise ValueError("MAPPED_READ_INVALID_REQUEST_FILE")
-                packet = json.loads(raw, object_pairs_hook=_unique_object)
-                if type(packet) is not dict:
-                    raise ValueError("MAPPED_READ_INVALID_REQUEST_FILE")
+                packet = _read_request_file(args.request_file)
             except (OSError, UnicodeError, ValueError, RecursionError):
                 raise ValueError("MAPPED_READ_INVALID_REQUEST_FILE") from None
             result = read_operation(default_service(), operation=args.operation,
@@ -289,6 +306,19 @@ def main(argv: list[str] | None = None) -> int:
         # Do not expose GitHub response bodies, headers, private Issues or tokens.
         print(json.dumps({"status": "BLOCKED", "reason_code": failure_reason_code(exc)}))
         return 2
+
+
+def _read_request_file(path: str | None) -> dict[str, Any]:
+    if path is None:
+        raise ValueError("INVALID_REQUEST_JSON")
+    with open(path, encoding="utf-8") as request_file:
+        raw = request_file.read(100_001)
+    if len(raw) > 100_000:
+        raise ValueError("INVALID_REQUEST_JSON")
+    packet = json.loads(raw, object_pairs_hook=_unique_object)
+    if type(packet) is not dict:
+        raise ValueError("INVALID_REQUEST_JSON")
+    return packet
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
