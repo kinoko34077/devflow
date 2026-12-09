@@ -1,8 +1,9 @@
 """Retain verified Pages artifact bytes without rebuilding or extracting the site.
 
 The protected caller owns producer approval, execution source, native gates
-and the publication decision. This module downloads only a specific native
-artifact, checks the archive bytes, and returns the unchanged inner tar.
+and the publication decision. Native actions/download-artifact v8 handles the
+credential and storage transport. This module checks the original ZIP bytes
+against native evidence and returns the unchanged inner tar.
 It never writes a GitHub object, uploads, deploys or grants a skip.
 """
 from __future__ import annotations
@@ -12,9 +13,6 @@ import hashlib
 import io
 import re
 import tarfile
-import urllib.error
-import urllib.parse
-import urllib.request
 import zipfile
 
 from tools.ci_github_evidence import (
@@ -22,7 +20,6 @@ from tools.ci_github_evidence import (
 )
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader, normalize_repository
 from tools.generated_artifact_contract import ArtifactRejected, read_regular_zip_member
-from tools.github_http_boundary import open_no_redirect, require_github_api_url
 
 
 def _archive_identity(artifact: dict, max_archive_bytes: int) -> tuple[int, str]:
@@ -34,66 +31,6 @@ def _archive_identity(artifact: dict, max_archive_bytes: int) -> tuple[int, str]
             or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None):
         raise ArtifactRejected("native archive identity or byte bound invalid")
     return size, digest
-
-
-def _storage_location(location: str) -> str:
-    # GitHub REST returns a short-lived signed Azure Actions results URL.
-    # Only this observed storage family is admitted; no caller-provided URL,
-    # no forwarded bearer, no subsequent redirect. Other storage is a safe
-    # unavailable candidate, never an authorization to relax the boundary.
-    if (not isinstance(location, str) or not location
-            or any(ord(c) <= 32 or ord(c) == 127 or c.isspace() for c in location)
-            or "\\" in location or "#" in location):
-        raise ArtifactRejected("artifact storage destination rejected")
-    try:
-        parts = urllib.parse.urlsplit(location)
-        if (parts.scheme != "https" or parts.username is not None
-                or parts.password is not None or parts.port not in (None, 443)
-                or not re.fullmatch(r"productionresults[a-z0-9]+\.blob\.core\.windows\.net",
-                                    parts.hostname or "")
-                or not parts.path.startswith("/") or not parts.query):
-            raise ValueError()
-    except ValueError:
-        raise ArtifactRejected("artifact storage destination rejected") from None
-    return location
-
-
-def download_retained_archive(repository: str, artifact: dict, *, token: str,
-                              max_archive_bytes: int) -> bytes:
-    """Read exact native artifact ZIP through the existing HTTP boundary."""
-    size, digest = _archive_identity(artifact, max_archive_bytes)
-    artifact_id = artifact.get("id")
-    if type(artifact_id) is not int or artifact_id <= 0 or not isinstance(token, str) or not token:
-        raise ArtifactRejected("native artifact read identity invalid")
-    repository = normalize_repository(repository)
-    url = require_github_api_url(f"https://api.github.com/repos/{repository}/actions/artifacts/{artifact_id}/zip")
-    try:
-        req = urllib.request.Request(url, headers={
-            "Authorization": "Bearer " + token,
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "devflow-retained-artifact",
-        })
-        try:
-            with open_no_redirect(req, timeout=30):
-                raise ArtifactRejected("native artifact redirect unavailable")
-        except urllib.error.HTTPError as exc:
-            with exc:
-                if exc.code != 302:
-                    raise ArtifactRejected("native artifact read unavailable") from None
-                location = _storage_location(exc.headers.get("Location", ""))
-        # Deliberately use a new request with no authorization header.
-        storage_req = urllib.request.Request(location, headers={"Accept": "application/octet-stream"})
-        with open_no_redirect(storage_req, timeout=60) as response:
-            if response.status != 200:
-                raise ArtifactRejected("artifact storage read unavailable")
-            raw = response.read(size + 1)
-    except (OSError, ValueError, urllib.error.URLError, RuntimeError) as exc:
-        # Never leak a signed URL, credential, response body or redirect exception.
-        raise ArtifactRejected("retained artifact read failed") from None
-    if len(raw) != size or "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
-        raise ArtifactRejected("native archive byte identity mismatch")
-    return raw
 
 
 def read_verified_pages_tar(raw: bytes, artifact: dict, *, max_archive_bytes: int,
@@ -158,35 +95,6 @@ def read_verified_pages_tar(raw: bytes, artifact: dict, *, max_archive_bytes: in
     return payload
 
 
-def prepare_retained_pages(
-    reader: GitHubReader, repository: str, pr_number: int, target_sha: str,
-    run_id: int, producer: ArtifactProducer, *, token: str,
-    max_archive_bytes: int, max_tar_bytes: int, required_files: tuple[str, ...] = (),
-) -> tuple[dict, bytes]:
-    """Prepare unchanged bytes for a trusted caller; never a publication grant.
-
-    Only a merged target that remains current may stage a candidate. The
-    caller must authenticate the producer and enforce its native/publication
-    gates independently, including a target check at actual use.
-    """
-    def observe():
-        return read_retained_artifact_candidate(
-            reader, repository, pr_number, target_sha, run_id, producer,
-            now=datetime.now(timezone.utc),
-        )
-    before = observe()
-    if (before.get("status") != "OBSERVED" or before.get("candidate_kind") != "MERGED_COMMIT"
-            or before.get("decision", {}).get("action") != "REUSE_CANDIDATE"):
-        raise ArtifactRejected("current merged artifact candidate unavailable")
-    artifact = before["artifact"]
-    raw = download_retained_archive(repository, artifact, token=token, max_archive_bytes=max_archive_bytes)
-    payload = read_verified_pages_tar(raw, artifact, max_archive_bytes=max_archive_bytes,
-                                      max_tar_bytes=max_tar_bytes, required_files=required_files)
-    if observe() != before:
-        raise ArtifactRejected("artifact candidate changed during transfer")
-    return before, payload
-
-
 def discover_retained_pages_source(reader: GitHubReader, repository: str, target_sha: str,
                                    producer: ArtifactProducer) -> tuple[int, int]:
     """Find the native merged PR and its newest exact-head producer run.
@@ -249,18 +157,49 @@ def discover_retained_pages_source(reader: GitHubReader, repository: str, target
     return number, latest["id"]
 
 
-def prepare_retained_pages_for_target(
+def observe_retained_pages_for_target(
     reader: GitHubReader, repository: str, target_sha: str, producer: ArtifactProducer,
-    *, token: str, max_archive_bytes: int, max_tar_bytes: int, required_files: tuple[str, ...] = (),
-) -> tuple[dict, bytes]:
-    """Compose native source discovery with the existing transfer candidate."""
+) -> dict:
+    """Select the exact native artifact ID for a protected native download step.
+
+    The caller must independently admit the producer and runtime source.
+    An official action may download this one ID with skip-decompress=true,
+    digest-mismatch=error, and the same repository/run ID into a fresh
+    isolated directory. This function grants no publication or skip.
+    """
     number, run_id = discover_retained_pages_source(reader, repository, target_sha, producer)
-    result, payload = prepare_retained_pages(
+    result = read_retained_artifact_candidate(
         reader, repository, number, target_sha, run_id, producer,
-        token=token, max_archive_bytes=max_archive_bytes, max_tar_bytes=max_tar_bytes,
-        required_files=required_files,
+        now=datetime.now(timezone.utc),
     )
-    # A newer producer run may have arrived while bytes were being fetched.
+    if (result.get("status") != "OBSERVED" or result.get("candidate_kind") != "MERGED_COMMIT"
+            or result.get("decision", {}).get("action") != "REUSE_CANDIDATE"):
+        raise ArtifactRejected("current merged artifact candidate unavailable")
     if discover_retained_pages_source(reader, repository, target_sha, producer) != (number, run_id):
-        raise ArtifactRejected("producer source changed during transfer")
-    return result, payload
+        raise ArtifactRejected("producer source changed during observation")
+    return {"pr_number": number, "run_id": run_id, "candidate": result}
+
+
+def validate_retained_pages_for_target(
+    reader: GitHubReader, repository: str, target_sha: str, producer: ArtifactProducer,
+    observation: dict, raw: bytes, *, max_archive_bytes: int, max_tar_bytes: int,
+    required_files: tuple[str, ...] = (),
+) -> tuple[dict, bytes]:
+    """Verify native-downloaded ZIP, then reobserve the exact current source.
+
+    No custom token or redirect handling. The original native size/digest
+    are checked even when the downloader reports success. A changed PR,
+    target, run/attempt, artifact or expiry is not reusable.
+    """
+    if (type(observation) is not dict
+            or type(observation.get("candidate")) is not dict
+            or observation["candidate"].get("status") != "OBSERVED"
+            or observation["candidate"].get("candidate_kind") != "MERGED_COMMIT"
+            or observation["candidate"].get("decision", {}).get("action") != "REUSE_CANDIDATE"):
+        raise ArtifactRejected("retained artifact observation unavailable")
+    artifact = observation["candidate"].get("artifact")
+    payload = read_verified_pages_tar(raw, artifact, max_archive_bytes=max_archive_bytes,
+                                      max_tar_bytes=max_tar_bytes, required_files=required_files)
+    if observe_retained_pages_for_target(reader, repository, target_sha, producer) != observation:
+        raise ArtifactRejected("artifact candidate changed during transfer")
+    return observation, payload

@@ -3,14 +3,12 @@ import hashlib
 import io
 import tarfile
 import unittest
-import urllib.error
 import zipfile
 from unittest.mock import Mock, patch
 
 from tools.ci_retained_artifact import (
-    ArtifactRejected, download_retained_archive, prepare_retained_pages,
-    read_verified_pages_tar, discover_retained_pages_source,
-    prepare_retained_pages_for_target,
+    ArtifactRejected, read_verified_pages_tar, discover_retained_pages_source,
+    observe_retained_pages_for_target, validate_retained_pages_for_target,
 )
 from tools.ci_github_evidence import ArtifactProducer
 
@@ -43,10 +41,6 @@ def zip_bytes(payload, name="artifact.tar", extra=False, special=False):
 
 def native(raw):
     return {"id": 51, "size_in_bytes": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
-
-
-class Response(io.BytesIO):
-    status = 200
 
 
 class RetainedPagesTests(unittest.TestCase):
@@ -95,59 +89,42 @@ class RetainedPagesTests(unittest.TestCase):
         with self.assertRaises(ArtifactRejected):
             self.read(zip_bytes(self.tar + self.tar))
 
-    def test_download_is_one_native_read_then_unsigned_storage_request(self):
-        def transport(req, *, timeout):
-            if req.full_url.startswith("https://api.github.com/"):
-                self.assertEqual(req.get_header("Authorization"), "Bearer fixture-token")
-                self.assertTrue(req.full_url.endswith("/actions/artifacts/51/zip"))
-                raise urllib.error.HTTPError(req.full_url, 302, "redirect", {
-                    "Location": "https://productionresultssa14.blob.core.windows.net/example?sig=fixture"
-                }, None)
-            self.assertIsNone(req.get_header("Authorization"))
-            self.assertEqual(req.full_url, "https://productionresultssa14.blob.core.windows.net/example?sig=fixture")
-            return Response(self.raw)
-        with patch("tools.ci_retained_artifact.open_no_redirect", side_effect=transport) as call:
-            self.assertEqual(download_retained_archive("kinoko34077/demo", self.artifact,
-                             token="fixture-token", max_archive_bytes=100000), self.raw)
-            self.assertEqual(call.call_count, 2)
-
-    def test_download_rejects_wrong_storage_without_second_request(self):
-        for location in ("http://productionresultssa14.blob.core.windows.net/a?x=1",
-                         "https://productionresultssa14.blob.core.windows.net.evil.example/a?x=1",
-                         "https://user@productionresultssa14.blob.core.windows.net/a?x=1",
-                         "https://productionresultssa14.blob.core.windows.net/a"):
-            error = urllib.error.HTTPError("https://api.github.com/test", 302, "redirect",
-                                           {"Location": location}, None)
-            with self.subTest(location=location), patch(
-                    "tools.ci_retained_artifact.open_no_redirect", side_effect=error) as call:
+    def test_validate_native_archive_and_reobserve(self):
+        candidate = {"status": "OBSERVED", "candidate_kind": "MERGED_COMMIT",
+                     "decision": {"action": "REUSE_CANDIDATE"}, "artifact": self.artifact,
+                     "can_skip_verification": False, "can_authorize_publication": False}
+        observation = {"pr_number": 7, "run_id": 42, "candidate": candidate}
+        kwargs = dict(max_archive_bytes=100000, max_tar_bytes=100000)
+        args = (None, "kinoko34077/demo", "1"*40, None, observation, self.raw)
+        with patch("tools.ci_retained_artifact.observe_retained_pages_for_target",
+                   return_value=observation) as observe:
+            self.assertEqual(validate_retained_pages_for_target(*args, **kwargs),
+                             (observation, self.tar))
+            observe.assert_called_once()
+        for bad in (dict(observation, run_id=43),
+                    dict(observation, candidate=dict(candidate, artifact=dict(self.artifact, id=52)))):
+            with patch("tools.ci_retained_artifact.observe_retained_pages_for_target", return_value=bad):
                 with self.assertRaises(ArtifactRejected):
-                    download_retained_archive("kinoko34077/demo", self.artifact,
-                                              token="fixture-token", max_archive_bytes=100000)
-                self.assertEqual(call.call_count, 1)
+                    validate_retained_pages_for_target(*args, **kwargs)
+        with patch("tools.ci_retained_artifact.observe_retained_pages_for_target") as observe:
+            with self.assertRaises(ArtifactRejected):
+                validate_retained_pages_for_target(*args[:-1], self.raw + b"x", **kwargs)
+            observe.assert_not_called()
 
-    def test_stage_requires_merged_current_candidate_and_recheck(self):
+    def test_observation_requires_merged_reuse_candidate(self):
         result = {"status": "OBSERVED", "candidate_kind": "MERGED_COMMIT",
-                  "decision": {"action": "REUSE_CANDIDATE"}, "artifact": self.artifact,
-                  "can_skip_verification": False, "can_authorize_publication": False}
-        kwargs = dict(token="fixture-token", max_archive_bytes=100000, max_tar_bytes=100000)
-        args = (None, "kinoko34077/demo", 7, "1"*40, 42, None)
-        with patch("tools.ci_retained_artifact.read_retained_artifact_candidate",
-                   side_effect=[result, result]), patch(
-                       "tools.ci_retained_artifact.download_retained_archive", return_value=self.raw) as download:
-            self.assertEqual(prepare_retained_pages(*args, **kwargs), (result, self.tar))
-            download.assert_called_once()
+                  "decision": {"action": "REUSE_CANDIDATE"}, "artifact": self.artifact}
+        args = (None, "kinoko34077/demo", "1"*40, None)
+        with patch("tools.ci_retained_artifact.discover_retained_pages_source", return_value=(7, 42)), patch(
+                "tools.ci_retained_artifact.read_retained_artifact_candidate", return_value=result):
+            self.assertEqual(observe_retained_pages_for_target(*args),
+                             {"pr_number": 7, "run_id": 42, "candidate": result})
         for bad in (dict(result, candidate_kind="SYNTHETIC_MERGE"),
                     dict(result, decision={"action": "RUN"})):
-            with patch("tools.ci_retained_artifact.read_retained_artifact_candidate", return_value=bad), patch(
-                    "tools.ci_retained_artifact.download_retained_archive") as download:
+            with patch("tools.ci_retained_artifact.discover_retained_pages_source", return_value=(7, 42)), patch(
+                    "tools.ci_retained_artifact.read_retained_artifact_candidate", return_value=bad):
                 with self.assertRaises(ArtifactRejected):
-                    prepare_retained_pages(*args, **kwargs)
-                download.assert_not_called()
-        with patch("tools.ci_retained_artifact.read_retained_artifact_candidate",
-                   side_effect=[result, {"status": "UNKNOWN"}]), patch(
-                       "tools.ci_retained_artifact.download_retained_archive", return_value=self.raw):
-            with self.assertRaises(ArtifactRejected):
-                prepare_retained_pages(*args, **kwargs)
+                    observe_retained_pages_for_target(*args)
 
 
 class NativeSourceDiscoveryTests(unittest.TestCase):
@@ -199,14 +176,14 @@ class NativeSourceDiscoveryTests(unittest.TestCase):
         with self.assertRaises(ArtifactRejected):
             self.discover([self.run])
 
-    def test_new_run_during_transfer_refuses_candidate(self):
+    def test_new_run_during_observation_refuses_candidate(self):
+        candidate = {"status": "OBSERVED", "candidate_kind": "MERGED_COMMIT",
+                     "decision": {"action": "REUSE_CANDIDATE"}}
         with patch("tools.ci_retained_artifact.discover_retained_pages_source",
                    side_effect=[(7, 42), (7, 43)]), patch(
-                       "tools.ci_retained_artifact.prepare_retained_pages", return_value=({}, b"tar")):
+                       "tools.ci_retained_artifact.read_retained_artifact_candidate", return_value=candidate):
             with self.assertRaises(ArtifactRejected):
-                prepare_retained_pages_for_target(
-                    self.reader, self.repo, self.target, self.producer,
-                    token="fixture-token", max_archive_bytes=100000, max_tar_bytes=100000)
+                observe_retained_pages_for_target(self.reader, self.repo, self.target, self.producer)
 
 
 if __name__ == "__main__":
