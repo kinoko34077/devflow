@@ -91,6 +91,9 @@ class ScopedTreeTests(unittest.TestCase):
         self.reader.get_git_tree.side_effect = lambda repo, sha: {
             "sha": sha, "truncated": False, "tree": [entry("x", CODE, "unknown", None)]}
         self.assertEqual(self.observe(OLD, "missing")["status"], "UNKNOWN")
+        self.reader.get_git_tree.side_effect = lambda repo, sha: {
+            "sha": sha, "truncated": False, "tree": [entry("x" + chr(0), CODE)]}
+        self.assertEqual(self.observe(OLD, "missing")["status"], "UNKNOWN")
         self.reader.get_git_tree.side_effect = DevflowMCPError("not available")
         self.assertEqual(self.observe(OLD, "code")["status"], "UNKNOWN")
 
