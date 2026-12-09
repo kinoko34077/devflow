@@ -537,6 +537,34 @@ class GitHubReader:
             raise DevflowMCPError("Git tree identity unavailable.")
         return result
 
+    def get_latest_release(self, repository: str) -> dict[str, Any] | None:
+        """Read the native latest published release; never select a tag locally."""
+        result = self._read(self._repository_url(repository, "releases/latest"), allow_404=True)
+        if result is not None and not isinstance(result, dict):
+            raise DevflowMCPError("GitHub latest release unavailable.")
+        return result
+
+    def get_release_tag_commit(self, repository: str, tag: str) -> str:
+        """Resolve an exact native tag, including one annotated tag object."""
+        if (not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", tag)
+                or ".." in tag or tag.endswith(".") or tag.endswith(".lock")):
+            raise DevflowMCPError("Invalid release tag.")
+        ref = "refs/tags/" + tag
+        result = self._read(self._repository_url(repository, "git/ref/tags/" + urllib.parse.quote(tag, safe="")))
+        obj = result.get("object") if isinstance(result, dict) and result.get("ref") == ref else None
+        if not isinstance(obj, dict) or not isinstance(obj.get("sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", obj["sha"]):
+            raise DevflowMCPError("Release tag identity unavailable.")
+        if obj.get("type") == "tag":
+            annotated = self._read(self._repository_url(repository, "git/tags/" + obj["sha"]))
+            if (not isinstance(annotated, dict) or annotated.get("sha") != obj["sha"]
+                    or annotated.get("tag") != tag):
+                raise DevflowMCPError("Annotated release tag identity unavailable.")
+            obj = annotated.get("object")
+        if (not isinstance(obj, dict) or obj.get("type") != "commit"
+                or not isinstance(obj.get("sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", obj["sha"])):
+            raise DevflowMCPError("Release tag commit unavailable.")
+        return obj["sha"]
+
     def get_action_run(self, repository: str, run_id: int) -> dict[str, Any]:
         if type(run_id) is not int or run_id <= 0:
             raise DevflowMCPError("Invalid Actions run ID.")
