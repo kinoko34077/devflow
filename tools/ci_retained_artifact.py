@@ -17,8 +17,10 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from tools.ci_github_evidence import ArtifactProducer, read_retained_artifact_candidate
-from tools.devflow_mcp_core import GitHubReader, normalize_repository
+from tools.ci_github_evidence import (
+    ArtifactProducer, read_pr_verification, read_retained_artifact_candidate,
+)
+from tools.devflow_mcp_core import DevflowMCPError, GitHubReader, normalize_repository
 from tools.generated_artifact_contract import ArtifactRejected, read_regular_zip_member
 from tools.github_http_boundary import open_no_redirect, require_github_api_url
 
@@ -183,3 +185,82 @@ def prepare_retained_pages(
     if observe() != before:
         raise ArtifactRejected("artifact candidate changed during transfer")
     return before, payload
+
+
+def discover_retained_pages_source(reader: GitHubReader, repository: str, target_sha: str,
+                                   producer: ArtifactProducer) -> tuple[int, int]:
+    """Find the native merged PR and its newest exact-head producer run.
+
+    Only a complete bounded lookup is usable. Never search older successes
+    to override a newer failed or active run. The existing candidate checker
+    subsequently authenticates native run/job/checkout/target observations.
+    """
+    if not isinstance(producer, ArtifactProducer) or not producer.valid():
+        raise ArtifactRejected("retained producer requirement invalid")
+    repository = normalize_repository(repository)
+    try:
+        links = reader.get_commit_pull_requests(repository, target_sha)
+        matching = [p for p in links if p.get("state") == "closed"
+                    and p.get("merge_commit_sha") == target_sha]
+        if len(matching) != 1:
+            raise ArtifactRejected("merged PR source not unique")
+        number = matching[0].get("number")
+        if type(number) is not int or number < 1:
+            raise ArtifactRejected("merged PR source invalid")
+        pr = read_pr_verification(reader, repository, number, include_source_identity=True)
+        candidate = pr.get("candidate", {})
+        source = pr.get("source_identity", {})
+        head_ref = source.get("head_ref")
+        if (pr.get("status") != "OBSERVED" or candidate.get("kind") != "MERGED_COMMIT"
+                or candidate.get("sha") != target_sha or source.get("base_ref") != producer.branch
+                or any(type(source.get(k)) is not int or source[k] != producer.repository_id
+                       for k in ("head_repository_id", "base_repository_id"))
+                or not isinstance(head_ref, str) or not head_ref
+                or reader.get_branch_head(repository, producer.branch) != target_sha):
+            raise ArtifactRejected("current merged PR source unavailable")
+        packet = reader.get_fixed_pr_workflow_runs(
+            repository, producer.workflow_id, pr["head_sha"], head_ref)
+    except DevflowMCPError:
+        raise ArtifactRejected("retained source lookup unavailable") from None
+    records, count = packet.get("workflow_runs"), packet.get("total_count")
+    if (type(count) is not int or count < 1 or not isinstance(records, list)
+            or count != len(records)):
+        raise ArtifactRejected("producer run coverage unavailable")
+    ids, numbers = set(), set()
+    for run in records:
+        if not isinstance(run, dict):
+            raise ArtifactRejected("producer run identity invalid")
+        run_id, run_number = run.get("id"), run.get("run_number")
+        if (type(run_id) is not int or run_id < 1 or run_id in ids
+                or type(run_number) is not int or run_number < 1 or run_number in numbers
+                or run.get("event") != "pull_request" or run.get("head_sha") != pr["head_sha"]
+                or run.get("head_branch") != head_ref or run.get("workflow_id") != producer.workflow_id
+                or run.get("path") != producer.workflow_path
+                or any(not isinstance(run.get(key), dict)
+                       or type(run[key].get("id")) is not int
+                       or run[key]["id"] != producer.repository_id
+                       for key in ("repository", "head_repository"))):
+            raise ArtifactRejected("producer run identity invalid")
+        ids.add(run_id)
+        numbers.add(run_number)
+    latest = max(records, key=lambda run: run["run_number"])
+    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        raise ArtifactRejected("latest producer run not successful")
+    return number, latest["id"]
+
+
+def prepare_retained_pages_for_target(
+    reader: GitHubReader, repository: str, target_sha: str, producer: ArtifactProducer,
+    *, token: str, max_archive_bytes: int, max_tar_bytes: int, required_files: tuple[str, ...] = (),
+) -> tuple[dict, bytes]:
+    """Compose native source discovery with the existing transfer candidate."""
+    number, run_id = discover_retained_pages_source(reader, repository, target_sha, producer)
+    result, payload = prepare_retained_pages(
+        reader, repository, number, target_sha, run_id, producer,
+        token=token, max_archive_bytes=max_archive_bytes, max_tar_bytes=max_tar_bytes,
+        required_files=required_files,
+    )
+    # A newer producer run may have arrived while bytes were being fetched.
+    if discover_retained_pages_source(reader, repository, target_sha, producer) != (number, run_id):
+        raise ArtifactRejected("producer source changed during transfer")
+    return result, payload

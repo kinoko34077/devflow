@@ -5,12 +5,14 @@ import tarfile
 import unittest
 import urllib.error
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.ci_retained_artifact import (
     ArtifactRejected, download_retained_archive, prepare_retained_pages,
-    read_verified_pages_tar,
+    read_verified_pages_tar, discover_retained_pages_source,
+    prepare_retained_pages_for_target,
 )
+from tools.ci_github_evidence import ArtifactProducer
 
 
 def tar_bytes(entries):
@@ -146,6 +148,65 @@ class RetainedPagesTests(unittest.TestCase):
                        "tools.ci_retained_artifact.download_retained_archive", return_value=self.raw):
             with self.assertRaises(ArtifactRejected):
                 prepare_retained_pages(*args, **kwargs)
+
+
+class NativeSourceDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = "kinoko34077/demo"
+        self.target, self.head = "1"*40, "2"*40
+        self.producer = ArtifactProducer(100, "main", 13, ".github/workflows/pages.yml",
+                                         "3"*40, "verify", "checkout ", "upload ", "github-pages")
+        self.reader = Mock()
+        self.reader.get_commit_pull_requests.return_value = [
+            {"number": 7, "state": "closed", "merge_commit_sha": self.target},
+            {"number": 8, "state": "open", "merge_commit_sha": self.target},
+        ]
+        self.reader.get_branch_head.return_value = self.target
+        self.pr = {"status": "OBSERVED", "head_sha": self.head,
+                   "candidate": {"kind": "MERGED_COMMIT", "sha": self.target},
+                   "source_identity": {"base_ref": "main", "head_ref": "feature",
+                                       "head_repository_id": 100, "base_repository_id": 100}}
+        self.run = {"id": 42, "run_number": 12, "event": "pull_request", "head_sha": self.head,
+                    "head_branch": "feature", "workflow_id": 13, "path": self.producer.workflow_path,
+                    "repository": {"id": 100}, "head_repository": {"id": 100},
+                    "status": "completed", "conclusion": "success"}
+
+    def discover(self, records, count=None):
+        self.reader.get_fixed_pr_workflow_runs.return_value = {
+            "workflow_runs": records, "total_count": len(records) if count is None else count}
+        with patch("tools.ci_retained_artifact.read_pr_verification", return_value=self.pr):
+            return discover_retained_pages_source(self.reader, self.repo, self.target, self.producer)
+
+    def test_newest_exact_head_run_not_list_order(self):
+        self.assertEqual(self.discover([dict(self.run, id=41, run_number=11), self.run]), (7, 42))
+        self.reader.get_fixed_pr_workflow_runs.assert_called_once_with(self.repo, 13, self.head, "feature")
+
+    def test_newer_failure_or_ambiguity_never_falls_back_to_older_success(self):
+        for rows, count in (([self.run, dict(self.run, id=43, run_number=13, conclusion="failure")], 2),
+                            ([self.run, dict(self.run, id=43, run_number=13, status="in_progress")], 2),
+                            ([self.run], 2), ([self.run, dict(self.run, id=43)], 2),
+                            ([dict(self.run, head_repository={"id": 200})], 1)):
+            with self.subTest(rows=rows, count=count), self.assertRaises(ArtifactRejected):
+                self.discover(rows, count)
+
+    def test_ambiguous_merge_and_changed_target(self):
+        self.reader.get_commit_pull_requests.return_value.append(
+            {"number": 9, "state": "closed", "merge_commit_sha": self.target})
+        with self.assertRaises(ArtifactRejected):
+            self.discover([self.run])
+        self.reader.get_commit_pull_requests.return_value.pop()
+        self.reader.get_branch_head.return_value = self.head
+        with self.assertRaises(ArtifactRejected):
+            self.discover([self.run])
+
+    def test_new_run_during_transfer_refuses_candidate(self):
+        with patch("tools.ci_retained_artifact.discover_retained_pages_source",
+                   side_effect=[(7, 42), (7, 43)]), patch(
+                       "tools.ci_retained_artifact.prepare_retained_pages", return_value=({}, b"tar")):
+            with self.assertRaises(ArtifactRejected):
+                prepare_retained_pages_for_target(
+                    self.reader, self.repo, self.target, self.producer,
+                    token="fixture-token", max_archive_bytes=100000, max_tar_bytes=100000)
 
 
 if __name__ == "__main__":
