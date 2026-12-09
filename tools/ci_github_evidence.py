@@ -767,7 +767,8 @@ class TrustedExecutionReceipt:
 def read_execution_verification(
     reader: GitHubReader, repository: str, guarantee: str,
     required: ExecutionInputs, receipt: TrustedExecutionReceipt | None,
-    *, now: datetime,
+    *, now: datetime, source_scope_paths: tuple[str, ...] | None = None,
+    target_checkout_sha: str | None = None,
 ) -> dict:
     """Bind trusted, measured execution inputs to a current native job.
 
@@ -777,6 +778,14 @@ def read_execution_verification(
     establish freshness and authenticate its receipt before calling here.
     None means no such evidence exists. No public JSON/CLI receipt input.
     A matching Git commit alone cannot establish what a job executed.
+
+    Whole-tree identity is the default. Only an independently protected policy
+    owner may select a closed source scope, bound into the measured policy
+    digest. Supply the exact target checkout together with that scope. Both
+    Git trees are independently bound to their full measured identities;
+    only the source dimension is projected. Recipe, environment, dependencies,
+    policy, native outcome and freshness remain mandatory. Scope closure,
+    generated/external inputs and receipt authentication are not inferred here.
     """
     repository = normalize_repository(repository)
 
@@ -791,6 +800,10 @@ def read_execution_verification(
             or not _text(guarantee) or not isinstance(now, datetime)
             or now.utcoffset() is None):
         return unknown("EXECUTION_REQUIREMENT_UNKNOWN")
+    scoped = source_scope_paths is not None or target_checkout_sha is not None
+    if scoped and (type(source_scope_paths) is not tuple or not source_scope_paths
+                   or not _sha(target_checkout_sha)):
+        return unknown("EXECUTION_SOURCE_SCOPE_INVALID")
     if receipt is None:
         return unknown("TRUSTED_EXECUTION_RECEIPT_UNAVAILABLE")
     if (not isinstance(receipt, TrustedExecutionReceipt)
@@ -817,13 +830,41 @@ def read_execution_verification(
             or jobs[0]["attempt"] != receipt.job_attempt):
         return unknown("EXECUTION_JOB_IDENTITY_MISMATCH")
     job = jobs[0]
-    try:
-        commit = reader.get_git_commit(repository, receipt.checkout_sha)
-    except DevflowMCPError:
-        return unknown("EXECUTION_CHECKOUT_UNAVAILABLE")
-    if (commit.get("sha") != receipt.checkout_sha
-            or _object(commit.get("tree")).get("sha") != receipt.inputs.tree_sha):
-        return unknown("EXECUTION_CHECKOUT_TREE_MISMATCH")
+    required_dimensions = asdict(required)
+    observed_dimensions = asdict(receipt.inputs)
+    scope_evidence = {}
+    if scoped:
+        observed = read_scoped_tree_identity(reader, repository, receipt.checkout_sha,
+                                             source_scope_paths)
+        target = read_scoped_tree_identity(reader, repository, target_checkout_sha,
+                                           source_scope_paths)
+        if observed.get("status") != "OBSERVED" or target.get("status") != "OBSERVED":
+            return unknown("EXECUTION_SOURCE_SCOPE_UNPROVEN")
+        if observed["tree_sha"] != receipt.inputs.tree_sha:
+            return unknown("EXECUTION_CHECKOUT_TREE_MISMATCH")
+        if target["tree_sha"] != required.tree_sha:
+            return unknown("EXECUTION_TARGET_TREE_MISMATCH")
+        # Preserve the actual full-tree provenance; replace only the source
+        # dimension used for this protected guarantee's equivalence decision.
+        required_dimensions.pop("tree_sha")
+        observed_dimensions.pop("tree_sha")
+        required_dimensions["source_scope_sha256"] = target["scope_sha256"]
+        observed_dimensions["source_scope_sha256"] = observed["scope_sha256"]
+        scope_evidence = {
+            "target_checkout_sha": target_checkout_sha,
+            "target_tree": target["tree_sha"],
+            "target_scope_sha256": target["scope_sha256"],
+            "tested_scope_sha256": observed["scope_sha256"],
+            "can_skip_verification": False,
+        }
+    else:
+        try:
+            commit = reader.get_git_commit(repository, receipt.checkout_sha)
+        except DevflowMCPError:
+            return unknown("EXECUTION_CHECKOUT_UNAVAILABLE")
+        if (commit.get("sha") != receipt.checkout_sha
+                or _object(commit.get("tree")).get("sha") != receipt.inputs.tree_sha):
+            return unknown("EXECUTION_CHECKOUT_TREE_MISMATCH")
 
     # The original guarantee is owned by trusted policy. Never compare only
     # HEAD or one hash, nor treat a current native job failure as a success.
@@ -831,8 +872,8 @@ def read_execution_verification(
     outcome = _outcome(job) if _outcome(run) == "success" else _outcome(run)
     # In particular, a successful workflow with a queued/failed/skipped job
     # is not successful evidence for that job's guarantee.
-    required_identity = Requirement(repository, guarantee, asdict(required))
-    observed_identity = Requirement(repository, guarantee, asdict(receipt.inputs))
+    required_identity = Requirement(repository, guarantee, required_dimensions)
+    observed_identity = Requirement(repository, guarantee, observed_dimensions)
     decision = assess_verification(
         required_identity,
         (Observation(observed_identity, outcome, job["source_ref"], receipt.valid_until),),
@@ -843,7 +884,7 @@ def read_execution_verification(
         "checkout_sha": receipt.checkout_sha, "job_source_ref": job["source_ref"],
         "receipt_source_ref": receipt.source_ref, "decision": asdict(decision),
         "requires_source_revalidation": True,
-    }
+    } | scope_evidence
 
 
 @dataclass(frozen=True)
