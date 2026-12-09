@@ -263,6 +263,83 @@ def _read_run_jobs(reader: GitHubReader, repository: str, run_id: int,
     return result
 
 
+
+def read_run_artifact_observation(
+    reader: GitHubReader, repository: str, run_id: int, name: str, *, now: datetime,
+) -> dict:
+    """Observe one current native artifact without inferring tested bytes or job provenance.
+
+    Artifact metadata identifies a run, not the creating job/attempt or checkout.
+    A protected consumer must independently bind those, authenticate the reviewed
+    producer recipe, verify the downloaded bytes and current target inputs, and
+    enforce its existing publication gate. This is not a reuse/skip receipt.
+    """
+    def unknown(reason: str) -> dict:
+        return {
+            "status": "UNKNOWN", "reason": reason, "artifact": None,
+            "tested_tree": None, "can_skip_verification": False,
+            "can_authorize_publication": False, "requires_source_revalidation": True,
+        }
+
+    if (not _id(run_id) or not _text(name) or not isinstance(now, datetime)
+            or now.utcoffset() is None):
+        return unknown("ARTIFACT_LOOKUP_IDENTITY_INVALID")
+    repository = normalize_repository(repository)
+    native = read_run_verification(reader, repository, run_id)
+    if native.get("status") != "OBSERVED" or native.get("job_coverage") != "COMPLETE_PAGE":
+        return unknown("ARTIFACT_RUN_EVIDENCE_UNKNOWN")
+    run = native["run"]
+    if _outcome(run) != "success":
+        return unknown("ARTIFACT_RUN_NOT_SUCCESSFUL")
+    if (not _id(run["repository_id"]) or not _id(run["head_repository_id"])
+            or not _text(run["head_branch"])):
+        return unknown("ARTIFACT_RUN_IDENTITY_UNKNOWN")
+    try:
+        packet = reader.get_action_run_artifacts(repository, run_id, name)
+        current = reader.get_action_run(repository, run_id)
+    except DevflowMCPError:
+        return unknown("ARTIFACT_READ_UNAVAILABLE")
+    if _run_identity(current, repository, run_id) != run:
+        return unknown("ARTIFACT_RUN_CHANGED_DURING_READ")
+    records = packet.get("artifacts")
+    count = packet.get("total_count")
+    if type(count) is not int or count != 1 or not isinstance(records, list) or len(records) != 1:
+        return unknown("ARTIFACT_NOT_UNIQUE_OR_UNAVAILABLE")
+    artifact = _object(records[0])
+    owner = _object(artifact.get("workflow_run"))
+    if (not _id(artifact.get("id")) or artifact.get("name") != name
+            or not _id(artifact.get("size_in_bytes"))
+            or any(not _id(owner.get(key)) for key in ("id", "repository_id", "head_repository_id"))
+            or (owner["id"], owner["repository_id"], owner["head_repository_id"],
+                owner.get("head_branch"), owner.get("head_sha")) != (
+                run_id, run["repository_id"], run["head_repository_id"],
+                run["head_branch"], run["head_sha"])):
+        return unknown("ARTIFACT_NATIVE_IDENTITY_MISMATCH")
+    digest = artifact.get("digest")
+    if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
+        return unknown("ARTIFACT_DIGEST_UNAVAILABLE")
+    expiry = artifact.get("expires_at")
+    try:
+        expires = datetime.fromisoformat(expiry.replace("Z", "+00:00")) if isinstance(expiry, str) else None
+    except ValueError:
+        expires = None
+    if (artifact.get("expired") is not False or expires is None
+            or expires.utcoffset() is None or expires <= now):
+        return unknown("ARTIFACT_EXPIRED_OR_EXPIRY_UNKNOWN")
+    return {
+        "status": "OBSERVED", "reason": "NATIVE_ARTIFACT_METADATA_ONLY",
+        "repository": repository, "run": run,
+        "artifact": {
+            "id": artifact["id"], "name": name, "digest": digest,
+            "size_in_bytes": artifact["size_in_bytes"], "expires_at": expiry,
+            "source_ref": f"https://github.com/{repository}/actions/runs/{run_id}/artifacts/{artifact['id']}",
+        },
+        "tested_tree": None, "can_skip_verification": False,
+        "can_authorize_publication": False, "requires_source_revalidation": True,
+    }
+
+
+
 def read_native_ci_observation(
     reader: GitHubReader, repository: str, *,
     pr_number: int | None = None, run_id: int | None = None,
