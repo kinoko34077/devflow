@@ -221,6 +221,30 @@ def validate_and_plan(
     }
 
 
+def read_regular_zip_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo,
+                            *, max_bytes: int, max_ratio: int | None = None) -> bytes:
+    """Read one regular ZIP member within an owner-selected byte bound.
+
+    The caller owns the expected member name(s), identity, and any expansion
+    policy; this helper never extracts to the filesystem or grants authority.
+    """
+    mode = stat.S_IFMT(info.external_attr >> 16)
+    if info.is_dir() or mode not in (0, stat.S_IFREG):
+        raise ArtifactRejected("archive contains directory, symlink or special file")
+    if info.flag_bits & 1:
+        raise ArtifactRejected("encrypted ZIP entries are unsupported")
+    if (type(max_bytes) is not int or max_bytes < 0
+            or not 0 <= info.file_size <= max_bytes
+            or (max_ratio is not None
+                and info.file_size > max(1, info.compress_size) * max_ratio)):
+        raise ArtifactRejected("ZIP declared size or expansion limit rejected")
+    with archive.open(info, "r") as member:
+        data = member.read(info.file_size + 1)
+        if len(data) != info.file_size or member.read(1):
+            raise ArtifactRejected("ZIP actual member size mismatch")
+    return data
+
+
 def validate_payload_and_plan(
     paths: list[str], raw_limits: Mapping[str, Any], items: list[dict[str, Any]],
     archive_bytes: bytes, *, existing_files: Mapping[str, bytes | None],
@@ -276,21 +300,12 @@ def validate_payload_and_plan(
                 if path in seen or path not in expected or info.is_dir():
                     raise ArtifactRejected("duplicate, directory, or unapproved ZIP entry")
                 seen.add(path)
-                mode = stat.S_IFMT(info.external_attr >> 16)
-                if mode not in (0, stat.S_IFREG):
-                    raise ArtifactRejected("archive contains symlink/special file")
-                if info.flag_bits & 1:
-                    raise ArtifactRejected("encrypted ZIP entries are unsupported")
-                if (
-                    info.file_size != expected[path]["size"]
-                    or info.file_size > limits["max_file_bytes"]
-                    or info.file_size > max(1, info.compress_size) * limits["max_expansion_ratio"]
-                ):
+                if info.file_size != expected[path]["size"]:
                     raise ArtifactRejected("ZIP declared size or expansion limit rejected")
-                with archive.open(info, "r") as member:
-                    data = member.read(limits["max_file_bytes"] + 1)
-                    if len(data) != info.file_size or member.read(1):
-                        raise ArtifactRejected("ZIP actual member size mismatch")
+                data = read_regular_zip_member(
+                    archive, info, max_bytes=limits["max_file_bytes"],
+                    max_ratio=limits["max_expansion_ratio"],
+                )
                 if hashlib.sha256(data).hexdigest() != expected[path]["sha256"]:
                     raise ArtifactRejected("ZIP content digest mismatch")
                 actual[path] = data
