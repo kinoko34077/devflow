@@ -267,6 +267,22 @@ class ExecutionInputMeasurementTests(unittest.TestCase):
     def measure(self):
         return measure_execution_input_files(TREE, **self.groups)
 
+    def test_measured_policy_binds_canonical_source_scope(self):
+        baseline = self.measure()
+        def scoped(paths):
+            return measure_execution_input_files(TREE, **self.groups, source_scope_paths=paths)
+        result = scoped(("src",))
+        self.assertEqual(result, replace(baseline, policy_sha256=bind_execution_source_scope(
+            baseline.policy_sha256, ("src",))))
+        self.assertNotEqual(result.policy_sha256, baseline.policy_sha256)
+        self.assertEqual(result, scoped(("src/child", "src", "src")))
+        self.assertNotEqual(result.policy_sha256, scoped(("src/child",)).policy_sha256)
+        self.groups["policy"]["policy"].write_bytes(b"changed policy")
+        self.assertNotEqual(result.policy_sha256, scoped(("src",)).policy_sha256)
+        for paths in ((), ("../src",), ("C:/src",)):
+            with self.subTest(paths=paths), self.assertRaises(ExecutionMeasurementError):
+                scoped(paths)
+
     def test_actual_file_bytes_and_logical_names_determine_identity(self):
         initial = self.measure()
         self.assertTrue(initial.valid())
