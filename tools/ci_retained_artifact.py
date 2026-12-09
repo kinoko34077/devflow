@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import io
+import json
 import re
 import tarfile
 import zipfile
@@ -200,6 +201,11 @@ def validate_retained_pages_for_target(
     artifact = observation["candidate"].get("artifact")
     payload = read_verified_pages_tar(raw, artifact, max_archive_bytes=max_archive_bytes,
                                       max_tar_bytes=max_tar_bytes, required_files=required_files)
-    if observe_retained_pages_for_target(reader, repository, target_sha, producer) != observation:
+    # The two native steps exchange JSON: tuple-valued provenance is
+    # represented by an array on disk. Compare canonical JSON, not the
+    # incidental Python container type, without discarding any field.
+    current = observe_retained_pages_for_target(reader, repository, target_sha, producer)
+    if json.dumps(current, sort_keys=True, allow_nan=False) != json.dumps(
+            observation, sort_keys=True, allow_nan=False):
         raise ArtifactRejected("artifact candidate changed during transfer")
     return observation, payload
