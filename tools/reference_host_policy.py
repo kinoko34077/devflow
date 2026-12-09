@@ -7,6 +7,8 @@ must not be trusted from a consumer-controlled invocation or checkout.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +25,7 @@ from tools.ci_github_evidence import (
     FixedSourceRequirement, read_fixed_source_verification,
     valid_fixed_source_requirement,
 )
-from tools.devflow_mcp_core import GitHubReader
+from tools.devflow_mcp_core import DevflowMCPError, GitHubReader
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _TREE = re.compile(r"[0-9a-f]{40}\Z")
@@ -128,6 +130,120 @@ def resolve_fixed_reference(
         "source_ref": evidence["source_ref"],
         "requires_source_revalidation": True,
     }
+
+
+
+@dataclass(frozen=True)
+class ReleaseChannel:
+    """Host-selected publisher and guarantees, not release-controlled input.
+
+    The owner must separately approve this channel, its publisher governance
+    and the protected dispatcher. The native latest release is the single
+    stable channel pointer; an unrelated/invalid latest release causes HOLD,
+    not a search for some older or less restrictive release.
+    """
+    repository: str
+    repository_id: int
+    channel: str
+    publisher_id: int
+    branch: str
+    workflow_id: int
+    workflow_path: str
+    required_jobs: tuple[str, ...]
+
+
+def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChannel) -> dict:
+    """Resolve immutable release source evidence through the existing CI core.
+
+    The tag format is <channel>-<exact commit>. The immutable release, native
+    numeric publisher and tag must agree, and the exact main push must satisfy
+    the host-selected required jobs. This is a candidate observation ONLY.
+    The protected consumer must authenticate the host-selected channel and
+    publisher authority, enforce revocation, verify fetched Git tree and
+    admit the producer policy before executing code. No release is created.
+    """
+    def result(status: str, reason: str, **evidence) -> dict:
+        return {"status": status, "reason": reason,
+                "can_authorize_execution": False, "requires_source_revalidation": True,
+                **evidence}
+
+    if (not isinstance(channel, ReleaseChannel)
+            or type(channel.publisher_id) is not int or channel.publisher_id < 1
+            or not isinstance(channel.channel, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", channel.channel)):
+        return result("HOLD", "RELEASE_CHANNEL_INVALID")
+    baseline = FixedSourceRequirement(
+        repository=channel.repository, repository_id=channel.repository_id,
+        channel=channel.channel, policy_revision="release-channel",
+        commit="0" * 40, branch=channel.branch, workflow_id=channel.workflow_id,
+        workflow_path=channel.workflow_path, required_jobs=channel.required_jobs,
+    )
+    if not valid_fixed_source_requirement(baseline):
+        return result("HOLD", "RELEASE_CHANNEL_INVALID")
+
+    def identity(release: object) -> tuple | None:
+        if type(release) is not dict:
+            return None
+        author = release.get("author")
+        tag = release.get("tag_name")
+        published = release.get("published_at")
+        try:
+            when = datetime.fromisoformat(published.replace("Z", "+00:00")) if isinstance(published, str) else None
+        except ValueError:
+            when = None
+        if (release.get("immutable") is not True or release.get("draft") is not False
+                or release.get("prerelease") is not False
+                or type(release.get("id")) is not int or release["id"] < 1
+                or type(author) is not dict or type(author.get("id")) is not int
+                or author["id"] != channel.publisher_id
+                or not isinstance(tag, str)
+                or not re.fullmatch(re.escape(channel.channel) + r"-[0-9a-f]{40}", tag)
+                or release.get("html_url") != f"https://github.com/{channel.repository}/releases/tag/{tag}"
+                or when is None or when.utcoffset() is None):
+            return None
+        return release["id"], author["id"], tag, published
+
+    try:
+        release = reader.get_latest_release(channel.repository)
+        if release is None:
+            return result("HOLD", "RELEASE_CHANNEL_UNAVAILABLE")
+        current = identity(release)
+        if current is None:
+            return result("HOLD", "RELEASE_CHANNEL_IDENTITY_UNPROVEN")
+        release_id, publisher_id, tag, published = current
+        commit = tag[-40:]
+        if reader.get_release_tag_commit(channel.repository, tag) != commit:
+            return result("HOLD", "RELEASE_TAG_COMMIT_MISMATCH")
+        # Same native evidence and exact-source requirement as the fixed
+        # policy resolver. Release identity is provenance, not a trusted
+        # execution receipt or a self-authenticating policy digest.
+        required = FixedSourceRequirement(
+            repository=channel.repository, repository_id=channel.repository_id,
+            channel=channel.channel, policy_revision=f"release:{release_id}:{tag}",
+            commit=commit, branch=channel.branch, workflow_id=channel.workflow_id,
+            workflow_path=channel.workflow_path, required_jobs=channel.required_jobs,
+        )
+        evidence = read_fixed_source_verification(reader, required)
+        tree = evidence.get("tree_sha")
+        if (evidence.get("status") != "NATIVE_SOURCE_CANDIDATE"
+                or evidence.get("repository") != channel.repository
+                or evidence.get("repository_id") != channel.repository_id
+                or evidence.get("channel") != channel.channel
+                or evidence.get("policy_revision") != required.policy_revision
+                or evidence.get("commit") != commit
+                or not isinstance(tree, str) or _TREE.fullmatch(tree) is None):
+            return result("HOLD", "RELEASE_NATIVE_EVIDENCE_UNPROVEN")
+        if (identity(reader.get_latest_release(channel.repository)) != current
+                or reader.get_release_tag_commit(channel.repository, tag) != commit):
+            return result("HOLD", "RELEASE_SOURCE_CHANGED")
+        return result("RELEASE_SOURCE_CANDIDATE", "IMMUTABLE_RELEASE_AND_NATIVE_SOURCE_OBSERVED",
+                      repository=channel.repository, repository_id=channel.repository_id,
+                      channel=channel.channel, release_id=release_id, publisher_id=publisher_id,
+                      tag=tag, published_at=published, commit=commit, tree_sha=tree,
+                      policy_revision=required.policy_revision,
+                      source_ref=evidence["source_ref"], job_source_refs=evidence["job_source_refs"])
+    except (DevflowMCPError, TypeError, ValueError, KeyError):
+        return result("HOLD", "RELEASE_SOURCE_UNAVAILABLE")
 
 
 def main(argv: list[str] | None = None) -> int:
