@@ -80,6 +80,10 @@ class RetainedPagesTests(unittest.TestCase):
     def test_unsafe_tar_and_trailing_archive(self):
         for entries in ([("../index.html", tarfile.REGTYPE, b"x")],
                         [("/index.html", tarfile.REGTYPE, b"x")],
+                        [("x\\y", tarfile.REGTYPE, b"x")],
+                        [("x\x01y", tarfile.REGTYPE, b"x")],
+                        [("C:/index.html", tarfile.REGTYPE, b"x")],
+                        [("./", tarfile.DIRTYPE, b"")],
                         [("x", tarfile.SYMTYPE, b"")],
                         [("x", tarfile.LNKTYPE, b"")],
                         [("x", tarfile.REGTYPE, b"x"), ("./x", tarfile.REGTYPE, b"y")],
@@ -88,6 +92,8 @@ class RetainedPagesTests(unittest.TestCase):
                 self.read(zip_bytes(tar_bytes(entries)))
         with self.assertRaises(ArtifactRejected):
             self.read(zip_bytes(self.tar + self.tar))
+        with self.assertRaises(ArtifactRejected):
+            self.read(zip_bytes(self.tar[:-1] + b"x"))
 
     def test_validate_native_archive_and_reobserve(self):
         candidate = {"status": "OBSERVED", "candidate_kind": "MERGED_COMMIT",
@@ -165,6 +171,30 @@ class NativeSourceDiscoveryTests(unittest.TestCase):
                             ([dict(self.run, head_repository={"id": 200})], 1)):
             with self.subTest(rows=rows, count=count), self.assertRaises(ArtifactRejected):
                 self.discover(rows, count)
+
+    def test_wrong_producer_event_head_path_or_repository(self):
+        for row in (dict(self.run, event="push"),
+                    dict(self.run, head_sha="4"*40),
+                    dict(self.run, path=".github/workflows/other.yml"),
+                    dict(self.run, repository={"id": 200}),
+                    dict(self.run, workflow_id=14)):
+            with self.subTest(row=row), self.assertRaises(ArtifactRejected):
+                self.discover([row])
+
+    def test_wrong_pr_source_or_merge_commit(self):
+        original = self.pr["source_identity"]
+        for source in (dict(original, base_ref="other"),
+                       dict(original, head_repository_id=200),
+                       dict(original, base_repository_id=200)):
+            with self.subTest(source=source):
+                self.pr["source_identity"] = source
+                with self.assertRaises(ArtifactRejected):
+                    self.discover([self.run])
+        self.pr["source_identity"] = original
+        self.reader.get_commit_pull_requests.return_value = [
+            {"number": 7, "state": "closed", "merge_commit_sha": self.head}]
+        with self.assertRaises(ArtifactRejected):
+            self.discover([self.run])
 
     def test_ambiguous_merge_and_changed_target(self):
         self.reader.get_commit_pull_requests.return_value.append(
