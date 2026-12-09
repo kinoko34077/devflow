@@ -141,6 +141,110 @@ def read_pr_verification(reader: GitHubReader, repository: str, number: int,
     return result
 
 
+def read_scoped_tree_identity(reader: GitHubReader, repository: str, commit_sha: str,
+                              paths: tuple[str, ...]) -> dict:
+    """Observe an owner-selected, closed source scope from exact Git objects.
+
+    A subtree SHA already identifies all descendants: never traverse them
+    merely to compare unchanged content. Missing paths are distinct from
+    present paths; an incomplete or invalid tree is unknown, never absent.
+    A caller must establish that the scope covers all relevant source inputs
+    (including indirect dependencies) and separately measure the recipe,
+    environment, dependency, policy and trusted execution receipt. This is
+    only a source identity, not a verified or authorized skip.
+    """
+    def unknown(reason: str) -> dict:
+        return _read_failure(reason) | {
+            "scope_sha256": None, "can_skip_verification": False,
+            "requires_source_revalidation": True,
+        }
+
+    def valid_path(path: object) -> bool:
+        return isinstance(path, str) and bool(path) and (
+            path == "." or (
+                not any(ord(c) < 32 or ord(c) == 127 or c == "\\" for c in path)
+                and all(part not in ("", ".", "..") for part in path.split("/"))
+                and re.match(r"^[A-Za-z]:", path) is None
+            )
+        )
+
+    if (not _sha(commit_sha) or type(paths) is not tuple or not paths
+            or not all(valid_path(path) for path in paths)):
+        return unknown("SOURCE_SCOPE_INVALID")
+    # Canonicalize redundant selections, including a whole-tree selection.
+    selected = []
+    for path in sorted(set(paths)):
+        if "." in selected or any(path.startswith(parent + "/") for parent in selected):
+            continue
+        selected.append(path)
+    if "." in selected:
+        selected = ["."]
+    repository = normalize_repository(repository)
+    try:
+        commit = reader.get_git_commit(repository, commit_sha)
+    except DevflowMCPError:
+        return unknown("SOURCE_SCOPE_COMMIT_UNAVAILABLE")
+    root = _object(commit.get("tree")).get("sha")
+    if commit.get("sha") != commit_sha or not _sha(root):
+        return unknown("SOURCE_SCOPE_TREE_UNPROVEN")
+
+    mode_types = {"040000": "tree", "100644": "blob", "100755": "blob",
+                  "120000": "blob", "160000": "commit"}
+    cache = {}
+
+    def tree_entries(sha: str) -> dict:
+        if sha not in cache:
+            raw = reader.get_git_tree(repository, sha)
+            rows = raw.get("tree")
+            if raw.get("sha") != sha or raw.get("truncated") is not False or not isinstance(rows, list):
+                raise ValueError("incomplete Git tree")
+            entries = {}
+            for row in rows:
+                row = _object(row)
+                name, mode, kind, oid = (row.get(k) for k in ("path", "mode", "type", "sha"))
+                if (not isinstance(name, str) or not name or "/" in name or "\\x00" in name
+                        or name in (".", "..") or name in entries
+                        or not isinstance(mode, str) or mode_types.get(mode) != kind or not _sha(oid)):
+                    raise ValueError("invalid Git tree entry")
+                entries[name] = {"mode": mode, "type": kind, "sha": oid}
+            cache[sha] = entries
+        return cache[sha]
+
+    observations = []
+    try:
+        for path in selected:
+            if path == ".":
+                observations.append({"path": path, "present": True,
+                                     "mode": "040000", "type": "tree", "sha": root})
+                continue
+            node = root
+            parts = path.split("/")
+            for i, part in enumerate(parts):
+                entry = tree_entries(node).get(part)
+                if entry is None:
+                    observations.append({"path": path, "present": False})
+                    break
+                if i == len(parts) - 1:
+                    observations.append({"path": path, "present": True, **entry})
+                    break
+                if entry["type"] != "tree":
+                    # A file/symlink/gitlink is not a directory. Preserve this
+                    # distinct known obstruction rather than treating it as a
+                    # missing path or following it into external content.
+                    observations.append({"path": path, "present": False,
+                                         "blocked_by": "/".join(parts[:i + 1]), **entry})
+                    break
+                node = entry["sha"]
+    except (DevflowMCPError, ValueError):
+        return unknown("SOURCE_SCOPE_ENTRIES_UNAVAILABLE")
+    return {
+        "status": "OBSERVED", "repository": repository, "commit_sha": commit_sha,
+        "tree_sha": root, "entries": observations,
+        "scope_sha256": _digest(observations),
+        "can_skip_verification": False, "requires_source_revalidation": True,
+    }
+
+
 def _run_identity(run: dict, repository: str, run_id: int) -> dict | None:
     if (not _id(run.get("id")) or run["id"] != run_id
             or not _repo(run.get("repository"), repository)
