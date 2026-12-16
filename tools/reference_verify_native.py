@@ -117,7 +117,8 @@ def staged_release_source(reader, channel, host_root: Path, git_run, *,
         source = Path(name).resolve(strict=True) / "source"
         _checkout_exact_source(git_run, source, channel.repository,
                                candidate.get("commit"), candidate.get("tree_sha"))
-        if not release_source_pointer_matches(reader, channel, candidate):
+        if not release_source_pointer_matches(
+                reader, channel, candidate, selected_by_policy=approved_policy is not None):
             raise NativeVerifyError("Release source changed during checkout")
         yield source, candidate | {"status": "RELEASE_SOURCE_STAGED",
                                    "can_authorize_execution": False,
