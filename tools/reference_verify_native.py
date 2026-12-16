@@ -84,7 +84,8 @@ def _checkout_exact_source(git_run, destination: Path, repository: str,
 
 
 @contextmanager
-def staged_release_source(reader, channel, host_root: Path, git_run):
+def staged_release_source(reader, channel, host_root: Path, git_run, *,
+                          approved_policy: tuple[bytes, str] | None = None):
     """Stage a release candidate without importing or executing its code.
 
     The host selects the trusted reader, channel, Git runner and isolated
@@ -101,13 +102,16 @@ def staged_release_source(reader, channel, host_root: Path, git_run):
             or not host_root.is_absolute() or host_root.resolve(strict=True) != host_root
             or not host_root.is_dir()):
         raise NativeVerifyError("Protected release staging context required")
-    candidate = observe_immutable_release_source(reader, channel)
+    candidate = observe_immutable_release_source(
+        reader, channel, approved_policy=approved_policy)
     if (candidate.get("status") != "RELEASE_SOURCE_CANDIDATE"
             or candidate.get("can_authorize_execution") is not False
             or candidate.get("repository") != channel.repository
             or candidate.get("repository_id") != channel.repository_id
             or candidate.get("channel") != channel.channel
-            or candidate.get("publisher_id") != channel.publisher_id):
+            or candidate.get("publisher_id") != channel.publisher_id
+            or (approved_policy is not None and
+                candidate.get("approved_policy_digest") != approved_policy[1])):
         raise NativeVerifyError("Release source candidate unavailable")
     with tempfile.TemporaryDirectory(prefix="knt-release-source.", dir=host_root) as name:
         source = Path(name).resolve(strict=True) / "source"

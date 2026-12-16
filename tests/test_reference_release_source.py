@@ -1,5 +1,6 @@
 """Immutable channel observations: no publication or execution grants."""
 from dataclasses import replace
+import hashlib
 import unittest
 from pathlib import Path
 import tempfile
@@ -7,7 +8,9 @@ import subprocess
 from unittest.mock import Mock, patch
 
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader
-from tools.reference_host_policy import ReleaseChannel, observe_immutable_release_source
+from tools.reference_host_policy import (
+    ReleaseChannel, observe_immutable_release_source, release_source_pointer_matches,
+)
 from tools import reference_verify_native as native_host
 
 REPO = "kinoko34077/devflow"
@@ -178,6 +181,128 @@ class ReleaseSourceTests(unittest.TestCase):
             runner.assert_not_called()
             check.assert_not_called()
             self.assertEqual(list(root.iterdir()), [])
+
+    def approved_policy(self, commit=COMMIT, tree=TREE):
+        policy = f"""schema_version = 1
+[[sources]]
+repository = "{REPO}"
+repository_id = {CHANNEL.repository_id}
+channel = "{CHANNEL.channel}"
+commit = "{commit}"
+tree_sha = "{tree}"
+branch = "{CHANNEL.branch}"
+workflow_id = {CHANNEL.workflow_id}
+workflow_path = "{CHANNEL.workflow_path}"
+required_jobs = ["verify", "mcp-stdio-python311"]
+""".encode()
+        return policy, hashlib.sha256(policy).hexdigest()
+
+    def test_approved_policy_matches_exact_source_without_extra_ci_read(self):
+        with patch("tools.reference_host_policy.read_fixed_source_verification",
+                   return_value=self.native) as check:
+            packet = self.approved_policy()
+            candidate = observe_immutable_release_source(
+                self.reader, CHANNEL, approved_policy=packet)
+            self.assertEqual(candidate["status"], "RELEASE_SOURCE_CANDIDATE")
+            self.assertEqual(candidate["approved_policy_digest"], packet[1])
+            self.assertFalse(candidate["can_authorize_execution"])
+            check.assert_called_once()
+
+    def test_old_latest_or_mismatched_policy_is_rejected_before_ci_or_fetch(self):
+        packet = self.approved_policy(commit="4" * 40)
+        good = self.approved_policy()
+        for channel, approval, reason in (
+            (CHANNEL, packet, "RELEASE_NOT_SELECTED_BY_POLICY"),
+            (CHANNEL, (good[0], "0" * 64), "RELEASE_POLICY_NOT_APPROVED"),
+            (replace(CHANNEL, workflow_id=1), good, "RELEASE_POLICY_NOT_APPROVED"),
+            (replace(CHANNEL, required_jobs=("verify",)), good, "RELEASE_POLICY_NOT_APPROVED"),
+            (replace(CHANNEL, channel="other-v1"), good, "RELEASE_POLICY_NOT_APPROVED"),
+        ):
+            with self.subTest(reason=reason, channel=channel):
+                self.reader.reset_mock()
+                with patch("tools.reference_host_policy.read_fixed_source_verification") as check:
+                    result = observe_immutable_release_source(
+                        self.reader, channel, approved_policy=approval)
+                self.assertEqual(result["reason"], reason)
+                check.assert_not_called()
+                self.reader.get_release_tag_commit.assert_not_called()
+        with tempfile.TemporaryDirectory() as name:
+            runner = Mock()
+            with patch("tools.reference_host_policy.read_fixed_source_verification") as check:
+                with self.assertRaises(native_host.NativeVerifyError):
+                    with native_host.staged_release_source(
+                        self.reader, CHANNEL, Path(name).resolve(), runner, approved_policy=packet):
+                        self.fail("Older release staged")
+                check.assert_not_called()
+                runner.assert_not_called()
+
+    def test_policy_tree_mismatch_and_explicit_rollback(self):
+        with patch("tools.reference_host_policy.read_fixed_source_verification",
+                   return_value=self.native) as check:
+            result = observe_immutable_release_source(
+                self.reader, CHANNEL, approved_policy=self.approved_policy(tree="4" * 40))
+            self.assertEqual(result["reason"], "RELEASE_POLICY_TREE_MISMATCH")
+            result = observe_immutable_release_source(
+                self.reader, CHANNEL, approved_policy=self.approved_policy())
+            self.assertEqual(result["status"], "RELEASE_SOURCE_CANDIDATE")
+            self.assertFalse(result["can_authorize_execution"])
+            self.assertEqual(check.call_count, 2)
+
+    def test_pointer_match_rejects_mismatched_candidate_before_reads(self):
+        candidate, _ = self.observe()
+        for key, value in (
+            ("repository", "other/repo"), ("repository_id", 1), ("channel", "other-v1"),
+            ("publisher_id", 1), ("tag", CHANNEL.channel + "-" + "4" * 40),
+            ("commit", "4" * 40), ("can_authorize_execution", True),
+        ):
+            with self.subTest(key=key):
+                self.reader.reset_mock()
+                self.assertFalse(release_source_pointer_matches(
+                    self.reader, CHANNEL, dict(candidate, **{key: value})))
+                self.reader.get_latest_release.assert_not_called()
+        for error in (DevflowMCPError("unavailable"), TypeError(), ValueError(), KeyError()):
+            with self.subTest(error=type(error)):
+                self.reader.get_latest_release.side_effect = error
+                self.assertFalse(release_source_pointer_matches(self.reader, CHANNEL, candidate))
+
+    def test_staging_context_and_candidate_identity_denied_before_fetch(self):
+        candidate, _ = self.observe()
+        runner = Mock()
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            for channel, host in (
+                (replace(CHANNEL, repository="other/repo"), root),
+                (replace(CHANNEL, repository_id=1), root),
+                (CHANNEL, root / ".." / root.name),
+            ):
+                with self.subTest(channel=channel, host=host):
+                    with patch("tools.reference_host_policy.observe_immutable_release_source") as observe:
+                        with self.assertRaises(native_host.NativeVerifyError):
+                            with native_host.staged_release_source(self.reader, channel, host, runner):
+                                self.fail("Invalid context")
+                        observe.assert_not_called()
+            for key, value in (
+                ("repository", "other/repo"), ("repository_id", 1), ("channel", "other-v1"),
+                ("publisher_id", 1), ("can_authorize_execution", True),
+            ):
+                with self.subTest(key=key):
+                    with patch("tools.reference_host_policy.observe_immutable_release_source",
+                               return_value=dict(candidate, **{key: value})):
+                        with self.assertRaises(native_host.NativeVerifyError):
+                            with native_host.staged_release_source(self.reader, CHANNEL, root, runner):
+                                self.fail("Invalid candidate")
+            runner.assert_not_called()
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_exact_checkout_rejects_other_repository_and_existing_destination(self):
+        runner = Mock()
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            for repository, destination in ((REPO, root), ("other/repo", root / "new")):
+                with self.subTest(repository=repository):
+                    with self.assertRaises(native_host.NativeVerifyError):
+                        native_host._checkout_exact_source(runner, destination, repository, COMMIT, TREE)
+            runner.assert_not_called()
 
     def test_native_failure_not_admitted(self):
         self.native["status"] = "NOT_SUCCESSFUL"

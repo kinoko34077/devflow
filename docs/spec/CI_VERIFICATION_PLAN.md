@@ -135,3 +135,8 @@ GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致す
 ## 動的release sourceの実取得境界（source-only）
 
 既存#1349のimmutable release候補観測を `staged_release_source` に接続し、既存fixed Base hostのGit取得を `_checkout_exact_source` として共用する。protected hostが指定するreader・ReleaseChannel・隔離root・既存read-only Git runnerだけを使用、devflow固定repo/ID、exact commit/treeを確認する。Git source取得後は同一release ID/publisher/tag/published timeとtag先commitを既存identity判定で再読（native CI全体の再取得なし）。異なる/欠落/取得不能なpointerは失敗し、古いreleaseを自動探索しない。隔離一時rootは終了時に回収、sourceはimport/実行せず、結果 `RELEASE_SOURCE_STAGED` のcan_authorize_execution=falseを保持。既存固定Baseのcheckout契約・権限・workflowは不変。fixtureで実Git取得・tree違い・pointer変化・欠落・cleanupを検証。本単位は動的供給の取得境界であり本番dispatcher/publisher承認/失効契約ではない。GitHubのimmutable releaseもlatest/prerelease指定は変更可能（https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository）。削除による暗黙の旧latest復帰を失効保証とせず、中央の明示昇格/rollback・失効時HOLDと実行直前の権限受入を別途成立させる。release作成・設定変更・権限追加・consumer採用なし。
+
+
+## Release候補の既存承認policy照合
+
+#1375の取得境界に、保護hostが別途承認した既存fixed policy bytes/digestを指定できる経路を追加する。新規台帳を設けず、`approved_release_requirement` は既存policy parser/digest、repo/ID/channel、branch/workflow/required jobs、exact commit/treeを利用する。policy不正・未選択latestはnative CI読取やGit fetch前にHOLD、tree不一致もfetch前にHOLD。選択された同一commit/treeのみ、既存一回のnative証拠取得と取得後pointer再読でstageする。旧releaseの暗黙復帰は許さず、明示rollbackも別途承認したpolicyの対象とlatestが一致することを必要条件とする。policy digestは結果に記録するが、自己申告digestやsource bytesは承認元の真正性を証明しない。既存source-only観測の互換性は維持し、両経路ともcan_authorize_execution=false。本番dispatcherは保護hostによる最新承認policyの取得・publisher authority・失効/rollback再確認を必須とし、観測単独の実行を許さない。中央policyの通常更新はconsumer個別変更なしで供給できる保護入口を別途受入する。既存workflow/権限/固定供給pinは不変。release公開なし。#1375の独立Reviewで判明した直接的な境界負例を併せて検証する。

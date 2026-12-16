@@ -152,6 +152,33 @@ class ReleaseChannel:
     required_jobs: tuple[str, ...]
 
 
+def approved_release_requirement(
+    channel: ReleaseChannel, policy_bytes: bytes, approved_digest: str,
+) -> tuple[FixedSourceRequirement, str] | None:
+    """Reuse the host's separately approved fixed policy for a release.
+
+    The publisher is still a separately admitted host profile value. This
+    compares source/guarantees only, never establishes policy authority.
+    """
+    if (not isinstance(channel, ReleaseChannel)
+            or not fixed_policy_identity_matches(policy_bytes, approved_digest)):
+        return None
+    try:
+        _, entries = parse_fixed_policy_structure(policy_bytes, approved_digest)
+    except FixedPolicyError:
+        return None
+    entry = entries.get((channel.repository, channel.channel))
+    if entry is None:
+        return None
+    required, _ = entry
+    if (required.repository_id, required.branch, required.workflow_id,
+            required.workflow_path, required.required_jobs) != (
+            channel.repository_id, channel.branch, channel.workflow_id,
+            channel.workflow_path, channel.required_jobs):
+        return None
+    return entry
+
+
 def _release_identity(release: object, channel: ReleaseChannel) -> tuple | None:
     if type(release) is not dict:
         return None
@@ -204,7 +231,10 @@ def release_source_pointer_matches(
         return False
 
 
-def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChannel) -> dict:
+def observe_immutable_release_source(
+    reader: GitHubReader, channel: ReleaseChannel, *,
+    approved_policy: tuple[bytes, str] | None = None,
+) -> dict:
     """Resolve immutable release source evidence through the existing CI core.
 
     The tag format is <channel>-<exact commit>. The immutable release, native
@@ -232,6 +262,13 @@ def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChann
     )
     if not valid_fixed_source_requirement(baseline):
         return result("HOLD", "RELEASE_CHANNEL_INVALID")
+    expected = None
+    if approved_policy is not None:
+        if type(approved_policy) is not tuple or len(approved_policy) != 2:
+            return result("HOLD", "RELEASE_POLICY_NOT_APPROVED")
+        expected = approved_release_requirement(channel, *approved_policy)
+        if expected is None:
+            return result("HOLD", "RELEASE_POLICY_NOT_APPROVED")
 
 
     try:
@@ -243,6 +280,8 @@ def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChann
             return result("HOLD", "RELEASE_CHANNEL_IDENTITY_UNPROVEN")
         release_id, publisher_id, tag, published = current
         commit = tag[-40:]
+        if expected is not None and commit != expected[0].commit:
+            return result("HOLD", "RELEASE_NOT_SELECTED_BY_POLICY")
         if reader.get_release_tag_commit(channel.repository, tag) != commit:
             return result("HOLD", "RELEASE_TAG_COMMIT_MISMATCH")
         # Same native evidence and exact-source requirement as the fixed
@@ -266,6 +305,8 @@ def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChann
                 or evidence.get("commit") != commit
                 or not isinstance(tree, str) or _TREE.fullmatch(tree) is None):
             return result("HOLD", "RELEASE_NATIVE_EVIDENCE_UNPROVEN")
+        if expected is not None and tree != expected[1]:
+            return result("HOLD", "RELEASE_POLICY_TREE_MISMATCH")
         if (_release_identity(reader.get_latest_release(channel.repository), channel) != current
                 or reader.get_release_tag_commit(channel.repository, tag) != commit):
             return result("HOLD", "RELEASE_SOURCE_CHANGED")
@@ -274,7 +315,8 @@ def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChann
                       channel=channel.channel, release_id=release_id, publisher_id=publisher_id,
                       tag=tag, published_at=published, commit=commit, tree_sha=tree,
                       policy_revision=required.policy_revision,
-                      source_ref=evidence["source_ref"], job_source_refs=evidence["job_source_refs"])
+                      source_ref=evidence["source_ref"], job_source_refs=evidence["job_source_refs"],
+                      **({"approved_policy_digest": approved_policy[1]} if expected is not None else {}))
     except (DevflowMCPError, TypeError, ValueError, KeyError):
         return result("HOLD", "RELEASE_SOURCE_UNAVAILABLE")
 
