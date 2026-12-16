@@ -694,6 +694,26 @@ class NativeCandidateProducer:
         return True
 
 
+def parse_native_candidate_request(packet: object) -> NativeCandidateProducer:
+    """Parse a declared read-only producer, not evidence of its approval."""
+    if type(packet) is not dict or set(packet) != {"producer"}:
+        raise ValueError("INVALID_CI_CANDIDATE_REQUEST")
+    raw = packet["producer"]
+    if type(raw) is not dict or set(raw) != set(NativeCandidateProducer.__dataclass_fields__):
+        raise ValueError("INVALID_CI_CANDIDATE_REQUEST")
+    jobs = raw["required_jobs"]
+    if (type(jobs) is not list or not jobs or
+            any(type(job) is not list or len(job) != 2 or type(job[1]) is not list
+                for job in jobs)):
+        raise ValueError("INVALID_CI_CANDIDATE_REQUEST")
+    producer = NativeCandidateProducer(**(raw | {
+        "required_jobs": tuple((job[0], tuple(job[1])) for job in jobs),
+    }))
+    if not producer.valid():
+        raise ValueError("INVALID_CI_CANDIDATE_REQUEST")
+    return producer
+
+
 def _latest_native_candidate_run(
     reader: GitHubReader, repository: str, head_sha: str, head_ref: str,
     producer: NativeCandidateProducer,
