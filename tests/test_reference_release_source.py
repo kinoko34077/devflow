@@ -1,10 +1,14 @@
 """Immutable channel observations: no publication or execution grants."""
 from dataclasses import replace
 import unittest
+from pathlib import Path
+import tempfile
+import subprocess
 from unittest.mock import Mock, patch
 
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader
 from tools.reference_host_policy import ReleaseChannel, observe_immutable_release_source
+from tools import reference_verify_native as native_host
 
 REPO = "kinoko34077/devflow"
 COMMIT, TREE, TAG_OBJECT = "1"*40, "2"*40, "3"*40
@@ -98,6 +102,82 @@ class ReleaseSourceTests(unittest.TestCase):
     def test_latest_release_changed_during_read(self):
         self.reader.get_latest_release.side_effect = [self.release, dict(self.release, id=43)]
         self.assertEqual(self.observe()[0]["reason"], "RELEASE_SOURCE_CHANGED")
+
+    def test_stages_exact_release_git_snapshot_and_rechecks_pointer(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            remote = root / "fixture-origin"
+            remote.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", *map(str, args)],
+                                               stderr=subprocess.DEVNULL).decode("ascii").strip()
+            git("-C", remote, "init", "-q", "--template=")
+            (remote / "fixture.txt").write_text("source only", encoding="utf-8")
+            git("-C", remote, "add", ".")
+            git("-C", remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+            commit, tree = git("-C", remote, "rev-parse", "HEAD"), git("-C", remote, "rev-parse", "HEAD^{tree}")
+            tag = CHANNEL.channel + "-" + commit
+            self.release.update(tag_name=tag, html_url=f"https://github.com/{REPO}/releases/tag/{tag}")
+            self.reader.get_release_tag_commit.return_value = commit
+            self.native.update(commit=commit, tree_sha=tree, policy_revision=f"release:42:{tag}")
+            host = root / "host"
+            host.mkdir()
+            def fixture_git(*args):
+                args = list(args)
+                if "fetch" in args:
+                    self.assertEqual(args[-2:], [f"https://github.com/{REPO}.git", commit])
+                    self.assertIn("--no-recurse-submodules", args)
+                    args[-2] = remote.as_uri()  # local fixture only
+                return git(*args)
+            with patch("tools.reference_host_policy.read_fixed_source_verification",
+                       return_value=self.native) as check:
+                with native_host.staged_release_source(self.reader, CHANNEL, host, fixture_git) as (source, receipt):
+                    self.assertEqual((source / "fixture.txt").read_text(encoding="utf-8"), "source only")
+                    self.assertEqual(receipt["status"], "RELEASE_SOURCE_STAGED")
+                    self.assertEqual((receipt["commit"], receipt["tree_sha"]), (commit, tree))
+                    self.assertTrue(receipt["checkout_identity_verified"])
+                    self.assertFalse(receipt["can_authorize_execution"])
+                check.assert_called_once()
+            self.assertEqual(self.reader.get_latest_release.call_count, 3)
+            self.assertEqual(self.reader.get_release_tag_commit.call_count, 3)
+            self.assertEqual(list(host.iterdir()), [])
+
+    def test_staging_rejects_wrong_tree_and_pointer_change_and_cleans(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            for bad_tree, changed in (("4" * 40, False), (TREE, True)):
+                with self.subTest(bad_tree=bad_tree, changed=changed):
+                    self.reader.reset_mock()
+                    self.reader.get_latest_release.side_effect = [
+                        self.release, self.release,
+                        dict(self.release, id=43) if changed else self.release,
+                    ]
+                    def fixture_git(*args):
+                        if args[-1] == "HEAD":
+                            return COMMIT
+                        if args[-1] == "HEAD^{tree}":
+                            return bad_tree
+                        return ""
+                    with patch("tools.reference_host_policy.read_fixed_source_verification",
+                               return_value=self.native), self.assertRaises(native_host.NativeVerifyError):
+                        with native_host.staged_release_source(self.reader, CHANNEL, root, fixture_git):
+                            self.fail("Invalid staged source was yielded")
+                    self.assertEqual(list(root.iterdir()), [])
+                    self.assertEqual(self.reader.get_latest_release.call_count, 3 if changed else 2)
+
+    def test_staging_missing_release_does_not_fetch_or_fallback(self):
+        self.reader.get_latest_release.return_value = None
+        runner = Mock()
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            with patch("tools.reference_host_policy.read_fixed_source_verification") as check:
+                with self.assertRaises(native_host.NativeVerifyError):
+                    with native_host.staged_release_source(self.reader, CHANNEL, root, runner):
+                        self.fail("Missing release was yielded")
+            runner.assert_not_called()
+            check.assert_not_called()
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_native_failure_not_admitted(self):
         self.native["status"] = "NOT_SUCCESSFUL"

@@ -66,6 +66,60 @@ def _clean_environment(env: dict, temp: Path) -> dict:
     return clean
 
 
+def _checkout_exact_source(git_run, destination: Path, repository: str,
+                           commit: str, tree: str) -> None:
+    """Shared exact Git acquisition in an already protected temporary host."""
+    if (repository not in ("kinoko34077/kinotch-repository-base", "kinoko34077/devflow")
+            or type(commit) is not str or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or type(tree) is not str or not re.fullmatch(r"[0-9a-f]{40}", tree)
+            or not destination.is_absolute() or os.path.lexists(destination)):
+        raise NativeVerifyError("Fixed source request is not admissible")
+    git_run("init", "-q", "--template=", destination)
+    git_run("-C", destination, "fetch", "--no-tags", "--depth=1", "--no-recurse-submodules",
+            "https://github.com/" + repository + ".git", commit)
+    git_run("-C", destination, "checkout", "--detach", "-q", commit)
+    if (git_run("-C", destination, "rev-parse", "HEAD") != commit
+            or git_run("-C", destination, "rev-parse", "HEAD^{tree}") != tree):
+        raise NativeVerifyError("Fixed source checkout identity mismatch")
+
+
+@contextmanager
+def staged_release_source(reader, channel, host_root: Path, git_run):
+    """Stage a release candidate without importing or executing its code.
+
+    The host selects the trusted reader, channel, Git runner and isolated
+    directory. This is a source observation, NOT publisher admission,
+    revocation governance or execution authority. No persistent cache.
+    """
+    from tools.reference_host_policy import (
+        ReleaseChannel, observe_immutable_release_source, release_source_pointer_matches,
+    )
+
+    if (not isinstance(channel, ReleaseChannel)
+            or channel.repository != "kinoko34077/devflow"
+            or channel.repository_id != 1385584542
+            or not host_root.is_absolute() or host_root.resolve(strict=True) != host_root
+            or not host_root.is_dir()):
+        raise NativeVerifyError("Protected release staging context required")
+    candidate = observe_immutable_release_source(reader, channel)
+    if (candidate.get("status") != "RELEASE_SOURCE_CANDIDATE"
+            or candidate.get("can_authorize_execution") is not False
+            or candidate.get("repository") != channel.repository
+            or candidate.get("repository_id") != channel.repository_id
+            or candidate.get("channel") != channel.channel
+            or candidate.get("publisher_id") != channel.publisher_id):
+        raise NativeVerifyError("Release source candidate unavailable")
+    with tempfile.TemporaryDirectory(prefix="knt-release-source.", dir=host_root) as name:
+        source = Path(name).resolve(strict=True) / "source"
+        _checkout_exact_source(git_run, source, channel.repository,
+                               candidate.get("commit"), candidate.get("tree_sha"))
+        if not release_source_pointer_matches(reader, channel, candidate):
+            raise NativeVerifyError("Release source changed during checkout")
+        yield source, candidate | {"status": "RELEASE_SOURCE_STAGED",
+                                   "can_authorize_execution": False,
+                                   "checkout_identity_verified": True}
+
+
 @contextmanager
 def prepared_reference_host(env: dict, *, for_seed: bool = False):
     """Share the fixed native host setup; seed mode is a read-only devflow job."""
@@ -151,13 +205,8 @@ def prepared_reference_host(env: dict, *, for_seed: bool = False):
             raise NativeVerifyError("Fixed Base host admission failed")
         host_sha, host_tree = decision["commit"], decision["tree_sha"]
         base = host / "base-source"
-        git_run("init", "-q", "--template=", base)
-        git_run("-C", base, "fetch", "--no-tags", "--depth=1", "--no-recurse-submodules",
-                "https://github.com/kinoko34077/kinotch-repository-base.git", host_sha)
-        git_run("-C", base, "checkout", "--detach", "-q", host_sha)
-        if (git_run("-C", base, "rev-parse", "HEAD") != host_sha
-                or git_run("-C", base, "rev-parse", "HEAD^{tree}") != host_tree):
-            raise NativeVerifyError("Fixed Base checkout identity mismatch")
+        _checkout_exact_source(git_run, base, "kinoko34077/kinotch-repository-base",
+                               host_sha, host_tree)
         run(py + [str(staged / "tools/reference_host_stage.py"), "--host-root", str(host),
             "--git-executable", str(git), "--python-executable", str(python),
             "--channel", "stable-v1", "--approved-policy", str(policy), "--approved-digest", digest]

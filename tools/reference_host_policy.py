@@ -152,6 +152,58 @@ class ReleaseChannel:
     required_jobs: tuple[str, ...]
 
 
+def _release_identity(release: object, channel: ReleaseChannel) -> tuple | None:
+    if type(release) is not dict:
+        return None
+    author = release.get("author")
+    tag = release.get("tag_name")
+    published = release.get("published_at")
+    try:
+        when = datetime.fromisoformat(published.replace("Z", "+00:00")) if isinstance(published, str) else None
+    except ValueError:
+        when = None
+    if (release.get("immutable") is not True or release.get("draft") is not False
+            or release.get("prerelease") is not False
+            or type(release.get("id")) is not int or release["id"] < 1
+            or type(author) is not dict or type(author.get("id")) is not int
+            or author["id"] != channel.publisher_id
+            or not isinstance(tag, str)
+            or not re.fullmatch(re.escape(channel.channel) + r"-[0-9a-f]{40}", tag)
+            or release.get("html_url") != f"https://github.com/{channel.repository}/releases/tag/{tag}"
+            or when is None or when.utcoffset() is None):
+        return None
+    return release["id"], author["id"], tag, published
+
+
+def release_source_pointer_matches(
+    reader: GitHubReader, channel: ReleaseChannel, candidate: dict,
+) -> bool:
+    """Re-read only the selected release and tag after a source fetch.
+
+    This does not redo native CI evidence, authorize execution, or implement
+    channel governance. A different or unavailable pointer is not a fallback.
+    """
+    if (not isinstance(channel, ReleaseChannel) or type(candidate) is not dict
+            or candidate.get("status") != "RELEASE_SOURCE_CANDIDATE"
+            or candidate.get("can_authorize_execution") is not False
+            or candidate.get("repository") != channel.repository
+            or candidate.get("repository_id") != channel.repository_id
+            or candidate.get("channel") != channel.channel
+            or candidate.get("publisher_id") != channel.publisher_id):
+        return False
+    tag, commit = candidate.get("tag"), candidate.get("commit")
+    if (type(commit) is not str or _TREE.fullmatch(commit) is None
+            or tag != channel.channel + "-" + commit):
+        return False
+    expected = (candidate.get("release_id"), candidate.get("publisher_id"),
+                tag, candidate.get("published_at"))
+    try:
+        return (_release_identity(reader.get_latest_release(channel.repository), channel)
+                == expected and reader.get_release_tag_commit(channel.repository, tag) == commit)
+    except (DevflowMCPError, TypeError, ValueError, KeyError):
+        return False
+
+
 def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChannel) -> dict:
     """Resolve immutable release source evidence through the existing CI core.
 
@@ -181,33 +233,12 @@ def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChann
     if not valid_fixed_source_requirement(baseline):
         return result("HOLD", "RELEASE_CHANNEL_INVALID")
 
-    def identity(release: object) -> tuple | None:
-        if type(release) is not dict:
-            return None
-        author = release.get("author")
-        tag = release.get("tag_name")
-        published = release.get("published_at")
-        try:
-            when = datetime.fromisoformat(published.replace("Z", "+00:00")) if isinstance(published, str) else None
-        except ValueError:
-            when = None
-        if (release.get("immutable") is not True or release.get("draft") is not False
-                or release.get("prerelease") is not False
-                or type(release.get("id")) is not int or release["id"] < 1
-                or type(author) is not dict or type(author.get("id")) is not int
-                or author["id"] != channel.publisher_id
-                or not isinstance(tag, str)
-                or not re.fullmatch(re.escape(channel.channel) + r"-[0-9a-f]{40}", tag)
-                or release.get("html_url") != f"https://github.com/{channel.repository}/releases/tag/{tag}"
-                or when is None or when.utcoffset() is None):
-            return None
-        return release["id"], author["id"], tag, published
 
     try:
         release = reader.get_latest_release(channel.repository)
         if release is None:
             return result("HOLD", "RELEASE_CHANNEL_UNAVAILABLE")
-        current = identity(release)
+        current = _release_identity(release, channel)
         if current is None:
             return result("HOLD", "RELEASE_CHANNEL_IDENTITY_UNPROVEN")
         release_id, publisher_id, tag, published = current
@@ -235,7 +266,7 @@ def observe_immutable_release_source(reader: GitHubReader, channel: ReleaseChann
                 or evidence.get("commit") != commit
                 or not isinstance(tree, str) or _TREE.fullmatch(tree) is None):
             return result("HOLD", "RELEASE_NATIVE_EVIDENCE_UNPROVEN")
-        if (identity(reader.get_latest_release(channel.repository)) != current
+        if (_release_identity(reader.get_latest_release(channel.repository), channel) != current
                 or reader.get_release_tag_commit(channel.repository, tag) != commit):
             return result("HOLD", "RELEASE_SOURCE_CHANGED")
         return result("RELEASE_SOURCE_CANDIDATE", "IMMUTABLE_RELEASE_AND_NATIVE_SOURCE_OBSERVED",
