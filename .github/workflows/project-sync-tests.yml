@@ -19,6 +19,7 @@ on:
       - '.github/workflows/repository-bootstrap.yml'
       - '.github/workflows/maintenance-audit.yml'
       - '.devflow/WORKFLOW.yaml'
+      - '.devflow/native-ci-producer.json'
       - 'schemas/repository-bootstrap.v1.schema.json'
       - 'docs/project/**'
       - 'docs/operations/**'
@@ -29,6 +30,7 @@ on:
       - 'devflow_mapped_read/**'
       - 'actions/reference-verify/**'
       - 'templates/bootstrap/verify.yml'
+      - 'templates/bootstrap/pr-owner-metadata.yml'
 
 permissions:
   contents: read
