@@ -1013,6 +1013,8 @@ class TrustedExecutionReceipt:
     inputs: ExecutionInputs
     source_ref: str
     valid_until: datetime | None
+    # Asserted only by the authenticated collector under measured policy.
+    outcome_scope: str = "workflow"
 
 
 def read_execution_verification(
@@ -1021,6 +1023,7 @@ def read_execution_verification(
     *, now: datetime, source_scope_paths: tuple[str, ...] | None = None,
     target_checkout_sha: str | None = None,
     source_scope_policy_sha256: str | None = None,
+    outcome_scope: str = "workflow",
 ) -> dict:
     """Bind trusted, measured execution inputs to a current native job.
 
@@ -1039,6 +1042,14 @@ def read_execution_verification(
     only the source dimension is projected. Recipe, environment, dependencies,
     policy, native outcome and freshness remain mandatory. Scope closure,
     generated/external inputs and receipt authentication are not inferred here.
+
+    Workflow success remains the default. Only an independently protected
+    requirement owner and authenticated collector may both select
+    "independent_job" under the measured policy when the entire guarantee is
+    closed within that job, including its prerequisites, outputs and relevant
+    post-steps. A job name, native success or caller-supplied JSON does not
+    establish independence. The workflow result remains separate; neither
+    scope grants a skip, native check or merge.
     """
     repository = normalize_repository(repository)
 
@@ -1053,6 +1064,8 @@ def read_execution_verification(
             or not _text(guarantee) or not isinstance(now, datetime)
             or now.utcoffset() is None):
         return unknown("EXECUTION_REQUIREMENT_UNKNOWN")
+    if type(outcome_scope) is not str or outcome_scope not in ("workflow", "independent_job"):
+        return unknown("EXECUTION_OUTCOME_SCOPE_INVALID")
     scoped = any(value is not None for value in (
         source_scope_paths, target_checkout_sha, source_scope_policy_sha256))
     if scoped:
@@ -1079,6 +1092,8 @@ def read_execution_verification(
                 not isinstance(receipt.valid_until, datetime)
                 or receipt.valid_until.utcoffset() is None))):
         return unknown("EXECUTION_RECEIPT_INVALID")
+    if type(receipt.outcome_scope) is not str or receipt.outcome_scope != outcome_scope:
+        return unknown("EXECUTION_OUTCOME_SCOPE_MISMATCH")
     native = read_run_verification(reader, repository, receipt.run_id)
     if native.get("status") != "OBSERVED" or native.get("job_coverage") != "COMPLETE_PAGE":
         return unknown("NATIVE_EXECUTION_EVIDENCE_UNKNOWN")
@@ -1127,12 +1142,23 @@ def read_execution_verification(
                 or _object(commit.get("tree")).get("sha") != receipt.inputs.tree_sha):
             return unknown("EXECUTION_CHECKOUT_TREE_MISMATCH")
 
-    # The original guarantee is owned by trusted policy. Never compare only
-    # HEAD or one hash, nor treat a current native job failure as a success.
-    # A non-successful/in-progress workflow is conservatively not reusable.
-    outcome = _outcome(job) if _outcome(run) == "success" else _outcome(run)
-    # In particular, a successful workflow with a queued/failed/skipped job
-    # is not successful evidence for that job's guarantee.
+    # Do not let an unrelated job invalidate a closed, independently proven
+    # guarantee. Retain the existing conservative workflow contract by default.
+    run_outcome, job_outcome = _outcome(run), _outcome(job)
+    outcome = job_outcome if run_outcome == "success" else run_outcome
+    if outcome_scope == "independent_job":
+        # A queued rerun or an unknown/inconsistent lifecycle is not proof of
+        # the current job's result. Cancellation/failure elsewhere does not
+        # revoke a completed successful independent job.
+        if ((run["status"] == "completed"
+             and run_outcome in ("success", "failure", "cancelled", "timed_out")
+             and job["status"] == "completed")
+                or (run["status"] == "in_progress"
+                    and job["status"] in ("queued", "in_progress", "completed"))):
+            outcome = job_outcome
+        else:
+            outcome = "unknown"
+    # The guarantee still requires all measured dimensions and current evidence.
     required_identity = Requirement(repository, guarantee, required_dimensions)
     observed_identity = Requirement(repository, guarantee, observed_dimensions)
     decision = assess_verification(
@@ -1144,6 +1170,9 @@ def read_execution_verification(
         "status": "OBSERVED", "tested_tree": receipt.inputs.tree_sha,
         "checkout_sha": receipt.checkout_sha, "job_source_ref": job["source_ref"],
         "receipt_source_ref": receipt.source_ref, "decision": asdict(decision),
+        "outcome_scope": outcome_scope, "native_run_outcome": run_outcome,
+        "native_job_outcome": job_outcome,
+        "can_skip_verification": False, "can_authorize_merge": False,
         "requires_source_revalidation": True,
     } | scope_evidence
 
