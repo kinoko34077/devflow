@@ -7,12 +7,13 @@ import subprocess
 import tomllib
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.reference_host_policy import resolve_fixed_reference
 from tools.reference_host_stage import (
     ReferenceHostStageError, render_reference_verify_caller,
     render_admitted_reference_verify_caller,
+    render_reference_metadata_caller, render_admitted_reference_metadata_caller,
 )
 from tools import reference_verify_native as native
 
@@ -36,6 +37,50 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
         for bad in ("main", "stable-v1", "a"*39, "a"*40+"\n", "A"*40, "../a", None):
             with self.subTest(bad=bad), self.assertRaises(ReferenceHostStageError):
                 render_reference_verify_caller(bad)
+
+    def test_metadata_caller_uses_fixed_package_and_no_candidate_execution(self):
+        sha = "a" * 40
+        rendered = render_reference_metadata_caller(sha).decode("utf-8")
+        self.assertIn("uses: kinoko34077/devflow/actions/reference-verify@" + sha, rendered)
+        self.assertEqual(rendered.count("mode: package-path"), 1)
+        self.assertEqual(rendered.count("working-directory: ${{ steps.central.outputs.pythonpath }}"), 2)
+        self.assertIn("types: [opened, synchronize, reopened, edited]", rendered)
+        self.assertIn("  pr-owner-metadata:", rendered)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", rendered)
+        self.assertIn("persist-credentials: false", rendered)
+        self.assertIn('python -I -B tools/ci_metadata_edit_gate.py --base-root "$GITHUB_WORKSPACE/trusted-base"', rendered)
+        self.assertIn("python -E -s -B -m tools.control_semantic_postmerge_event", rendered)
+        self.assertEqual(rendered.count("actions/checkout@"), 1)
+        self.assertNotIn("path: candidate", rendered)
+        self.assertNotIn("pull_request_target", rendered)
+        self.assertNotIn("actions: write", rendered)
+        self.assertNotIn("continue-on-error", rendered)
+        for value in ("main", "latest", "a" * 39, None):
+            with self.subTest(value=value), self.assertRaises(ReferenceHostStageError):
+                render_reference_metadata_caller(value)
+
+    def test_metadata_caller_requires_admitted_source_and_capability(self):
+        policy = (ACTION / "reference-host-policy.toml").read_bytes()
+        digest = (ACTION / "reference-host-policy.sha256").read_text().strip()
+        entry = next(e for e in tomllib.loads(policy.decode("utf-8"))["sources"]
+                     if e["channel"] == "native-verify-v1")
+        reader = Mock()
+        reader.get_file.return_value = {"sha": "a" * 40}
+        evidence = {"status": "NATIVE_SOURCE_CANDIDATE", "tree_sha": entry["tree_sha"],
+                    "source_ref": "fixture"}
+        with patch("tools.reference_host_policy.read_fixed_source_verification", return_value=evidence):
+            self.assertEqual(render_admitted_reference_metadata_caller(reader, policy, digest),
+                             render_reference_metadata_caller(entry["commit"]))
+            reader.get_file.assert_called_once_with("kinoko34077/devflow",
+                                                   ".devflow/native-ci-producer.json",
+                                                   ref=entry["commit"])
+            reader.get_file.return_value = None
+            with self.assertRaises(ReferenceHostStageError):
+                render_admitted_reference_metadata_caller(reader, policy, digest)
+        reader.reset_mock()
+        with self.assertRaises(ReferenceHostStageError):
+            render_admitted_reference_metadata_caller(reader, policy, "0" * 64)
+        reader.get_file.assert_not_called()
 
     def test_packaged_policy_digest_and_independent_channel_resolution(self):
         policy = (ACTION / "reference-host-policy.toml").read_bytes()

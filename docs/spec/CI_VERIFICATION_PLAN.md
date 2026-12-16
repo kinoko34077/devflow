@@ -125,3 +125,8 @@ GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致す
 ## 共通metadata admissionの実行入口
 
 保護callerは承認済みsourceの `python -I -B tools/ci_metadata_edit_gate.py --base-root ABSOLUTE_BASE_ROOT` を候補checkout前に呼ぶ。GitHub Actionsのnative pull_request edited event・event base SHA・checkout rootを照合し、追跡済み `.devflow/native-ci-producer.json` のproducer field（workflow_blob_sha以外）と同じbaseのworkflow blobをGit objectから取得する。producer/recipeの未commit変更・PR本文・任意path・caller指定blobは読まない。既存parser/判定器/WAITを利用し、base/descriptor/recipe blobを結果へ記録。KEEPだけexit0、未知/不正/失敗は非zero。独立native verifyと保護callerによるsource/recipe承認は依然必須。公開repoの既存GET経路のみ、権限/runner/新MCP不変。Private読取や中央channelの動的承認・既存固定callerの自動追従は別受入。devflowの旧inlineをこの入口に置換するが、sourceとdescriptorのmain統合までは新しいedited callerはfail closedとなるため、本PRの本文を不要に編集しない。
+
+
+## 参照型metadata callerの固定版代表接続
+
+既存 `render_reference_verify_caller` と同じprotected host承認入口・`native-verify-v1` 固定resolverを利用して、`render_admitted_reference_metadata_caller` が薄いmetadata callerを生成する。従来のpackage-path modeをそのまま使用し、中央のvalidator/admission sourceを実行。候補repoに判定器/validatorを置かず、edited時の追跡済み固有producer/recipeだけを保護baseのGit objectから読む。非editedのowner metadataは中央sourceで検査し、候補checkoutを追加しない。既存native verifyは別途必須であり、同じ所有Issue規則と検証契約を適用できるrepoに限る。生成だけでは採用/保護/権限/CI省略の承認ではない。#1373 exact main 429c94f24ddebfd0873ca59beb6c74507b7a2f4a / tree9803200657baeaab76510dd0c84a7010bf2f653b / post-main49738732166 SUCCESS を前利用者承認の固定供給更新候補とする。従来Base channelsは保持。固定callerは代表検証用であり恒久的な個別pin更新は不採用。動的供給は#1349のimmutable release観測を既存hostで利用する候補とし、publisher governance・revocation・実Git tree照合・保護dispatcher・初回release承認を別受入する。現release一覧は空、Private GET/権限も未受入。実callerの配置・実動作検証は次工程。
