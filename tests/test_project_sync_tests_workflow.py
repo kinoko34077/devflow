@@ -126,6 +126,8 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
             "actions/reference-verify/reference-host-policy.toml",
             "actions/reference-verify/reference-host-policy.sha256",
             "templates/bootstrap/verify.yml",
+            "templates/bootstrap/pr-owner-metadata.yml",
+            ".devflow/native-ci-producer.json",
         ):
             with self.subTest(reference_path=reference_path):
                 self.assertTrue((ROOT / reference_path).is_file())
