@@ -1,7 +1,6 @@
 name: PR owner metadata
 
-# Stage 1: independent validation, while Required PR gate still rechecks edits.
-# Do not retire the old gate until the protected cutover and recovery are accepted.
+# Cutover canary only; main remains unchanged during the experiment.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
@@ -13,13 +12,71 @@ jobs:
   pr-owner-metadata:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.x'
+      - name: Restrict edit admission to the reviewed base lane
+        if: github.event.action == 'edited'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: test "$BASE_REF" = main || test "$BASE_REF" = ci/1121-metadata-cutover-canary
+      - name: Checkout base-side admission implementation
+        if: github.event.action == 'edited'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted-base
+          persist-credentials: false
+      - name: Validate retained native code-check evidence
+        if: github.event.action == 'edited'
+        working-directory: trusted-base
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python -I -B - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = os.environ["BASE_REF"]
+          if repo != "kinoko34077/devflow" or base not in ("main", "ci/1121-metadata-cutover-canary"):
+              raise SystemExit("HOLD: unapproved lane")
+          if git("rev-parse", "HEAD") != os.environ["BASE_SHA"]:
+              raise SystemExit("HOLD: base checkout mismatch")
+          sys.path.insert(0, os.getcwd())
+          from tools.ci_github_evidence import NativeCandidateProducer
+          from tools.ci_metadata_edit_gate import assess_metadata_edit_admission
+          from tools.devflow_mcp_core import GitHubReader
+
+          path = ".github/workflows/project-sync-tests.yml"
+          producer = NativeCandidateProducer(
+              1385584542, base, 366716152, path, git("rev-parse", "HEAD:" + path),
+              "Confirm candidate checkout ",
+              (("verify", ("Unit tests", "Compile check")),
+               ("mcp-stdio-python311", ("Exercise the public MCP contract over stdio",))),
+          )
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          decision = assess_metadata_edit_admission(
+              GitHubReader(), repo, event, os.environ["GITHUB_SHA"],
+              producer, now=datetime.now(timezone.utc))
+          print(json.dumps(decision, ensure_ascii=True, sort_keys=True))
+          raise SystemExit(0 if decision["action"] == "KEEP_NATIVE_CHECK" else 1)
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: candidate
+          persist-credentials: false
       - name: Validate PR owner metadata
+        working-directory: candidate
         run: >-
           python -m tools.control_semantic_postmerge_event
           --validate-pr-owner-metadata

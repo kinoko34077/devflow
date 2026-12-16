@@ -541,8 +541,8 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
         )
         self.assertIn("types: [opened, synchronize, reopened, edited]", source)
         required = WORKFLOW.read_text(encoding="utf-8")
-        # Stage 1 retains the original required gate for edits until cutover.
-        self.assertIn("types: [opened, synchronize, reopened, edited]", required)
+        self.assertIn("types: [opened, synchronize, reopened]", required)
+        self.assertNotIn("types: [opened, synchronize, reopened, edited]", required)
         self.assertIn("  pr-owner-metadata:", source)
         self.assertIn("  contents: read", source)
         self.assertIn("persist-credentials: false", source)
@@ -551,7 +551,8 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
         self.assertNotIn("pip install", source)
         self.assertNotIn("unittest", source)
         self.assertNotIn("py_compile", source)
-        self.assertNotIn("mcp-stdio", source)
+        # The admission policy observes stdio evidence; it must not execute it.
+        self.assertNotIn("python -W error -m unittest", source)
         self.assertNotIn("${{ github.event.pull_request.body }}", source)
         self.assertNotIn("${{ github.event.pull_request.body }}", required)
         command = (
@@ -564,6 +565,18 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
         for text in (source, WORKFLOW.read_text(encoding="utf-8")):
             normalized = " ".join(text.split())
             self.assertIn(command, normalized)
+
+    def test_edit_admission_uses_base_before_candidate_and_no_write_permission(self):
+        source = (ROOT / ".github" / "workflows" / "pr-owner-metadata.yml").read_text(encoding="utf-8")
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", source)
+        self.assertIn("working-directory: trusted-base", source)
+        self.assertIn("assess_metadata_edit_admission", source)
+        self.assertIn('decision["action"] == "KEEP_NATIVE_CHECK"', source)
+        self.assertLess(source.index("Validate retained native code-check evidence"),
+                        source.index("path: candidate"))
+        self.assertNotIn("actions: write", source)
+        self.assertNotIn("pull-requests: write", source)
+        self.assertNotIn("GITHUB_TOKEN", source)
 
     def test_pr_template_changes_run_the_main_push_required_gate(self):
         paths = self.text.split("    paths:\n", 1)[1].split("\n\npermissions:", 1)[0]
