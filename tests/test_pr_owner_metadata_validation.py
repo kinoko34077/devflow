@@ -541,8 +541,8 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
         )
         self.assertIn("types: [opened, synchronize, reopened, edited]", source)
         required = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("types: [opened, synchronize, reopened]", required)
-        self.assertNotIn("types: [opened, synchronize, reopened, edited]", required)
+        # Stage 1 retains the original required gate for edits until cutover.
+        self.assertIn("types: [opened, synchronize, reopened, edited]", required)
         self.assertIn("  pr-owner-metadata:", source)
         self.assertIn("  contents: read", source)
         self.assertIn("persist-credentials: false", source)

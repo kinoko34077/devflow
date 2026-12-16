@@ -2,9 +2,7 @@ name: Required PR gate
 
 on:
   pull_request:
-    # Draft trial: metadata edits are handled by the independent workflow.
-    # Do not promote this trial until protected cutover/base recovery is accepted.
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
     paths:
@@ -17,6 +15,7 @@ on:
       - 'features/**'
       - '.github/pull_request_template.md'
       - '.github/workflows/project-sync*.yml'
+      - '.github/workflows/pr-owner-metadata.yml'
       - '.github/workflows/repository-bootstrap.yml'
       - '.github/workflows/maintenance-audit.yml'
       - '.devflow/WORKFLOW.yaml'
@@ -39,6 +38,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Confirm candidate checkout ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.x'
@@ -79,6 +82,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Confirm candidate checkout ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.11'

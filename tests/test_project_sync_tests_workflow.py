@@ -22,6 +22,23 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
         self.assertIn("if: github.event_name == 'pull_request'", verify[metadata:install])
         self.assertNotIn("continue-on-error:", verify[metadata:install])
 
+    def test_required_jobs_confirm_the_event_candidate_before_execution(self) -> None:
+        source = WORKFLOW.read_text(encoding="utf-8")
+        for job, first_execution in (
+            ("verify", "Install MCP runtime dependencies"),
+            ("mcp-stdio-python311", "Install pinned MCP runtime dependencies"),
+        ):
+            with self.subTest(job=job):
+                body = source.split(f"  {job}:\\n", 1)[1]
+                if job == "verify":
+                    body = body.split("  mcp-stdio-python311:", 1)[0]
+                marker = body.index("      - name: Confirm candidate checkout ${{ github.sha }}")
+                self.assertIn("ref: ${{ github.sha }}", body[:marker])
+                self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', body)
+                self.assertLess(marker, body.index(f"      - name: {first_execution}"))
+                self.assertNotIn("continue-on-error:", body)
+        self.assertIn("- '.github/workflows/pr-owner-metadata.yml'", source)
+
     def test_main_push_filter_covers_feature_spec_and_operations_routes(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         push = re.search(
