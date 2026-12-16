@@ -23,7 +23,7 @@ if not __package__:
 
 from tools.ci_github_evidence import (
     FixedSourceRequirement, read_fixed_source_verification,
-    valid_fixed_source_requirement,
+    valid_fixed_source_requirement, read_scoped_tree_identity,
 )
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader
 
@@ -150,6 +150,75 @@ class ReleaseChannel:
     workflow_id: int
     workflow_path: str
     required_jobs: tuple[str, ...]
+
+
+_CENTRAL_POLICY_REPO = "kinoko34077/devflow"
+_CENTRAL_POLICY_PATHS = (
+    "actions/reference-verify/reference-host-policy.toml",
+    "actions/reference-verify/reference-host-policy.sha256",
+)
+
+
+def observe_central_policy_scope(reader: GitHubReader) -> dict:
+    """Exact data-only observation; not authorization of the mutable branch.
+
+    A separately admitted host must establish the central branch governance.
+    No executable files are loaded from this branch.
+    """
+    commit = reader.get_branch_head(_CENTRAL_POLICY_REPO, "main")
+    scope = read_scoped_tree_identity(reader, _CENTRAL_POLICY_REPO, commit,
+                                      _CENTRAL_POLICY_PATHS)
+    rows = scope.get("entries")
+    if (scope.get("status") != "OBSERVED" or scope.get("commit_sha") != commit
+            or scope.get("repository") != _CENTRAL_POLICY_REPO
+            or not isinstance(rows, list) or len(rows) != 2
+            or any(not isinstance(row, dict) or row.get("present") is not True
+                   or row.get("mode") != "100644" or row.get("type") != "blob"
+                   or not isinstance(row.get("sha"), str) or not _TREE.fullmatch(row["sha"])
+                   for row in rows)):
+        raise FixedPolicyError("CENTRAL_POLICY_SCOPE_UNAVAILABLE")
+    blobs = {row.get("path"): row["sha"] for row in rows}
+    if set(blobs) != set(_CENTRAL_POLICY_PATHS):
+        raise FixedPolicyError("CENTRAL_POLICY_SCOPE_UNAVAILABLE")
+    return {"commit": commit, "blobs": blobs}
+
+
+def read_central_policy_snapshot(reader: GitHubReader) -> tuple[bytes, str, dict]:
+    """Read only the existing policy and digest, bound to exact Git blobs.
+
+    The digest accompanies data and is not independent approval. A snapshot
+    from this function must never establish host or publisher authority.
+    """
+    scope = observe_central_policy_scope(reader)
+    payloads = []
+    for path in _CENTRAL_POLICY_PATHS:
+        file = reader.get_file(_CENTRAL_POLICY_REPO, path, ref=scope["commit"])
+        if not isinstance(file, dict) or not isinstance(file.get("content"), str):
+            raise FixedPolicyError("CENTRAL_POLICY_FILE_UNAVAILABLE")
+        data = file["content"].encode("utf-8")
+        expected = scope["blobs"][path]
+        if (len(data) > _MAX_POLICY_BYTES or file.get("sha") != expected
+                or hashlib.sha1(b"blob " + str(len(data)).encode("ascii")
+                                + b"\0" + data).hexdigest() != expected):
+            raise FixedPolicyError("CENTRAL_POLICY_BLOB_MISMATCH")
+        payloads.append(data)
+    policy, digest_bytes = payloads
+    try:
+        digest = digest_bytes.decode("ascii").strip()
+    except UnicodeError:
+        raise FixedPolicyError("CENTRAL_POLICY_DIGEST_INVALID") from None
+    if not fixed_policy_identity_matches(policy, digest):
+        raise FixedPolicyError("CENTRAL_POLICY_DIGEST_INVALID")
+    parse_fixed_policy_structure(policy, digest)
+    return policy, digest, scope
+
+
+def central_policy_scope_matches(reader: GitHubReader, initial: dict) -> bool:
+    """Recheck only policy objects; unrelated central commits do not revoke."""
+    try:
+        return observe_central_policy_scope(reader)["blobs"] == initial["blobs"]
+    except (DevflowMCPError, FixedPolicyError, TypeError, ValueError, KeyError):
+        return False
 
 
 def approved_release_requirement(

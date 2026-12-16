@@ -125,6 +125,32 @@ def staged_release_source(reader, channel, host_root: Path, git_run, *,
 
 
 @contextmanager
+def staged_central_policy_release(reader, channel, host_root: Path, git_run):
+    """Observe dynamic policy and stage its matching release, without execution.
+
+    Not a production dispatcher: separately admitted branch governance,
+    publisher authority and host protection remain prerequisites.
+    """
+    from tools.reference_host_policy import (
+        FixedPolicyError, read_central_policy_snapshot, central_policy_scope_matches,
+    )
+    from tools.devflow_mcp_core import DevflowMCPError
+
+    try:
+        policy, digest, scope = read_central_policy_snapshot(reader)
+    except (DevflowMCPError, FixedPolicyError, OSError, ValueError, TypeError, KeyError):
+        raise NativeVerifyError("Central policy snapshot unavailable") from None
+    with staged_release_source(reader, channel, host_root, git_run,
+                               approved_policy=(policy, digest)) as (source, receipt):
+        if not central_policy_scope_matches(reader, scope):
+            raise NativeVerifyError("Central policy changed during staging")
+        yield source, receipt | {"policy_commit": scope["commit"],
+                                 "policy_blobs": scope["blobs"],
+                                 "policy_authority_verified": False,
+                                 "can_authorize_execution": False}
+
+
+@contextmanager
 def prepared_reference_host(env: dict, *, for_seed: bool = False):
     """Share the fixed native host setup; seed mode is a read-only devflow job."""
 

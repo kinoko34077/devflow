@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader
 from tools.reference_host_policy import (
     ReleaseChannel, observe_immutable_release_source, release_source_pointer_matches,
+    read_central_policy_snapshot, central_policy_scope_matches, FixedPolicyError,
 )
 from tools import reference_verify_native as native_host
 
@@ -236,7 +237,7 @@ required_jobs = ["verify", "mcp-stdio-python311"]
                 check.assert_not_called()
                 runner.assert_not_called()
 
-    def test_policy_tree_mismatch_and_explicit_rollback(self):
+    def test_policy_tree_mismatch_and_match(self):
         with patch("tools.reference_host_policy.read_fixed_source_verification",
                    return_value=self.native) as check:
             result = observe_immutable_release_source(
@@ -303,6 +304,106 @@ required_jobs = ["verify", "mcp-stdio-python311"]
                     with self.assertRaises(native_host.NativeVerifyError):
                         native_host._checkout_exact_source(runner, destination, repository, COMMIT, TREE)
             runner.assert_not_called()
+
+    def test_malformed_approved_policy_is_held(self):
+        raw = b"schema_version = ["
+        for packet in (raw, (raw,), (raw, "0" * 64, None),
+                       (raw, hashlib.sha256(raw).hexdigest())):
+            with self.subTest(packet=packet):
+                with patch("tools.reference_host_policy.read_fixed_source_verification") as check:
+                    result = observe_immutable_release_source(
+                        self.reader, CHANNEL, approved_policy=packet)
+                self.assertEqual(result["reason"], "RELEASE_POLICY_NOT_APPROVED")
+                check.assert_not_called()
+        self.reader.get_latest_release.assert_not_called()
+
+    def test_explicit_rollback_requires_both_policy_and_latest(self):
+        older = "4" * 40
+        packet = self.approved_policy(commit=older)
+        with patch("tools.reference_host_policy.read_fixed_source_verification",
+                   return_value=self.native) as check:
+            self.assertEqual(observe_immutable_release_source(
+                self.reader, CHANNEL, approved_policy=packet)["reason"],
+                "RELEASE_NOT_SELECTED_BY_POLICY")
+            check.assert_not_called()
+            tag = CHANNEL.channel + "-" + older
+            self.release.update(tag_name=tag, html_url=f"https://github.com/{REPO}/releases/tag/{tag}")
+            self.reader.get_release_tag_commit.return_value = older
+            self.native.update(commit=older, policy_revision=f"release:42:{tag}")
+            result = observe_immutable_release_source(
+                self.reader, CHANNEL, approved_policy=packet)
+            self.assertEqual(result["commit"], older)
+            self.assertFalse(result["can_authorize_execution"])
+
+    def central_fixture(self):
+        from tools.reference_host_policy import _CENTRAL_POLICY_PATHS
+        policy, digest = self.approved_policy()
+        blobs = {}
+        files = {}
+        for path, data in zip(_CENTRAL_POLICY_PATHS, (policy, digest.encode() + b"\n")):
+            # Independent Git implementation: never duplicate the production
+            # blob hash formula in this fixture.
+            oid = subprocess.check_output(
+                ["git", "hash-object", "--stdin"], input=data,
+            ).decode("ascii").strip()
+            blobs[path] = oid
+            files[path] = {"sha": oid, "content": data.decode()}
+        self.reader.get_branch_head.return_value = COMMIT
+        self.reader.get_file.side_effect = lambda repo, path, *, ref: files[path]
+        scope = {"status": "OBSERVED", "repository": REPO, "commit_sha": COMMIT,
+                 "entries": [{"path": path, "present": True, "mode": "100644",
+                              "type": "blob", "sha": oid} for path, oid in blobs.items()]}
+        return policy, digest, files, scope
+
+    def test_central_policy_snapshot_binds_exact_blob_bytes(self):
+        policy, digest, files, scope = self.central_fixture()
+        with patch("tools.reference_host_policy.read_scoped_tree_identity",
+                   return_value=scope):
+            actual, checksum, snapshot = read_central_policy_snapshot(self.reader)
+            self.assertEqual((actual, checksum), (policy, digest))
+            self.assertTrue(central_policy_scope_matches(self.reader, snapshot))
+            self.reader.get_branch_head.return_value = "5" * 40
+            scope["commit_sha"] = "5" * 40
+            self.assertTrue(central_policy_scope_matches(self.reader, snapshot))
+            scope["entries"][0]["sha"] = "6" * 40
+            self.assertFalse(central_policy_scope_matches(self.reader, snapshot))
+            with self.assertRaises(FixedPolicyError):
+                read_central_policy_snapshot(self.reader)
+
+    def test_central_policy_rejects_symlink_and_malformed_contents(self):
+        policy, digest, files, scope = self.central_fixture()
+        with patch("tools.reference_host_policy.read_scoped_tree_identity",
+                   return_value=scope):
+            scope["entries"][0]["mode"] = "120000"
+            with self.assertRaises(FixedPolicyError):
+                read_central_policy_snapshot(self.reader)
+            self.reader.get_file.assert_not_called()
+            scope["entries"][0]["mode"] = "100644"
+            next(iter(files.values()))["content"] += "tampered"
+            with self.assertRaises(FixedPolicyError):
+                read_central_policy_snapshot(self.reader)
+
+    def test_central_stage_rechecks_policy_before_yield(self):
+        from contextlib import contextmanager
+        policy, digest, files, scope = self.central_fixture()
+        @contextmanager
+        def stage(reader, channel, root, runner, *, approved_policy):
+            self.assertEqual(approved_policy, (policy, digest))
+            yield root, {"can_authorize_execution": False}
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            with patch("tools.reference_host_policy.read_scoped_tree_identity", return_value=scope), \
+                 patch("tools.reference_verify_native.staged_release_source", side_effect=stage), \
+                 patch("tools.reference_host_policy.central_policy_scope_matches",
+                       side_effect=[False, True]):
+                with self.assertRaises(native_host.NativeVerifyError):
+                    with native_host.staged_central_policy_release(self.reader, CHANNEL, root, Mock()):
+                        self.fail("Revoked policy yielded")
+                with native_host.staged_central_policy_release(
+                        self.reader, CHANNEL, root, Mock()) as (_, receipt):
+                    self.assertFalse(receipt["can_authorize_execution"])
+                    self.assertFalse(receipt["policy_authority_verified"])
+                    self.assertEqual(receipt["policy_commit"], COMMIT)
 
     def test_native_failure_not_admitted(self):
         self.native["status"] = "NOT_SUCCESSFUL"
