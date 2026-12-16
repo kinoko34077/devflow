@@ -367,11 +367,12 @@ class ExecutionEvidenceTests(unittest.TestCase):
             "trusted-host:fixture", self.now + timedelta(hours=1),
         )
 
-    def read(self, required=None, receipt="default"):
+    def read(self, required=None, receipt="default", outcome_scope="workflow"):
         return read_execution_verification(
             self.f.reader, REPO, "code-verification",
             self.inputs if required is None else required,
             self.receipt if receipt == "default" else receipt, now=self.now,
+            outcome_scope=outcome_scope,
         )
 
     def test_exact_job_and_actual_checkout_bind_measured_identity(self):
@@ -535,6 +536,84 @@ class ExecutionEvidenceTests(unittest.TestCase):
         self.f.jobs["jobs"][0].update(status="completed", conclusion="success")
         self.f.run.update(status="completed", conclusion="failure")
         self.assertEqual(self.read()["decision"]["action"], "RUN")
+
+
+
+    def test_independent_success_survives_other_job_failure_or_interruption(self):
+        receipt = replace(self.receipt, outcome_scope="independent_job")
+        for status, conclusion in (
+            ("completed", "failure"), ("completed", "cancelled"),
+            ("completed", "timed_out"), ("in_progress", None),
+        ):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.f.run.update(status=status, conclusion=conclusion)
+                result = self.read(receipt=receipt, outcome_scope="independent_job")
+                self.assertEqual(result["decision"]["action"], "REUSE_CANDIDATE")
+                self.assertEqual(result["native_job_outcome"], "success")
+                self.assertEqual(result["native_run_outcome"], conclusion or status)
+                self.assertEqual(result["outcome_scope"], "independent_job")
+                self.assertFalse(result["can_skip_verification"])
+                self.assertFalse(result["can_authorize_merge"])
+                self.assertTrue(result["requires_source_revalidation"])
+                self.assertNotEqual(self.read()["decision"]["action"], "REUSE_CANDIDATE")
+
+    def test_independence_requires_both_trusted_sides(self):
+        independent = replace(self.receipt, outcome_scope="independent_job")
+        for required_scope, receipt, reason in (
+            ("independent_job", self.receipt, "EXECUTION_OUTCOME_SCOPE_MISMATCH"),
+            ("workflow", independent, "EXECUTION_OUTCOME_SCOPE_MISMATCH"),
+            ("independent_job", replace(self.receipt, outcome_scope=True),
+             "EXECUTION_OUTCOME_SCOPE_MISMATCH"),
+            ("unknown", self.receipt, "EXECUTION_OUTCOME_SCOPE_INVALID"),
+            (True, independent, "EXECUTION_OUTCOME_SCOPE_INVALID"),
+            ("independent_job", None, "TRUSTED_EXECUTION_RECEIPT_UNAVAILABLE"),
+        ):
+            with self.subTest(required_scope=required_scope, receipt=receipt):
+                result = self.read(receipt=receipt, outcome_scope=required_scope)
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(result["decision"]["action"], "HOLD")
+                self.assertIsNone(result["tested_tree"])
+        self.assertEqual(self.f.calls, [])
+
+    def test_independent_job_never_reuses_unsuccessful_or_unproven_result(self):
+        receipt = replace(self.receipt, outcome_scope="independent_job")
+        self.f.run.update(status="completed", conclusion="failure")
+        for conclusion in ("failure", "cancelled", "skipped", "timed_out", "neutral", None):
+            with self.subTest(conclusion=conclusion):
+                self.f.jobs["jobs"][0].update(status="completed", conclusion=conclusion)
+                self.assertEqual(self.read(receipt=receipt, outcome_scope="independent_job")
+                                 ["decision"]["action"], "RUN")
+        self.f.jobs["jobs"][0].update(status="in_progress", conclusion=None)
+        self.assertEqual(self.read(receipt=receipt, outcome_scope="independent_job")
+                         ["decision"]["action"], "RUN")
+        self.f.run.update(status="in_progress", conclusion=None)
+        self.assertEqual(self.read(receipt=receipt, outcome_scope="independent_job")
+                         ["decision"]["action"], "WAIT")
+        self.f.jobs["jobs"][0].update(status="completed", conclusion="success")
+        for status, conclusion in (("queued", None), ("unknown", None),
+                                   ("completed", None), ("completed", "unexpected")):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.f.run.update(status=status, conclusion=conclusion)
+                self.assertEqual(self.read(receipt=receipt, outcome_scope="independent_job")
+                                 ["decision"]["action"], "RUN")
+
+    def test_independent_job_preserves_identity_freshness_and_latest_attempt(self):
+        receipt = replace(self.receipt, outcome_scope="independent_job")
+        self.f.run.update(status="completed", conclusion="failure")
+        for field, value in (("tree_sha", "f" * 40), ("recipe_sha256", "f" * 64),
+                             ("environment_sha256", "f" * 64), ("dependencies_sha256", "f" * 64),
+                             ("policy_sha256", "f" * 64)):
+            with self.subTest(field=field):
+                result = self.read(required=replace(self.inputs, **{field: value}),
+                                   receipt=receipt, outcome_scope="independent_job")
+                self.assertEqual(result["decision"]["action"], "RUN")
+        self.assertEqual(self.read(receipt=replace(receipt, valid_until=self.now),
+                                   outcome_scope="independent_job")["decision"]["action"], "RUN")
+        self.assertEqual(self.read(receipt=replace(receipt, job_attempt=2),
+                                   outcome_scope="independent_job")["decision"]["action"], "HOLD")
+        self.f.jobs["total_count"] = 2
+        self.assertEqual(self.read(receipt=receipt, outcome_scope="independent_job")
+                         ["decision"]["action"], "HOLD")
 
 
 class LocalExecutionEvidenceTests(unittest.TestCase):
