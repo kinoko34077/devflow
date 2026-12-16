@@ -46,6 +46,25 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
         self.assertEqual(rendered.count("working-directory: ${{ steps.central.outputs.pythonpath }}"), 2)
         self.assertIn("types: [opened, synchronize, reopened, edited]", rendered)
         self.assertIn("  pr-owner-metadata:", rendered)
+        # Guard the exact narrow permission block and the three edited-only
+        # steps, not only the absence of one particular write scope.
+        self.assertEqual(rendered.count("permissions:"), 1)
+        self.assertIn("\npermissions:\n  contents: read\n\njobs:\n", rendered)
+        steps = re.split(r"(?m)^      - ", rendered.split("    steps:\n", 1)[1])[1:]
+        self.assertEqual(len(steps), 6)
+        expected = {
+            "Restrict edit admission to the default base lane",
+            "Checkout protected base producer declaration",
+            "Validate retained native code-check evidence",
+        }
+        actual = set()
+        for step in steps:
+            conditions = re.findall(r"(?m)^        if: (.*)$", step)
+            if conditions:
+                self.assertEqual(conditions, ["github.event.action == 'edited'"])
+                self.assertTrue(step.startswith("name: "))
+                actual.add(step.splitlines()[0].removeprefix("name: "))
+        self.assertEqual(actual, expected)
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", rendered)
         self.assertIn("persist-credentials: false", rendered)
         self.assertIn('python -I -B tools/ci_metadata_edit_gate.py --base-root "$GITHUB_WORKSPACE/trusted-base"', rendered)
