@@ -120,3 +120,8 @@ GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致す
 ## 既存read CLIへのnative候補観測接続
 
 `python -m tools.devflow_read_cli ci-candidate-evidence --repository OWNER/REPO --pr-number N --request-file FILE` は既存read CLIから同じ `read_native_candidate_evidence` を一回呼ぶ。UTF-8 JSON requestは `{"producer":{...}}` のみ。producerはNativeCandidateProducerの全field（repository_id, branch, workflow_id, workflow_path, workflow_blob_sha, checkout_prefix, required_jobs）を宣言し、required_jobsは [job名, [必要step名...]] の配列。未知field/型不正/重複JSON/混合targetはsource read前に拒否。OBSERVEDは0、UNKNOWNは2。producer_approval_verified/can_authorize_execution/can_authorize_mergeはfalse、既存can_skip_verification=false、tested_tree=nullを保持する。caller宣言は承認済みrecipeの証拠ではない。CLIはread-only、一回観測で待機/再実行せず、Workflow側の限定wait/統合権限を共有しない。MCP登録数/schema、token、runner、配備channelは不変。
+
+
+## 共通metadata admissionの実行入口
+
+保護callerは承認済みsourceの `python -I -B tools/ci_metadata_edit_gate.py --base-root ABSOLUTE_BASE_ROOT` を候補checkout前に呼ぶ。GitHub Actionsのnative pull_request edited event・event base SHA・checkout rootを照合し、追跡済み `.devflow/native-ci-producer.json` のproducer field（workflow_blob_sha以外）と同じbaseのworkflow blobをGit objectから取得する。producer/recipeの未commit変更・PR本文・任意path・caller指定blobは読まない。既存parser/判定器/WAITを利用し、base/descriptor/recipe blobを結果へ記録。KEEPだけexit0、未知/不正/失敗は非zero。独立native verifyと保護callerによるsource/recipe承認は依然必須。公開repoの既存GET経路のみ、権限/runner/新MCP不変。Private読取や中央channelの動的承認・既存固定callerの自動追従は別受入。devflowの旧inlineをこの入口に置換するが、sourceとdescriptorのmain統合までは新しいedited callerはfail closedとなるため、本PRの本文を不要に編集しない。
