@@ -15,6 +15,7 @@ from tools.ci_github_evidence import (
     read_execution_verification, read_fixed_source_verification,
     read_pr_verification, read_run_verification, read_run_artifact_observation,
     ArtifactProducer, read_retained_artifact_candidate,
+    NativeCandidateProducer, read_native_candidate_evidence,
 )
 from tools.devflow_mcp_core import GitHubReader, DevflowMCPError
 
@@ -1029,6 +1030,115 @@ class RetainedArtifactCandidateTests(unittest.TestCase):
         self.merged()
         self.fixture.f.branch["commit"]["sha"] = BASE
         self.assertEqual(self.observe(self.target)["reason"], "ARTIFACT_TARGET_NOT_CURRENT")
+
+
+class NativeCandidateEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.f = ReaderFixture()
+        f = self.f
+        f.pr["head"].update(ref="feature", repo={"id": 100})
+        f.pr["base"]["repo"]["id"] = 100
+        f.run.update(repository={"full_name": REPO, "id": 100},
+                     head_repository={"id": 100}, head_branch="feature", run_number=9)
+        self.prefix = "Confirm candidate checkout "
+        f.jobs["jobs"][0].update(run_attempt=2, steps=[
+            {"name": self.prefix + MERGE, "number": 3, "status": "completed", "conclusion": "success"},
+            {"name": "Unit tests", "number": 7, "status": "completed", "conclusion": "success"},
+            {"name": "Compile check", "number": 8, "status": "completed", "conclusion": "success"},
+        ])
+        other = dict(f.jobs["jobs"][0], id=11, name="mcp-stdio")
+        other["steps"] = [copy.deepcopy(other["steps"][0]),
+                          {"name": "MCP tests", "number": 6, "status": "completed", "conclusion": "success"}]
+        f.jobs = {"total_count": 2, "jobs": [f.jobs["jobs"][0], other]}
+        self.blob = "9" * 40
+        self.producer = NativeCandidateProducer(
+            100, "main", 13, RUN["path"], self.blob, self.prefix,
+            (("verify", ("Unit tests", "Compile check")), ("mcp-stdio", ("MCP tests",))))
+        self.other_sha = "8" * 40
+        self.other_commit = {"sha": self.other_sha, "tree": {"sha": TREE},
+                             "parents": [{"sha": BASE}, {"sha": HEAD}]}
+
+        def transport(url, headers):
+            path = urlsplit(url).path
+            if path.endswith("/contents/" + RUN["path"]):
+                return {"type": "file", "sha": self.blob, "content": "YQ=="}
+            if path.endswith("/git/commits/" + self.other_sha):
+                return self.other_commit
+            return f.get(url, headers)
+        self.reader = GitHubReader(transport=transport)
+
+    def observe(self):
+        return read_native_candidate_evidence(
+            self.reader, REPO, 7, self.producer, now=datetime.now(timezone.utc))
+
+    def test_same_checkout_both_jobs_empty_association_is_historical_only(self):
+        r = self.observe()
+        self.assertEqual(r["historical_candidate_decision"]["action"], "REUSE_CANDIDATE")
+        self.assertEqual(r["checkout_tree"], TREE)
+        self.assertIsNone(r["tested_tree"])
+        self.assertEqual(r["code_equivalence"]["status"], "UNKNOWN")
+        self.assertFalse(r["can_skip_verification"])
+        self.assertEqual(len(r["job_source_refs"]), 2)
+
+    def test_latest_failure_or_active_does_not_fall_back_to_old_success(self):
+        f = self.f
+        for status, conclusion in (("completed", "failure"), ("in_progress", None)):
+            with self.subTest(status=status):
+                new = dict(f.run, id=43, run_number=10, status=status, conclusion=conclusion)
+                f.workflow_runs = {"total_count": 2, "workflow_runs": [f.run, new]}
+                self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_LATEST_RUN_NOT_SUCCESSFUL")
+
+    def test_incomplete_or_ambiguous_run_list_is_not_success(self):
+        f = self.f
+        for rows, count in (([f.run], 2), ([f.run, dict(f.run, id=43)], 2)):
+            with self.subTest(count=count, size=len(rows)):
+                f.workflow_runs = {"total_count": count, "workflow_runs": rows}
+                self.assertEqual(self.observe()["historical_candidate_decision"]["action"], "HOLD")
+
+    def test_different_checkout_sha_requires_matching_parents_and_tree(self):
+        for job in self.f.jobs["jobs"]:
+            job["steps"][0]["name"] = self.prefix + self.other_sha
+        self.assertEqual(self.observe()["historical_candidate_decision"]["action"], "REUSE_CANDIDATE")
+        self.other_commit["tree"]["sha"] = "7" * 40
+        self.assertEqual(self.observe()["historical_candidate_decision"]["action"], "RUN")
+        self.other_commit["parents"][0]["sha"] = "6" * 40
+        self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_CHECKOUT_UNPROVEN")
+
+    def test_recipe_mismatch_is_not_equivalent(self):
+        self.blob = "7" * 40
+        self.assertEqual(self.observe()["historical_candidate_decision"]["action"], "RUN")
+
+    def test_failed_or_skipped_or_missing_required_step_is_not_success(self):
+        step = self.f.jobs["jobs"][0]["steps"][1]
+        for conclusion in ("failure", "skipped", None):
+            with self.subTest(conclusion=conclusion):
+                step["conclusion"] = conclusion
+                self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_REQUIRED_STEPS_UNPROVEN")
+        self.f.jobs["jobs"][0]["steps"].pop(1)
+        self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_REQUIRED_STEPS_UNPROVEN")
+
+    def test_both_jobs_must_confirm_same_checkout(self):
+        self.f.jobs["jobs"][1]["steps"][0]["name"] = self.prefix + self.other_sha
+        self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_CHECKOUT_MISMATCH")
+
+    def test_retarget_stale_or_conflicting_association_is_not_success(self):
+        f = self.f
+        f.pr["base"]["ref"] = "release"
+        self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_TARGET_UNPROVEN")
+        f.pr["base"]["ref"] = "main"
+        f.branch["commit"]["sha"] = "7" * 40
+        self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_TARGET_UNPROVEN")
+        f.branch["commit"]["sha"] = BASE
+        f.run["pull_requests"] = [{"number": 8}]
+        self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_PR_ASSOCIATION_UNPROVEN")
+
+    def test_fork_wrong_recipe_source_or_native_job_failure_is_not_success(self):
+        f = self.f
+        f.run["head_repository"]["id"] = 200
+        self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_RUN_IDENTITY_MISMATCH")
+        f.run["head_repository"]["id"] = 100
+        f.jobs["jobs"][1]["conclusion"] = "failure"
+        self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_REQUIRED_JOB_UNPROVEN")
 
 
 if __name__ == "__main__":
