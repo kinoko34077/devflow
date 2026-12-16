@@ -100,12 +100,15 @@ class LocalVerifyTests(unittest.TestCase):
     def test_empty_suite_does_not_pass(self):
         with patch("tools.ci_local_python.os.geteuid", return_value=1000), patch(
             "tools.ci_local_python._run",
-            side_effect=[(0, b"3.11.18\n", 1), (0, b"Ran 0 tests in 0.0s\n", 2)],
+            side_effect=[(0, b"3.11.18\n", 1), (0, b"Ran 0 tests in 0.0s\n", 2),
+                         (0, b"", 3), (0, b"help", 4)],
         ) as run:
             result = run_python_verify(self.repo, self.source, self.tree, self.recipe,
                                        {"3.11.18": self.runtime}, host_root=self.host)
         self.assertFalse(result.all_steps_success)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual([(s.step, s.exit_code) for s in result.steps],
+                         [("unit", 125), ("compile", 0), ("cli", 0)])
 
     def test_wrong_runtime_denies_before_tests(self):
         with patch("tools.ci_local_python.os.geteuid", return_value=1000), patch(
@@ -244,18 +247,31 @@ class LocalVerifyTests(unittest.TestCase):
         with self.assertRaisesRegex(LocalVerificationError,"HOST_PROFILE_ALIAS_MISMATCH"):
             host_profile_files(self.host)
 
-    def test_failed_step_output_only_is_preserved(self):
-        failures=[]
-        with patch("tools.ci_local_python.os.geteuid", return_value=1000), patch(
-            "tools.ci_local_python._run",
-            side_effect=[(0,b"3.11.18\n",1),(1,b"Ran 1 test in 0.1s\nFAILED",2)],
-        ):
-            result=run_python_verify(self.repo,self.source,self.tree,self.recipe,
-                                     {"3.11.18":self.runtime},host_root=self.host,
-                                     failure_sink=lambda *args:failures.append(args))
-        self.assertFalse(result.all_steps_success)
-        self.assertEqual(failures,[("3.11.18","unit",b"Ran 1 test in 0.1s\nFAILED")])
-        self.assertEqual(result.steps[0].output_sha256,hashlib.sha256(failures[0][2]).hexdigest())
+    def test_failed_or_timed_out_step_preserves_output_and_independent_checks(self):
+        for first_rc in (1, 124):
+            with self.subTest(first_rc=first_rc):
+                failures = []
+                with patch("tools.ci_local_python.os.geteuid", return_value=1000), patch(
+                    "tools.ci_local_python._run",
+                    side_effect=[(0, b"3.11.18\n", 1), (first_rc, b"unit error", 2),
+                                 (1, b"compile error", 3), (0, b"help", 4)],
+                ) as run:
+                    result = run_python_verify(
+                        self.repo, self.source, self.tree, self.recipe,
+                        {"3.11.18": self.runtime}, host_root=self.host,
+                        failure_sink=lambda *args: failures.append(args))
+                self.assertFalse(result.all_steps_success)
+                self.assertFalse(result.can_authorize_merge)
+                self.assertFalse(result.native_ci)
+                self.assertEqual(run.call_count, 4)
+                self.assertEqual([(s.step, s.exit_code) for s in result.steps],
+                                 [("unit", first_rc), ("compile", 1), ("cli", 0)])
+                self.assertEqual(failures, [("3.11.18", "unit", b"unit error"),
+                                            ("3.11.18", "compile", b"compile error")])
+                self.assertEqual(result.steps[0].output_sha256,
+                                 hashlib.sha256(failures[0][2]).hexdigest())
+                self.assertEqual(result.steps[1].output_sha256,
+                                 hashlib.sha256(failures[1][2]).hexdigest())
 
     def test_unit_only_executes_no_unrequested_steps(self):
         from dataclasses import replace
