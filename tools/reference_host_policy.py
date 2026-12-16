@@ -199,7 +199,7 @@ def read_central_policy_snapshot(reader: GitHubReader) -> tuple[bytes, str, dict
         expected = scope["blobs"][path]
         if (len(data) > _MAX_POLICY_BYTES or file.get("sha") != expected
                 or hashlib.sha1(b"blob " + str(len(data)).encode("ascii")
-                                + b"\\0" + data).hexdigest() != expected):
+                                + b"\0" + data).hexdigest() != expected):
             raise FixedPolicyError("CENTRAL_POLICY_BLOB_MISMATCH")
         payloads.append(data)
     policy, digest_bytes = payloads

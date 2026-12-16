@@ -340,8 +340,8 @@ required_jobs = ["verify", "mcp-stdio-python311"]
         policy, digest = self.approved_policy()
         blobs = {}
         files = {}
-        for path, data in zip(_CENTRAL_POLICY_PATHS, (policy, digest.encode() + b"\\n")):
-            oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\\0" + data).hexdigest()
+        for path, data in zip(_CENTRAL_POLICY_PATHS, (policy, digest.encode() + b"\n")):
+            oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
             blobs[path] = oid
             files[path] = {"sha": oid, "content": data.decode()}
         self.reader.get_branch_head.return_value = COMMIT
@@ -388,8 +388,8 @@ required_jobs = ["verify", "mcp-stdio-python311"]
             yield root, {"can_authorize_execution": False}
         with tempfile.TemporaryDirectory() as name:
             root = Path(name).resolve()
-            with patch("tools.reference_host_policy.read_scoped_tree_identity", return_value=scope), \\
-                 patch("tools.reference_verify_native.staged_release_source", side_effect=stage), \\
+            with patch("tools.reference_host_policy.read_scoped_tree_identity", return_value=scope), \
+                 patch("tools.reference_verify_native.staged_release_source", side_effect=stage), \
                  patch("tools.reference_host_policy.central_policy_scope_matches",
                        side_effect=[False, True]):
                 with self.assertRaises(native_host.NativeVerifyError):
