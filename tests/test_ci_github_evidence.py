@@ -1141,5 +1141,67 @@ class NativeCandidateEvidenceTests(unittest.TestCase):
         self.assertEqual(self.observe()["reason"], "NATIVE_CANDIDATE_REQUIRED_JOB_UNPROVEN")
 
 
+class MetadataEditAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        NativeCandidateEvidenceTests.setUp(self)
+        self.f.pr["body"] = "- Owning-Issue: #1121"
+        self.event = {
+            "action": "edited", "number": 7,
+            "repository": {"full_name": REPO, "id": 100, "default_branch": "main"},
+            "pull_request": copy.deepcopy(self.f.pr),
+            "changes": {"body": {"from": "previous body"}},
+        }
+
+    def admit(self):
+        from tools.ci_metadata_edit_gate import assess_metadata_edit_admission
+        return assess_metadata_edit_admission(
+            self.reader, REPO, self.event, MERGE, self.producer,
+            now=datetime.now(timezone.utc))
+
+    def test_body_and_title_edits_keep_only_the_existing_native_check(self):
+        for changes in ({"body": {"from": ""}}, {"title": {"from": "old"}},
+                        {"body": {"from": ""}, "title": {"from": "old"}}):
+            with self.subTest(changes=changes):
+                self.event["changes"] = changes
+                r = self.admit()
+                self.assertEqual(r["action"], "KEEP_NATIVE_CHECK")
+                self.assertFalse(r["can_skip_verification"])
+                self.assertFalse(r["can_authorize_merge"])
+                self.assertTrue(r["requires_native_verify"])
+
+    def test_retarget_requires_normal_native_verification(self):
+        self.event["changes"] = {"base": {"ref": {"from": "other"}}}
+        self.assertEqual(self.admit()["action"], "REQUIRE_NATIVE_RECHECK")
+
+    def test_unknown_edit_scope_and_fork_are_held(self):
+        self.event["changes"] = {"unknown": {}}
+        self.assertEqual(self.admit()["action"], "HOLD")
+        self.event["changes"] = {"body": {"from": ""}}
+        self.event["pull_request"]["head"]["repo"]["id"] = 200
+        self.assertEqual(self.admit()["action"], "HOLD")
+
+    def test_invalid_event_and_changed_live_metadata_are_not_admitted(self):
+        self.event["pull_request"]["body"] = ""
+        self.assertEqual(self.admit()["action"], "INVALID_METADATA")
+        self.event["pull_request"]["body"] = self.f.pr["body"]
+        self.f.pr["body"] = "- Owning-Issue: #1122"
+        self.assertEqual(self.admit()["reason"], "EDIT_METADATA_CHANGED_DURING_READ")
+
+    def test_pending_run_is_not_success_and_not_a_new_run_request(self):
+        self.f.run.update(status="in_progress", conclusion=None)
+        self.assertEqual(self.admit()["action"], "WAIT_NATIVE")
+
+    def test_failed_run_requires_normal_native_verification(self):
+        self.f.run.update(status="completed", conclusion="failure")
+        self.assertEqual(self.admit()["action"], "REQUIRE_NATIVE_RECHECK")
+
+    def test_changed_candidate_or_recipe_never_keeps_check(self):
+        self.event["pull_request"]["base"]["sha"] = "7" * 40
+        self.assertEqual(self.admit()["action"], "REQUIRE_NATIVE_RECHECK")
+        self.event["pull_request"]["base"]["sha"] = BASE
+        self.blob = "7" * 40
+        self.assertEqual(self.admit()["action"], "REQUIRE_NATIVE_RECHECK")
+
+
 if __name__ == "__main__":
     unittest.main()

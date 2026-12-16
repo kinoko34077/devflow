@@ -96,3 +96,10 @@ JSONは現行のPR metadata/candidateまたはrun/jobの観測に限定し、can
 #1364で導入した既存Requiredのevent SHA明示checkoutとnative成功stepを、`read_native_candidate_evidence` が既存GitHubReader・native run/job観測・比較器で取得する。信頼されたpolicy ownerが選んだ同一repository ID、base branch、workflow ID/path/blob、確認step prefixと必要job/step集合を受ける。現在のopen PR・live base・実合成候補の親を照合し、同一repo/head/refの完全なrun一覧で最新runを選択。欠落・非成功・実行中・曖昧・異なる候補/recipeを成功扱いしない。旧成功への無条件fallbackなし。
 
 GitHub native step名に記録したcheckout SHAは、レビュー済みrecipeが実HEADを確認し必要stepを後続実行することを前提に、現在の候補tree/recipeと比較する。異なるcheckout SHAは親とtreeを別途確認する。PR associationが空の場合も同一repo/ref・現在base/headの親を確認し、矛盾する関連情報は拒否する。これは過去のnative候補checkの限定観測であり、真正な実行receipt・環境/依存・鮮度・policyの承認・一般code等価性の証明ではない。 `tested_tree=null`、`code_equivalence=UNKNOWN`、`can_skip_verification=false`、原典再検証必要。新しい権限、MCP公開入口、CI省略、必須check切替は本単位で行わない。
+
+
+## Metadata-only edit のnative admission（先行source）
+
+`assess_metadata_edit_admission` は一般CI省略ではなく、本文/titleだけを編集した現行PRで、既存native verify保証の対象が変わっていないことを確認する限定consumer候補。保護ownerの選択済みrecipeとnative eventから、同一repo・base/head/ref・実合成候補・最新run/step/recipe・現行owner metadataを既存取得器で照合する。確認後にlive候補/metadataと最新runを再読する。非原子的観測であり、既存native verifyと独立metadata checkの必須性は保持する。
+
+KEEP_NATIVE_CHECKは既存code checkを保持できる候補であって、code checkの生成・新実行の等価性・merge/skip権限ではない。未完runはWAIT_NATIVE（軽量再観測）、候補変更・失敗・欠落はREQUIRE_NATIVE_RECHECK（通常のopened/synchronize/reopenedによる現候補CI）、不明/矛盾はHOLD、metadata不正はINVALID_METADATA。いずれも成功にしない。変更対象外のbase/fork/recipe、真正な実行receipt、全入力・環境/依存の新実行等価性は別保証。現段階はsource/testのみ、Workflow・保護・権限変更なし。次段階で保護base側からの実呼出と、旧edited停止時の実正負・復旧を代表Draftで確認する。

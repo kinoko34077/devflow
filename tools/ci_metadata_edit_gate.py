@@ -1,0 +1,124 @@
+"""Bounded native admission for a metadata-only PR edit (#1121).
+
+This does not produce a code-check result or authorize a merge. A protected
+caller selects the reviewed recipe; the existing native verify check remains
+required. No write API, new runner, or generic execution-receipt claim.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from tools.ci_github_evidence import (
+    NativeCandidateProducer, _digest, _id, _latest_native_candidate_run,
+    _object, _sha, _text, read_native_candidate_evidence, read_pr_verification,
+)
+from tools.control_semantic_postmerge_event import validate_pr_owner_metadata_event
+from tools.devflow_mcp_core import DevflowMCPError, GitHubReader, normalize_repository
+
+
+def assess_metadata_edit_admission(
+    reader: GitHubReader, repository: str, event: dict, event_checkout_sha: str,
+    producer: NativeCandidateProducer, *, now: datetime,
+) -> dict:
+    """Decide whether an existing required native code check may remain.
+
+    Only a native body/title edit with an unchanged, currently observed
+    candidate and the latest successful reviewed native recipe qualifies.
+    The live owner metadata must match the event and be valid. In-flight
+    runs require reobservation, not another expensive run. A changed candidate
+    or absent/failed code check requires the normal native verification route.
+    This narrow historical guarantee is not equivalence of a new execution.
+    """
+    def result(action: str, reason: str, **details) -> dict:
+        return {
+            "action": action, "reason": reason,
+            "can_authorize_merge": False, "can_skip_verification": False,
+            "requires_native_verify": True,
+            **details,
+        }
+
+    try:
+        repository = normalize_repository(repository)
+    except DevflowMCPError:
+        return result("HOLD", "EDIT_REPOSITORY_UNPROVEN")
+    if (type(producer) is not NativeCandidateProducer or not producer.valid()
+            or type(event) is not dict or not _sha(event_checkout_sha)
+            or not isinstance(now, datetime) or now.utcoffset() is None):
+        return result("HOLD", "EDIT_REQUIREMENT_INVALID")
+    repo, pr = _object(event.get("repository")), _object(event.get("pull_request"))
+    base, head = _object(pr.get("base")), _object(pr.get("head"))
+    if (event.get("action") != "edited" or repo.get("full_name") != repository
+            or not _id(repo.get("id")) or repo["id"] != producer.repository_id
+            or not _id(pr.get("number")) or event.get("number") != pr["number"]
+            or not _sha(head.get("sha")) or not _sha(base.get("sha"))
+            or not _text(head.get("ref"))
+            or any(not _id(_object(x.get("repo")).get("id"))
+                   or _object(x.get("repo")).get("id") != producer.repository_id
+                   for x in (head, base))):
+        return result("HOLD", "EDIT_EVENT_IDENTITY_UNPROVEN")
+    changes = event.get("changes")
+    if not isinstance(changes, dict) or not changes:
+        return result("HOLD", "EDIT_CHANGE_SCOPE_UNKNOWN")
+    if "base" in changes or base.get("ref") != producer.branch:
+        return result("REQUIRE_NATIVE_RECHECK", "EDIT_BASE_CHANGED")
+    if not set(changes) <= {"body", "title"}:
+        return result("HOLD", "EDIT_CHANGE_SCOPE_UNKNOWN")
+    metadata = validate_pr_owner_metadata_event(event, repository)
+    if metadata.get("status") != "VALID":
+        return result("INVALID_METADATA", metadata.get("reason", "EDIT_METADATA_INVALID"))
+    expected_metadata = _digest({
+        "repository": {"full_name": repository, "default_branch": repo.get("default_branch")},
+        "pull_request": {"body": pr.get("body"), "base": {"ref": base["ref"]}},
+    })
+
+    evidence = read_native_candidate_evidence(
+        reader, repository, pr["number"], producer, now=now)
+    if evidence.get("status") != "OBSERVED":
+        reason = evidence.get("reason", "EDIT_EVIDENCE_UNKNOWN")
+        if evidence.get("native_run_outcome") in ("queued", "in_progress"):
+            return result("WAIT_NATIVE", reason)
+        if reason in ("NATIVE_CANDIDATE_RUN_MISSING", "NATIVE_CANDIDATE_LATEST_RUN_NOT_SUCCESSFUL",
+                      "NATIVE_CANDIDATE_TARGET_UNPROVEN", "NATIVE_CANDIDATE_CHECKOUT_UNPROVEN",
+                      "NATIVE_CANDIDATE_PR_ASSOCIATION_MISMATCH"):
+            return result("REQUIRE_NATIVE_RECHECK", reason)
+        return result("HOLD", reason)
+    decision = _object(evidence.get("historical_candidate_decision"))
+    if decision.get("action") != "REUSE_CANDIDATE":
+        return result("REQUIRE_NATIVE_RECHECK", decision.get("reason", "EDIT_EVIDENCE_NOT_EQUIVALENT"))
+    if (evidence.get("target_sha") != event_checkout_sha
+            or evidence.get("pr_head_sha") != head["sha"]
+            or evidence.get("pr_base_sha") != base["sha"]
+            or evidence.get("pr_head_ref") != head["ref"]):
+        return result("REQUIRE_NATIVE_RECHECK", "EDIT_CANDIDATE_CHANGED")
+    current_metadata = _object(evidence.get("metadata"))
+    if (current_metadata.get("status") != "VALID"
+            or current_metadata.get("input_digest") != expected_metadata):
+        return result("HOLD", "EDIT_METADATA_CHANGED_DURING_READ")
+
+    # Re-read after collecting the job/recipe evidence. This is deliberately
+    # not atomic with a future merge; GitHub's separate native gate remains.
+    live = read_pr_verification(reader, repository, pr["number"], include_source_identity=True)
+    live_source = _object(live.get("source_identity"))
+    live_candidate = _object(live.get("candidate"))
+    live_metadata = _object(live.get("metadata"))
+    if (live.get("status") != "OBSERVED" or live_candidate.get("status") != "OBSERVED"
+            or live_candidate.get("sha") != event_checkout_sha
+            or live_candidate.get("tree_sha") != evidence.get("target_tree")
+            or live.get("head_sha") != head["sha"] or live.get("base_sha") != base["sha"]
+            or live_source.get("head_ref") != head["ref"]
+            or live_source.get("base_ref") != producer.branch
+            or any(live_source.get(k) != producer.repository_id
+                   for k in ("head_repository_id", "base_repository_id"))):
+        return result("HOLD", "EDIT_CANDIDATE_CHANGED_DURING_READ")
+    if (live_metadata.get("status") != "VALID"
+            or live_metadata.get("input_digest") != expected_metadata):
+        return result("HOLD", "EDIT_METADATA_CHANGED_DURING_READ")
+    _, latest, error = _latest_native_candidate_run(
+        reader, repository, head["sha"], head["ref"], producer)
+    if error is not None or latest != evidence.get("native_run"):
+        return result("HOLD", "EDIT_NATIVE_RUN_CHANGED_DURING_READ")
+    return result(
+        "KEEP_NATIVE_CHECK", "SAME_CANDIDATE_NATIVE_CHECK_AND_VALID_METADATA",
+        target_sha=event_checkout_sha, target_tree=evidence["target_tree"],
+        run_source_ref=evidence["run_source_ref"],
+    )

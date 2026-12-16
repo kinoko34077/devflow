@@ -694,6 +694,40 @@ class NativeCandidateProducer:
         return True
 
 
+def _latest_native_candidate_run(
+    reader: GitHubReader, repository: str, head_sha: str, head_ref: str,
+    producer: NativeCandidateProducer,
+) -> tuple[dict | None, dict | None, str | None]:
+    """Resolve the latest complete native run inventory without a stale fallback."""
+    try:
+        packet = reader.get_fixed_pr_workflow_runs(
+            repository, producer.workflow_id, head_sha, head_ref)
+    except DevflowMCPError:
+        return None, None, "NATIVE_CANDIDATE_RUNS_UNAVAILABLE"
+    rows = packet.get("workflow_runs")
+    count = packet.get("total_count")
+    if type(count) is not int or not isinstance(rows, list) or count != len(rows):
+        return None, None, "NATIVE_CANDIDATE_RUNS_INCOMPLETE"
+    if not rows:
+        return None, None, "NATIVE_CANDIDATE_RUN_MISSING"
+    numbered = {}
+    for raw in rows:
+        raw = _object(raw)
+        run_id, sequence = raw.get("id"), raw.get("run_number")
+        identity = _run_identity(raw, repository, run_id)
+        if (identity is None or not _id(sequence) or sequence in numbered
+                or (identity["event"], identity["repository_id"],
+                    identity["head_repository_id"], identity["head_sha"],
+                    identity["head_branch"], identity["workflow_id"], identity["path"]) != (
+                    "pull_request", producer.repository_id, producer.repository_id,
+                    head_sha, head_ref, producer.workflow_id,
+                    producer.workflow_path)):
+            return None, None, "NATIVE_CANDIDATE_RUN_IDENTITY_MISMATCH"
+        numbered[sequence] = (raw, identity)
+    raw, identity = numbered[max(numbered)]
+    return raw, identity, None
+
+
 def read_native_candidate_evidence(
     reader: GitHubReader, repository: str, pr_number: int,
     producer: NativeCandidateProducer, *, now: datetime,
@@ -729,35 +763,15 @@ def read_native_candidate_evidence(
             or any(not _id(source.get(key)) or source[key] != producer.repository_id
                    for key in ("head_repository_id", "base_repository_id"))):
         return unknown("NATIVE_CANDIDATE_TARGET_UNPROVEN")
-    try:
-        packet = reader.get_fixed_pr_workflow_runs(
-            repository, producer.workflow_id, pr["head_sha"], source["head_ref"])
-    except DevflowMCPError:
-        return unknown("NATIVE_CANDIDATE_RUNS_UNAVAILABLE")
-    rows = packet.get("workflow_runs")
-    count = packet.get("total_count")
-    if type(count) is not int or not isinstance(rows, list) or count != len(rows):
-        return unknown("NATIVE_CANDIDATE_RUNS_INCOMPLETE")
-    if not rows:
-        return unknown("NATIVE_CANDIDATE_RUN_MISSING")
-    numbered = {}
-    for raw in rows:
-        raw = _object(raw)
-        run_id, sequence = raw.get("id"), raw.get("run_number")
-        identity = _run_identity(raw, repository, run_id)
-        if (identity is None or not _id(sequence) or sequence in numbered
-                or (identity["event"], identity["repository_id"],
-                    identity["head_repository_id"], identity["head_sha"],
-                    identity["head_branch"], identity["workflow_id"], identity["path"]) != (
-                    "pull_request", producer.repository_id, producer.repository_id,
-                    pr["head_sha"], source["head_ref"], producer.workflow_id,
-                    producer.workflow_path)):
-            return unknown("NATIVE_CANDIDATE_RUN_IDENTITY_MISMATCH")
-        numbered[sequence] = (raw, identity)
+    raw, identity, reason = _latest_native_candidate_run(
+        reader, repository, pr["head_sha"], source["head_ref"], producer)
+    if reason is not None:
+        return unknown(reason)
     # Do not select an older success when the latest run failed or is active.
-    raw, identity = numbered[max(numbered)]
     if _outcome(identity) != "success":
-        return unknown("NATIVE_CANDIDATE_LATEST_RUN_NOT_SUCCESSFUL")
+        return unknown("NATIVE_CANDIDATE_LATEST_RUN_NOT_SUCCESSFUL") | {
+            "native_run_outcome": _outcome(identity),
+        }
     native = _read_run_jobs(
         reader, repository, identity["id"], raw, identity, include_steps=True)
     if native.get("status") != "OBSERVED" or native.get("job_coverage") != "COMPLETE_PAGE":
@@ -837,6 +851,9 @@ def read_native_candidate_evidence(
     ), now=now)
     return {
         "status": "OBSERVED", "target_sha": candidate["sha"],
+        "pr_head_sha": pr["head_sha"], "pr_base_sha": pr["base_sha"],
+        "pr_head_ref": source["head_ref"], "metadata": pr["metadata"],
+        "native_run": identity,
         "target_tree": candidate["tree_sha"], "checkout_sha": checkout_sha,
         "checkout_tree": tree, "tested_tree": None,
         "run_source_ref": native["source_ref"], "job_source_refs": tuple(job_refs),
