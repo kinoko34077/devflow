@@ -105,6 +105,87 @@ class DemandTests(unittest.TestCase):
         with self.assertRaisesRegex(JobError,"WITNESS_STEPS_INVALID"):
             demand.witnessed_receipt(*args[:-1],hashlib.sha256(path.read_bytes()).hexdigest(),now=self.now)
 
+    def test_completed_failed_suite_step_plan_uses_same_witness_and_current_inputs(self):
+        import dataclasses
+        from tools import ci_local_pr_job as job
+        from contextlib import redirect_stdout
+        import io
+
+        spec=job.request_spec(self.p,self.policy_path,self.root,self.root,
+                              expected_base=BASE,recipe_sha256=self.inputs.recipe_sha256,
+                              cwd=self.root,expected_inputs=self.inputs)
+        attempt=spec["id"]
+        path=self.root/(attempt+".json")
+        steps=[{"version":v,"step":label,"exit_code":1 if label=="unit" else 0,
+                "output_sha256":"a"*64,"tests":1 if label=="unit" else None}
+               for v in self.p.recipe.versions for label,_ in demand.verification_steps(self.p.recipe)]
+        value={"schema":"local-ci-measurement.v3","guarantee":demand._GUARANTEE,
+            "repository":self.p.repository,"repository_id":self.p.repository_id,"pr":self.p.pr,
+            "head":HEAD,"base":BASE,"merge_base":BASE,"policy_sha256":self.p.digest,
+            "runtime_archives":{a.version:a.sha256 for a in self.p.assets},
+            "completed_at":"2026-12-05T11:00:01.500+00:00",
+            "local_execution_inputs":dataclasses.asdict(self.inputs),
+            "native_ci":False,"can_authorize_merge":False,"trusted_collector":False,
+            "measurement":{"tree_sha":TREE,"workflow_blob":self.p.recipe.workflow_blob,
+                "native_ci":False,"can_authorize_merge":False,"all_steps_success":False,
+                "steps":steps}}
+        state={"slot":"once","status":"FAILED","attempts":1,"exit_code":1,
+               "started_at":"2026-12-05T11:00:00+00:00","finished_at":"2026-12-05T11:00:01+00:00"}
+        def write(path,obj):
+            path.write_text(json.dumps(obj))
+            path.chmod(0o600)
+        write(self.root/"jobs.json",{"schema_version":1,"jobs":[spec]})
+        write(self.root/"state.json",{attempt:state})
+        write(path,value)
+        digest=lambda: hashlib.sha256(path.read_bytes()).hexdigest()
+        args=(self.p,self.policy_path,self.root,self.root,self.root,attempt,digest())
+        with self.assertRaisesRegex(JobError,"WITNESS_ATTEMPT_NOT_SUCCESSFUL"):
+            demand.witnessed_receipt(*args,now=self.now)
+        with patch.object(demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),self.inputs)) as measure, patch.object(
+                demand.job,"register_request") as reg, patch.object(demand.job,"parse_policy",return_value=self.p):
+            result=demand.assess_witnessed_steps(*args,now=self.now)
+            self.assertEqual(result["suite"]["action"],"RUN")
+            self.assertEqual([s["action"] for s in result["steps"]],
+                ["RUN" if s["step"]=="unit" else "REUSE_CANDIDATE" for s in steps])
+            self.assertEqual(len({s["guarantee"] for s in result["steps"]}),len(steps))
+            self.assertFalse(result["can_skip_verification"])
+            self.assertFalse(result["can_authorize_merge"])
+            self.assertEqual(result["registration"],"NONE")
+            measure.assert_called_once()
+            write(self.policy_path,{})
+            output=io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(demand.main(["--policy",str(self.policy_path),
+                    "--policy-sha256",self.p.digest,"--state-dir",str(self.root),
+                    "--work-root",str(self.root),"--receipt-dir",str(self.root),
+                    "--observed-attempt",attempt,"--observed-receipt-sha256",digest(),
+                    "--step-plan"]),0)
+            self.assertEqual(json.loads(output.getvalue())["steps"][0]["action"],"RUN")
+            measure.return_value=(Snapshot(HEAD,BASE),replace(self.inputs,tree_sha="a"*40))
+            changed=demand.assess_witnessed_steps(*args,now=self.now)
+            self.assertEqual(changed["changed_inputs"],["tree_sha"])
+            self.assertTrue(all(s["action"]=="RUN" for s in changed["steps"]))
+            reg.assert_not_called()
+
+        # A generic failure, timeout or incomplete matrix never grants
+        # per-step evidence, even when some entries claim success.
+        with patch.object(demand,"current_inputs") as measure:
+            for status,code in (("FAILED",2),("FAILED",124),("RUNNING",1),("SUCCESS",0)):
+                with self.subTest(status=status,code=code):
+                    write(self.root/"state.json",{attempt:dict(state,status=status,exit_code=code)})
+                    with self.assertRaises(JobError):
+                        demand.assess_witnessed_steps(*args,now=self.now)
+            write(self.root/"state.json",{attempt:state})
+            for rows in (steps[:-1],list(reversed(steps)),[dict(s,exit_code=0) for s in steps]):
+                with self.subTest(rows=rows):
+                    value["measurement"]["steps"]=rows
+                    write(path,value)
+                    with self.assertRaisesRegex(JobError,"WITNESS_STEPS_INVALID"):
+                        demand.assess_witnessed_steps(*args[:-1],digest(),now=self.now)
+            with self.assertRaisesRegex(JobError,"WITNESS_DIGEST_MISMATCH"):
+                demand.assess_witnessed_steps(*args,now=self.now)
+            measure.assert_not_called()
+
     def test_native_route_recovered_started_or_incomplete_holds(self):
         from tests.test_ci_local_pr_job import OWNER
         repo={"id":self.p.repository_id,"full_name":self.p.repository,"private":True,"owner":OWNER}
