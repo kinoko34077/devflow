@@ -186,6 +186,37 @@ class DemandTests(unittest.TestCase):
                 demand.assess_witnessed_steps(*args,now=self.now)
             measure.assert_not_called()
 
+    def test_retry_missing_uses_existing_registration_and_only_missing_steps(self):
+        from tools import ci_local_pr_job as job
+        result={"suite":{"action":"RUN"},"steps":[
+            {"version":"3.11.18","step":"unit","action":"RUN"},
+            {"version":"3.11.18","step":"compile","action":"REUSE_CANDIDATE"},
+            {"version":"3.11.18","step":"cli","action":"REUSE_CANDIDATE"}],
+            "changed_inputs":[],"registration":"NONE","can_authorize_merge":False}
+        with patch.object(demand,"_step_plan",return_value=(Snapshot(HEAD,BASE),self.inputs,result)) as plan,patch.object(
+            job,"native_route_inactive",return_value=True) as native,patch.object(
+            job,"register_request",return_value="REQUEST_REGISTERED") as reg,patch.object(
+            demand,"wake_registered_once",return_value="COMPLETED_SUCCESS") as wake:
+            value=demand.retry_missing_steps(*self.args,now=self.now)
+            retry=reg.call_args.kwargs["retry"]
+            self.assertEqual(retry,job.RetrySelection("a"*64,"b"*64,(("3.11.18","unit"),)))
+            self.assertEqual(reg.call_args.kwargs["expected_inputs"],self.inputs)
+            self.assertEqual(value["selected_attempt"],wake.call_args.args[1]["id"])
+            self.assertEqual(value["suite"]["action"],"RUN")
+            self.assertFalse(value["can_authorize_merge"])
+            reg.reset_mock()
+            wake.reset_mock()
+            native.return_value=False
+            self.assertEqual(demand.retry_missing_steps(*self.args,now=self.now)["registration_reason"],
+                             "NATIVE_ROUTE_ACTIVE_OR_UNKNOWN")
+            reg.assert_not_called()
+            native.return_value=True
+            plan.return_value=(Snapshot(HEAD,BASE),self.inputs,dict(result,changed_inputs=["tree_sha"]))
+            self.assertEqual(demand.retry_missing_steps(*self.args,now=self.now)["registration_reason"],
+                             "PARTIAL_EQUIVALENT_WITNESS_REQUIRED")
+            reg.assert_not_called()
+            wake.assert_not_called()
+
     def test_native_route_recovered_started_or_incomplete_holds(self):
         from tests.test_ci_local_pr_job import OWNER
         repo={"id":self.p.repository_id,"full_name":self.p.repository,"private":True,"owner":OWNER}

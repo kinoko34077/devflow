@@ -49,6 +49,21 @@ def verification_steps(recipe: PythonVerifyRecipe):
             ("cli", ["-m", recipe.cli_module, "--help"]))
 
 
+def canonical_step_selection(recipe: PythonVerifyRecipe, selection):
+    """Only a nonempty subset of the fixed recipe, in canonical recipe order."""
+    expected = tuple((v, label) for v in recipe.versions
+                     for label, _ in verification_steps(recipe))
+    if selection is None:
+        return expected
+    if (type(selection) is not tuple or not selection
+            or any(type(pair) is not tuple or len(pair) != 2
+                   or not all(type(part) is str for part in pair) or pair not in expected
+                   for pair in selection)
+            or len(set(selection)) != len(selection)):
+        raise LocalVerificationError("INVALID_STEP_SELECTION")
+    return tuple(pair for pair in expected if pair in selection)
+
+
 @dataclass(frozen=True)
 class StepResult:
     version: str
@@ -285,7 +300,8 @@ def _run(args: list[str], argv: list[str], deadline: int) -> tuple[int, bytes, i
 def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                       recipe: PythonVerifyRecipe,
                       runtimes: dict[str, Path], *, host_root: Path,
-                      fixed_package: FixedPackage | None = None, failure_sink=None) -> LocalVerification:
+                      fixed_package: FixedPackage | None = None, failure_sink=None,
+                      selected_steps: tuple[tuple[str, str], ...] | None = None) -> LocalVerification:
     """Run fixed matrix steps on Linux, returning non-authorizing measurements.
 
     Runtime roots must be previously verified against their immutable supply.
@@ -303,6 +319,7 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
             or not 1 <= recipe.timeout_seconds <= 180
             or type(runtimes) is not dict or set(runtimes) != set(recipe.versions)):
         raise LocalVerificationError("INVALID_RECIPE")
+    selection = canonical_step_selection(recipe, selected_steps)
     if os.name != "posix" or os.geteuid() == 0:
         raise LocalVerificationError("UNSUPPORTED_HOST")
     git_repository, source = _directory(git_repository), _directory(source)
@@ -325,6 +342,8 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
     verify_materialized_tree(git_repository, source, tree_sha, recipe.workflow_blob)
     steps = []
     for version in recipe.versions:
+        if not any(v == version for v, _ in selection):
+            continue
         sandbox = _sandbox(source, runtimes[version], host_root)
         rc, output, _ = _run(sandbox, ["-I", "-B", "-c",
                                       "import sys; print(sys.version.split()[0])"], 15)
@@ -333,6 +352,8 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                 failure_sink(version, "runtime", output)
             raise LocalVerificationError("RUNTIME_VERSION_UNVERIFIED")
         for label, argv in verification_steps(recipe):
+            if (version, label) not in selection:
+                continue
             step_sandbox = (_unit_sandbox(sandbox, fixed_package)
                             if label == "unit" and fixed_package is not None else sandbox)
             rc, output, elapsed = _run(step_sandbox, argv, recipe.timeout_seconds)

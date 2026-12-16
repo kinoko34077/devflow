@@ -287,6 +287,30 @@ class EntryTests(unittest.TestCase):
             self.assertIn("2"*64,jobs[1]["argv"])
 
     @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_selected_request_is_canonical_and_bound_to_origin(self):
+        from tools import ci_local_pr_job as job
+        p=policy()
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()
+            inputs=ExecutionInputs(TREE,*("f"*64,)*4)
+            args=(p,root/"policy.json",root,root)
+            kw=dict(expected_base=BASE,recipe_sha256=inputs.recipe_sha256,cwd=root,
+                    expected_inputs=inputs)
+            retry=job.RetrySelection("1"*64,"2"*64,(("3.11.18","cli"),("3.11.18","compile")))
+            spec=job.request_spec(*args,**kw,retry=retry)
+            self.assertEqual(spec,job.request_spec(*args,**kw,retry=replace(retry,steps=tuple(reversed(retry.steps)))))
+            self.assertNotEqual(spec["id"],job.request_spec(*args,**kw)["id"])
+            self.assertNotEqual(spec["id"],job.request_spec(*args,**kw,retry=replace(retry,witness_sha256="3"*64))["id"])
+            self.assertIn("3.11.18:compile",spec["argv"])
+            self.assertIn("3.11.18:cli",spec["argv"])
+            self.assertNotIn("3.11.18:unit",spec["argv"])
+            for invalid in (replace(retry,steps=()),replace(retry,steps=(("3.11.18","unit"),)+retry.steps),
+                            replace(retry,witness_sha256="bad")):
+                with self.assertRaises(ValueError):
+                    job.request_spec(*args,**kw,retry=invalid)
+            with self.assertRaisesRegex(JobError,"RETRY_PROTECTED_INPUTS_REQUIRED"):
+                job.request_spec(*args,**dict(kw,expected_inputs=None),retry=retry)
+
     def test_request_recipe_drift_stops_before_native_fetch(self):
         p=policy()
         with tempfile.TemporaryDirectory() as td, patch(
