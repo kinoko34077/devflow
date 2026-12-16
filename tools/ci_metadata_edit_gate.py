@@ -6,15 +6,28 @@ required. No write API, new runner, or generic execution-receipt claim.
 """
 from __future__ import annotations
 
-from datetime import datetime
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
 import time
+
+# The protected caller executes this exact source with Python -I -B.
+# Imports come from that source, not the consumer's working directory.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.ci_github_evidence import (
     NativeCandidateProducer, _digest, _id, _latest_native_candidate_run,
     _object, _outcome, _run_identity, _sha, _text,
-    read_native_candidate_evidence, read_pr_verification,
+    parse_native_candidate_request, read_native_candidate_evidence, read_pr_verification,
 )
 from tools.control_semantic_postmerge_event import validate_pr_owner_metadata_event
+from tools.marker_json import _reject_duplicate_json_keys
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader, normalize_repository
 
 
@@ -181,3 +194,113 @@ def assess_metadata_edit_admission(
             return _assess_metadata_edit_admission_once(
                 reader, repository, event, event_checkout_sha, producer, now=now)
     return first | {"reason": "EDIT_WAIT_NATIVE_LIMIT_REACHED"}
+
+
+# Repository-specific data, read from the caller's protected base Git object.
+# No consumer-specific judgment implementation or API scope is embedded here.
+_PRODUCER_PATH = ".devflow/native-ci-producer.json"
+_RECIPE_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.ya?ml\Z")
+_EVENT_LIMIT = 2 * 1024 * 1024
+_PRODUCER_LIMIT = 64 * 1024
+
+
+def _decode_object(raw: bytes) -> dict:
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=lambda pairs:
+                       _reject_duplicate_json_keys(pairs, label="native admission"))
+    if type(value) is not dict:
+        raise ValueError("Invalid native admission object")
+    return value
+
+
+def _git_base(root: Path, *args: str) -> bytes:
+    # Read-only Git object inspection; ignore caller Git directory overrides.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(root), *args],
+        env=env, stderr=subprocess.DEVNULL, timeout=10,
+    )
+
+
+def _git_blob(root: Path, path: str) -> str:
+    blob = _git_base(root, "rev-parse", "--verify", "HEAD:" + path).decode("ascii").strip()
+    if not _sha(blob) or _git_base(root, "cat-file", "-t", blob).strip() != b"blob":
+        raise ValueError("Tracked native recipe blob unavailable")
+    return blob
+
+
+def native_metadata_edit_entry(reader: GitHubReader, root: Path, env: dict, *, now: datetime) -> dict:
+    """Thin shared host entry; caller owns protection and source admission.
+
+    The native pull_request event and repository's reviewed base commit select
+    the exact tracked producer declaration and workflow blob. Never read a
+    descriptor from the candidate checkout, PR body or mutable working tree.
+    This public-read path does not add credentials or grant merge/skip rights.
+    """
+    def hold(reason):
+        return {"action": "HOLD", "reason": reason, "can_authorize_merge": False,
+                "can_skip_verification": False, "requires_native_verify": True}
+
+    try:
+        if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "pull_request"
+                or not _sha(env.get("GITHUB_SHA")) or not root.is_absolute()
+                or root.resolve(strict=True) != root or not root.is_dir()):
+            return hold("EDIT_HOST_CONTEXT_UNPROVEN")
+        repo = normalize_repository(env.get("GITHUB_REPOSITORY"))
+        event_path = Path(env.get("GITHUB_EVENT_PATH", ""))
+        if not event_path.is_absolute():
+            return hold("EDIT_HOST_CONTEXT_UNPROVEN")
+        with event_path.open("rb") as stream:
+            raw = stream.read(_EVENT_LIMIT + 1)
+        if len(raw) > _EVENT_LIMIT:
+            return hold("EDIT_EVENT_UNAVAILABLE")
+        event = _decode_object(raw)
+        base = _object(_object(event.get("pull_request")).get("base"))
+        if (event.get("action") != "edited"
+                or _object(event.get("repository")).get("full_name") != repo
+                or not _sha(base.get("sha"))):
+            return hold("EDIT_EVENT_IDENTITY_UNPROVEN")
+        checkout = _git_base(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+        top = Path(_git_base(root, "rev-parse", "--show-toplevel").decode("utf-8").strip()).resolve()
+        if checkout != base["sha"] or top != root:
+            return hold("EDIT_BASE_CHECKOUT_UNPROVEN")
+        descriptor_blob = _git_blob(root, _PRODUCER_PATH)
+        size = int(_git_base(root, "cat-file", "-s", descriptor_blob).strip())
+        if not 0 < size <= _PRODUCER_LIMIT:
+            return hold("EDIT_PRODUCER_DECLARATION_INVALID")
+        descriptor = _decode_object(_git_base(root, "cat-file", "blob", descriptor_blob))
+        fields = set(NativeCandidateProducer.__dataclass_fields__) - {"workflow_blob_sha"}
+        if set(descriptor) != fields:
+            return hold("EDIT_PRODUCER_DECLARATION_INVALID")
+        path = descriptor.get("workflow_path")
+        if type(path) is not str or _RECIPE_PATH.fullmatch(path) is None:
+            return hold("EDIT_PRODUCER_DECLARATION_INVALID")
+        blob = _git_blob(root, path)
+        producer = parse_native_candidate_request({"producer": descriptor | {"workflow_blob_sha": blob}})
+        if (producer.branch != base.get("ref")
+                or producer.repository_id != _object(event.get("repository")).get("id")):
+            return hold("EDIT_PRODUCER_DECLARATION_INVALID")
+    except (OSError, ValueError, TypeError, RecursionError, DevflowMCPError, subprocess.SubprocessError):
+        return hold("EDIT_PROTECTED_BASE_INPUT_UNAVAILABLE")
+    decision = assess_metadata_edit_admission(
+        reader, repo, event, env["GITHUB_SHA"], producer, now=now)
+    return decision | {
+        "base_checkout_sha": checkout, "producer_blob_sha": descriptor_blob,
+        "workflow_blob_sha": blob,
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-root", type=Path, required=True)
+    args = parser.parse_args(argv)
+    # Deliberately use the existing unauthenticated public read path. Private
+    # repository read permissions are a separate caller admission boundary.
+    result = native_metadata_edit_entry(
+        GitHubReader(), args.base_root, dict(os.environ), now=datetime.now(timezone.utc))
+    print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+    return 0 if result["action"] == "KEEP_NATIVE_CHECK" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -570,8 +570,9 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
         source = (ROOT / ".github" / "workflows" / "pr-owner-metadata.yml").read_text(encoding="utf-8")
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", source)
         self.assertIn("working-directory: trusted-base", source)
-        self.assertIn("assess_metadata_edit_admission", source)
-        self.assertIn('decision["action"] == "KEEP_NATIVE_CHECK"', source)
+        self.assertIn('python -I -B tools/ci_metadata_edit_gate.py --base-root "$GITHUB_WORKSPACE/trusted-base"', source)
+        self.assertNotIn("NativeCandidateProducer(", source)
+        self.assertNotIn("workflow_id", source)
         self.assertLess(source.index("Validate retained native code-check evidence"),
                         source.index("path: candidate"))
         self.assertNotIn("actions: write", source)

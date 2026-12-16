@@ -1,0 +1,22 @@
+{
+  "repository_id": 1385584542,
+  "branch": "main",
+  "workflow_id": 366716152,
+  "workflow_path": ".github/workflows/project-sync-tests.yml",
+  "checkout_prefix": "Confirm candidate checkout ",
+  "required_jobs": [
+    [
+      "verify",
+      [
+        "Unit tests",
+        "Compile check"
+      ]
+    ],
+    [
+      "mcp-stdio-python311",
+      [
+        "Exercise the public MCP contract over stdio"
+      ]
+    ]
+  ]
+}
