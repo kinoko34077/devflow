@@ -2,7 +2,9 @@ name: Required PR gate
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    # Draft trial: metadata edits are handled by the independent workflow.
+    # Do not promote this trial until protected cutover/base recovery is accepted.
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
     paths:

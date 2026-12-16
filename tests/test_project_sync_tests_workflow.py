@@ -27,6 +27,9 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("types: [opened, synchronize, reopened, edited]", source)
+        required = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("types: [opened, synchronize, reopened]", required)
+        self.assertNotIn("types: [opened, synchronize, reopened, edited]", required)
         self.assertIn("  pr-owner-metadata:", source)
         self.assertIn("  contents: read", source)
         self.assertIn("persist-credentials: false", source)

@@ -1,7 +1,7 @@
 name: PR owner metadata
 
-# Staged independent check. Keep the existing Required PR gate intact until
-# native admission, base-change recovery and the protected cutover are accepted.
+# Draft trial only: verify remains required; this independent check is not yet
+# required. Do not merge until native admission and base-change recovery are accepted.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
