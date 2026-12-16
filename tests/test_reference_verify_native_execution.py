@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import reference_verify_native as native
 
@@ -230,3 +230,82 @@ class NativeExecutionBoundaryTests(unittest.TestCase):
             self.assertNotIn("DEVFLOW_TOKEN", clean)
             self.assertIn("--admitted-native-verify", self.calls[-1][0])
         self.assertEqual(list(self.temp.iterdir()), [])
+
+    
+    
+class DynamicMetadataExecutionTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix" and native.sys.platform.startswith("linux"),
+                         "dynamic metadata host is Linux only")
+    def test_dynamic_public_host_executes_only_staged_release(self):
+        fixture = NativeExecutionBoundaryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        event = fixture.temp / "event.json"
+        env = dict(fixture.env, GITHUB_EVENT_NAME="pull_request", GITHUB_EVENT_PATH=str(event))
+        base = fixture.consumer / "trusted-base"
+        base.mkdir()
+        source = fixture.temp / "staged"
+        (source / "tools").mkdir(parents=True)
+        for name in ("ci_metadata_edit_gate.py", "control_semantic_postmerge_event.py"):
+            (source / "tools" / name).touch()
+        receipt = {"status": "RELEASE_SOURCE_STAGED", "checkout_identity_verified": True,
+                   "publisher_id": 79015263, "channel": "native-verify-v1",
+                   "repository": "kinoko34077/devflow", "repository_id": 1385584542,
+                   "commit": "c" * 40, "tree_sha": "d" * 40, "release_id": 1,
+                   "approved_policy_digest": "e" * 64, "can_authorize_execution": False}
+        run = Mock()
+        git = Mock()
+        clean = native._clean_environment(env, fixture.temp)
+        @contextlib.contextmanager
+        def commands(*args):
+            yield fixture.temp, run, git, fixture.git, fixture.python, clean
+        @contextlib.contextmanager
+        def stage(reader, channel, host, git_run):
+            self.assertEqual((channel.publisher_id, channel.channel), (79015263, "native-verify-v1"))
+            self.assertEqual(channel.required_jobs, ("verify", "mcp-stdio-python311"))
+            self.assertIs(git_run, git)
+            yield source, receipt
+        def write_event(kind, private=False):
+            event.write_text(json.dumps({"action": kind,
+                "repository": {"private": private, "full_name": env["GITHUB_REPOSITORY"],
+                               "default_branch": "main"},
+                "pull_request": {"base": {"ref": "main"}}}), encoding="utf-8")
+        with patch.object(native, "_prepared_native_commands", side_effect=commands), \
+             patch.object(native, "staged_central_policy_release", side_effect=stage) as staged, \
+             contextlib.redirect_stdout(io.StringIO()):
+            write_event("opened")
+            native.run_native_dynamic_metadata(env)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn(str(source), run.call_args.args[0])
+            write_event("edited")
+            run.reset_mock()
+            native.run_native_dynamic_metadata(env)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0][3:],
+                             [str(source / "tools/ci_metadata_edit_gate.py"), "--base-root", str(base)])
+            for call in run.call_args_list:
+                self.assertEqual(call.args[0][1:3], ["-I", "-B"])
+                self.assertEqual(call.kwargs["environment"]["GITHUB_EVENT_PATH"], str(event))
+                for key in ("GH_TOKEN", "GITHUB_TOKEN", "GIT_CONFIG_COUNT", "PYTHONPATH"):
+                    self.assertNotIn(key, call.kwargs["environment"])
+            run.reset_mock()
+            receipt["publisher_id"] = 2
+            with self.assertRaises(native.NativeVerifyError):
+                native.run_native_dynamic_metadata(env)
+            run.assert_not_called()
+            receipt["publisher_id"] = 79015263
+            run.side_effect = subprocess.CalledProcessError(1, ["fixture"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                native.run_native_dynamic_metadata(env)
+            self.assertEqual(run.call_count, 1)
+            run.reset_mock(side_effect=True)
+            staged.reset_mock()
+            write_event("opened", private=True)
+            with self.assertRaises(native.NativeVerifyError):
+                native.run_native_dynamic_metadata(env)
+            staged.assert_not_called()
+            run.assert_not_called()
+            write_event("opened")
+            with self.assertRaises(native.NativeVerifyError):
+                native.run_native_dynamic_metadata(dict(env, KNT_VERIFY_SOURCE_SHA="main"))
+            staged.assert_not_called()

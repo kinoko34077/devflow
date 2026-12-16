@@ -171,7 +171,7 @@ def render_admitted_reference_verify_caller(
         _admitted_native_source(reader, approved_policy, approved_digest))
 
 
-def render_reference_metadata_caller(source_sha: str) -> bytes:
+def render_reference_metadata_caller(source_sha: str, *, dynamic: bool = False) -> bytes:
     """Render a thin fixed-source caller for representative acceptance.
 
     The host owner selects the admitted source. A consumer needs only its
@@ -180,8 +180,10 @@ def render_reference_metadata_caller(source_sha: str) -> bytes:
     """
     if not isinstance(source_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", source_sha):
         raise ReferenceHostStageError("Immutable metadata source SHA required")
+    template_name = ("pr-owner-metadata-dynamic.yml" if dynamic
+                     else "pr-owner-metadata.yml")
     template = (Path(__file__).resolve().parents[1]
-                / "templates/bootstrap/pr-owner-metadata.yml").read_bytes()
+                / "templates/bootstrap" / template_name).read_bytes()
     token = b"@APPROVED_NATIVE_SOURCE@"
     if template.count(token) != 1:
         raise ReferenceHostStageError("Metadata caller template contract changed")

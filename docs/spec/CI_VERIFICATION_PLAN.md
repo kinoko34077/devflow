@@ -145,3 +145,8 @@ GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致す
 ## 中央policyのdata-only snapshot接続
 
 固定hostから中央の既存policy TOMLとdigestだけをexact main commitのGit tree/blobに結び付けて取得する。既存read_scoped_tree_identity、get_file、固定parser/digestを再利用。通常blobのみ許可し、取得bytesからGit blob IDを再計算、SHA256と構造を検査する。既存staged_release_sourceへそのsnapshotを渡し、stage後にpolicy両blobを最新mainから再観測する。対象外のmain更新は同blobなら許容、policy変更・欠落・取得不能はHOLD。新台帳/実行コードの動的importなし。観測結果はpolicy_authority_verified=false/can_authorize_execution=false。中央branch governance・真正なpublisher admission・protected dispatcherの実行許可を別途成立させる必要があり、mainから読んだdigest自体を承認扱いしない。現行workflow/固定pin/権限/公開不変。形式不正と明示rollbackのfixtureも追加。
+
+
+## 正式publisher承認後のdynamic metadata実行接続
+
+利用者明示承認（2026-12-16、#1121 c7765149525）によりdevflowのみImmutable Releaseを有効化、owner ID79015263をnative-verify-v1の公開主体に指定。初回release ID484522074 は既存承認済み429c94f2/tree98032006、native main49738732166成功、immutable/tag/author実確認。固定Actionを独立したdispatcherとして拡張し、`dynamic-metadata` modeはLinux/public pull_requestのみ。既存protected native Git/subprocess準備・中央policy snapshot・Release stageを共用。host固定のpublisher/channel/required jobsと、独立したReleaseのauthor/immutable/tag、現中央policy commit/tree、native成功、実Git checkout、pointer/scope再照合の全部が一致した場合のみ、隔離sourceの既存metadata gateとvalidatorを子Python -I -Bで実行する。main policyのdigest単独、任意callerのpublisher/pin、候補コード、secret、固定版への暗黙fallbackは不可。edited時だけprotected baseの固有producerを参照。非成功はjob非成功、既存verify/merge権限を解除しない。固定verify/package-pathを維持。新生成callerは別途承認された固定dispatcher SHAを参照し、通常の中央release版更新とdispatcher自身の安全更新を区別する。既存main workflow/consumer切替は行わない。source受入後にpublic代表Draftで実Release実行・本文編集を検証、中央版変更時にconsumer tree不変を実証してから展開する。
