@@ -39,6 +39,31 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
                 self.assertNotIn("continue-on-error:", body)
         self.assertIn("- '.github/workflows/pr-owner-metadata.yml'", source)
 
+    def test_independent_compile_precedes_dependency_install_and_unit_tests(self) -> None:
+        source = WORKFLOW.read_text(encoding="utf-8")
+        verify = source.split("  verify:", 1)[1].split("  mcp-stdio-python311:", 1)[0]
+        metadata = verify.index("      - name: Validate PR owner metadata")
+        compile_check = verify.index("      - name: Compile check")
+        install = verify.index("      - name: Install MCP runtime dependencies")
+        unit = verify.index("      - name: Unit tests")
+        self.assertLess(metadata, compile_check)
+        self.assertLess(compile_check, install)
+        self.assertLess(install, unit)
+        self.assertIn("id: candidate", verify[:metadata])
+        self.assertIn("id: python", verify[:metadata])
+        self.assertIn("id: metadata", verify[metadata:compile_check])
+        self.assertIn("python -m py_compile", verify[compile_check:install])
+        # A failed compile is still a failed job, but independent install
+        # and unit steps may proceed when their own prerequisites passed.
+        install_step = verify[install:unit]
+        self.assertIn("id: install", install_step)
+        self.assertIn("!cancelled()", install_step)
+        self.assertIn("steps.candidate.outcome == 'success'", install_step)
+        self.assertIn("steps.python.outcome == 'success'", install_step)
+        self.assertIn("(github.event_name == 'push' || steps.metadata.outcome == 'success')", install_step)
+        self.assertIn("!cancelled() && steps.install.outcome == 'success'", verify[unit:])
+        self.assertNotIn("continue-on-error:", verify)
+
     def test_main_push_filter_covers_feature_spec_and_operations_routes(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         push = re.search(
