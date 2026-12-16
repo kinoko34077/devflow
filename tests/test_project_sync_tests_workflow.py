@@ -29,7 +29,7 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
             ("mcp-stdio-python311", "Install pinned MCP runtime dependencies"),
         ):
             with self.subTest(job=job):
-                body = source.split(f"  {job}:\\n", 1)[1]
+                body = source.split(f"  {job}:" + chr(10), 1)[1]
                 if job == "verify":
                     body = body.split("  mcp-stdio-python311:", 1)[0]
                 marker = body.index("      - name: Confirm candidate checkout ${{ github.sha }}")
