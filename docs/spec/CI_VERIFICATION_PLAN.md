@@ -89,3 +89,10 @@ JSONは現行のPR metadata/candidateまたはrun/jobの観測に限定し、can
 既存native Verifyを保持する移行期（Windowsを含む）では同じ固定remote actionの `mode: package-path` が、runnerが既に取得した共通packageの絶対rootを `pythonpath` outputで返す。追加checkout/API・Base版解決・認証・job全体の環境変更・テスト実行・CI判定は行わない。未知mode、不変SHA以外、必要package欠落は拒否する。既存callerは検証stepの `PYTHONPATH` にoutput、`PYTHONDONTWRITEBYTECODE=1` を設定するだけで、固有テスト・OS/matrix・required context・legacy Baseを維持する。既定の `verify` は同じ中央native hostを明示OS/engine（既定pwsh）で実行する。Windows PowerShell 5.1のBase構造化inline引数の既知制限はBase #89で別管理する。これは固定action供給の参照入口であり、独立したnative source admission・強隔離・真正receipt・PC実運用の承認を意味しない。
 
 中央Verifyの実行Action素材 `actions/reference-verify/**` と生成元 `templates/bootstrap/verify.yml` は既存Required main pushの対象とする。中央素材だけを更新しても固定版のnative証拠が欠落しないための入力範囲であり、別workflow/job・イベント種別・権限・実行許可を追加しない。既存consumerの保護workflowは変更しない。
+
+
+## Native candidate checkout の限定観測（R3先行）
+
+#1364で導入した既存Requiredのevent SHA明示checkoutとnative成功stepを、`read_native_candidate_evidence` が既存GitHubReader・native run/job観測・比較器で取得する。信頼されたpolicy ownerが選んだ同一repository ID、base branch、workflow ID/path/blob、確認step prefixと必要job/step集合を受ける。現在のopen PR・live base・実合成候補の親を照合し、同一repo/head/refの完全なrun一覧で最新runを選択。欠落・非成功・実行中・曖昧・異なる候補/recipeを成功扱いしない。旧成功への無条件fallbackなし。
+
+GitHub native step名に記録したcheckout SHAは、レビュー済みrecipeが実HEADを確認し必要stepを後続実行することを前提に、現在の候補tree/recipeと比較する。異なるcheckout SHAは親とtreeを別途確認する。PR associationが空の場合も同一repo/ref・現在base/headの親を確認し、矛盾する関連情報は拒否する。これは過去のnative候補checkの限定観測であり、真正な実行receipt・環境/依存・鮮度・policyの承認・一般code等価性の証明ではない。 `tested_tree=null`、`code_equivalence=UNKNOWN`、`can_skip_verification=false`、原典再検証必要。新しい権限、MCP公開入口、CI省略、必須check切替は本単位で行わない。
