@@ -535,20 +535,35 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.text = WORKFLOW.read_text(encoding="utf-8")
 
-    def test_required_verify_rechecks_after_pull_request_body_edits(self):
-        self.assertRegex(
-            self.text,
-            r"(?m)^  pull_request:\s*\n    types: \[opened, synchronize, reopened, edited\]",
+    def test_independent_pr_metadata_workflow_rechecks_body_edits(self) -> None:
+        source = (ROOT / ".github" / "workflows" / "pr-owner-metadata.yml").read_text(
+            encoding="utf-8"
         )
-        self.assertIn("- name: Validate PR owner metadata", self.text)
-        self.assertIn(
-            "python -m tools.control_semantic_postmerge_event",
-            self.text,
+        self.assertIn("types: [opened, synchronize, reopened, edited]", source)
+        required = WORKFLOW.read_text(encoding="utf-8")
+        # Stage 1 retains the original required gate for edits until cutover.
+        self.assertIn("types: [opened, synchronize, reopened, edited]", required)
+        self.assertIn("  pr-owner-metadata:", source)
+        self.assertIn("  contents: read", source)
+        self.assertIn("persist-credentials: false", source)
+        self.assertNotIn("pull_request_target:", source)
+        self.assertNotIn("continue-on-error:", source)
+        self.assertNotIn("pip install", source)
+        self.assertNotIn("unittest", source)
+        self.assertNotIn("py_compile", source)
+        self.assertNotIn("mcp-stdio", source)
+        self.assertNotIn("${{ github.event.pull_request.body }}", source)
+        self.assertNotIn("${{ github.event.pull_request.body }}", required)
+        command = (
+            'python -m tools.control_semantic_postmerge_event '
+            '--validate-pr-owner-metadata --event-path "$GITHUB_EVENT_PATH" '
+            '--repository "$GITHUB_REPOSITORY"'
         )
-        self.assertIn("--validate-pr-owner-metadata", self.text)
-        self.assertIn("--event-path \"$GITHUB_EVENT_PATH\"", self.text)
-        self.assertIn("if: github.event_name == 'pull_request'", self.text)
-        self.assertNotIn("${{ github.event.pull_request.body }}", self.text)
+        # The independent native check and the migration-era required gate
+        # use the exact same validator and the same native event input.
+        for text in (source, WORKFLOW.read_text(encoding="utf-8")):
+            normalized = " ".join(text.split())
+            self.assertIn(command, normalized)
 
     def test_pr_template_changes_run_the_main_push_required_gate(self):
         paths = self.text.split("    paths:\n", 1)[1].split("\n\npermissions:", 1)[0]
