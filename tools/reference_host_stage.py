@@ -185,7 +185,7 @@ def render_reference_metadata_caller(source_sha: str) -> bytes:
     token = b"@APPROVED_NATIVE_SOURCE@"
     if template.count(token) != 1:
         raise ReferenceHostStageError("Metadata caller template contract changed")
-    return template.replace(token, source_sha.encode("ascii"))
+    return template.replace(token, b"@" + source_sha.encode("ascii"))
 
 
 def render_admitted_reference_metadata_caller(
