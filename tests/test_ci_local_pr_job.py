@@ -287,6 +287,60 @@ class EntryTests(unittest.TestCase):
             self.assertIn("2"*64,jobs[1]["argv"])
 
     @unittest.skipUnless(os.name == "posix", "Linux local job")
+    def test_selected_execution_rechecks_origin_and_keeps_partial_receipt(self):
+        from dataclasses import asdict
+        from tools import ci_local_pr_job as job
+        from tools.ci_local_python import StepResult
+        p=policy()
+        inputs=ExecutionInputs(TREE,*("f"*64,)*4)
+        attempt="a"*64
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()
+            origin=root/(attempt+".json")
+            value={"schema":"local-ci-measurement.v3","policy_sha256":p.digest,
+                   "guarantee":job.guarantee(p),"repository":p.repository,
+                   "repository_id":p.repository_id,"pr":p.pr,"head":p.head,
+                   "native_ci":False,"can_authorize_merge":False,"trusted_collector":False,
+                   "local_execution_inputs":asdict(inputs),
+                   "measurement":{"all_steps_success":False,"steps":[
+                       {"version":"3.11.18","step":label,"exit_code":1 if label=="unit" else 0}
+                       for label in ("unit","compile","cli")]}}
+            origin.write_text(json.dumps(value))
+            origin.chmod(0o600)
+            retry=job.RetrySelection(attempt,hashlib.sha256(origin.read_bytes()).hexdigest(),
+                                     (("3.11.18","unit"),))
+            digest=job.input_identity(inputs)
+            with patch("tools.ci_local_pr_job.os.geteuid",return_value=1000),patch(
+                "tools.ci_local_pr_job._native_get",return_value=OWNER),patch(
+                "tools.ci_local_pr_job.read_snapshot",return_value=Snapshot(HEAD,BASE)),patch(
+                "tools.ci_local_pr_job._merge_base",return_value=OLD),patch(
+                "tools.ci_local_pr_job._materialize",return_value=(root,root,TREE)),patch(
+                "tools.ci_local_pr_job._runtime",return_value=root),patch(
+                "tools.ci_local_pr_job.snapshot_host_profile",return_value=root),patch(
+                "tools.ci_local_pr_job._local_input_measurement",return_value=inputs),patch(
+                "tools.ci_local_pr_job.native_route_inactive",return_value=True),patch(
+                "tools.ci_local_pr_job.run_python_verify",return_value=LocalVerification(
+                    TREE,p.recipe.workflow_blob,(StepResult("3.11.18","unit",0,"b"*64,3,1),),False)
+            ) as run:
+                result=run_job(p,root,expected_inputs_sha256=digest,retry=retry,retry_receipt_dir=root)
+                self.assertEqual(run.call_args.kwargs["selected_steps"],retry.steps)
+                self.assertEqual(result["schema"],"local-ci-selected-measurement.v1")
+                self.assertTrue(result["selected_steps_success"])
+                self.assertFalse(result["measurement"]["all_steps_success"])
+                self.assertFalse(result["native_ci"])
+                self.assertFalse(result["can_authorize_merge"])
+                self.assertEqual(result["retry"],asdict(retry))
+                run.reset_mock()
+                with self.assertRaisesRegex(JobError,"RETRY_ORIGIN_STEPS_MISMATCH"):
+                    run_job(p,root,expected_inputs_sha256=digest,
+                            retry=replace(retry,steps=(("3.11.18","cli"),)),retry_receipt_dir=root)
+                with self.assertRaisesRegex(JobError,"RETRY_ORIGIN_SCOPE_MISMATCH"):
+                    run_job(p,root,expected_inputs_sha256="c"*64,retry=retry,retry_receipt_dir=root)
+                origin.write_text(json.dumps(value)+" ")
+                with self.assertRaisesRegex(JobError,"RETRY_WITNESS_DIGEST_MISMATCH"):
+                    run_job(p,root,expected_inputs_sha256=digest,retry=retry,retry_receipt_dir=root)
+                run.assert_not_called()
+
     def test_selected_request_is_canonical_and_bound_to_origin(self):
         from tools import ci_local_pr_job as job
         p=policy()
