@@ -110,3 +110,8 @@ KEEP_NATIVE_CHECKは既存code checkを保持できる候補であって、code 
 #1368の非本番実証で通常本文編集とWAIT→軽量再判定、所有Issue不正拒否/修正復帰、base retarget拒否/後続編集での旧候補拒否、reopenedによる通常CI復旧を確認した。本文編集/retarget 5回の追加heavy runは0。通常KEEPは12/13 runner-job秒、旧heavy初回は102 runner-job秒（別実行時点、同一条件速度比ではない）。本番は既存main必須verifyとpr-owner-metadata（App15368）・main push・既存recipeを保持し、旧heavyのeditedのみ退役候補とする。独立metadataのeditedでは、承認済みmainのevent base SHAをcheckoutし、base側の共通判定器とworkflow blobを利用する。公開repoのGETのみ、追加token/権限なし。candidate validatorは従来通り後段で実行する。非main/fork/未受入recipeは成功扱いしない。既存通常CI経路で回復し、WAITは実run完了後に軽量jobのみ再実行する。base変更は承認対象が変わるため保守的に回復を要求する。実際のretargetではtree同一だったため異なるtreeのnative実負例ではない。
 
 GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致することを既存Git原典で証明できればSHA差だけで再実行を要求しない。現行候補/metadata/最新native run再読と必須checkは維持。実証結果は#1121、#1368。本PRの正式Review/CI/統合後検証までは本番受入としない。自動回復の無人実行、全repo展開、一般実行receipt・環境/依存等価性は別。
+
+
+## 実行中native CIの限定自動回復
+
+#1368の実WAIT→軽量job再実行を、既存metadata gate内の限定再観測へ置換する。通常の一回判定は`wait_for_running=False`で利用可能。既定の実行入口はWAIT_NATIVEの場合だけ、既に同定済みのnative run IDを10秒間隔・最大6回GETする（通信時間別）。待機中にPR inventory・job一覧・recipe全体を反復取得しない。run ID/attempt/対象/workflow等の変化・取得不能はHOLD、回数上限はWAIT_NATIVEのまま失敗終了。完了観測は成功許可ではなく、現候補・最新run・実checkout・recipe・metadataの全判定を一度だけやり直す。新run起動・rerun・権限・スケジューラ追加なし。変更された候補・失敗した検証は従来の通常CI回復とし、無人での再検証起動は含めない。既存check保護とmain push維持。実待機の受入は本番反映後の通常PRで行う。
