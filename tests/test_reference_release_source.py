@@ -341,7 +341,11 @@ required_jobs = ["verify", "mcp-stdio-python311"]
         blobs = {}
         files = {}
         for path, data in zip(_CENTRAL_POLICY_PATHS, (policy, digest.encode() + b"\n")):
-            oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+            # Independent Git implementation: never duplicate the production
+            # blob hash formula in this fixture.
+            oid = subprocess.check_output(
+                ["git", "hash-object", "--stdin"], input=data,
+            ).decode("ascii").strip()
             blobs[path] = oid
             files[path] = {"sha": oid, "content": data.decode()}
         self.reader.get_branch_head.return_value = COMMIT
