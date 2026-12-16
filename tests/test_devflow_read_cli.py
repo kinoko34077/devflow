@@ -926,5 +926,64 @@ class RetainedArtifactCLITests(unittest.TestCase):
         self.assertEqual(self.fixture.fixture.f.calls, [])
 
 
+class NativeCandidateCLITests(unittest.TestCase):
+    def setUp(self):
+        from dataclasses import asdict
+        from tests.test_ci_github_evidence import NativeCandidateEvidenceTests, REPO
+        self.fixture = NativeCandidateEvidenceTests()
+        self.fixture.setUp()
+        self.service = SimpleNamespace(reader=self.fixture.reader)
+        self.repo = REPO
+        self.packet = {"producer": asdict(self.fixture.producer)}
+
+    def run_request(self, raw, *extra):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "request.json"
+            path.write_text(raw, encoding="utf-8")
+            out = io.StringIO()
+            with patch("tools.devflow_read_cli.default_service", return_value=self.service) as factory:
+                with redirect_stdout(out):
+                    code = cli.main(["ci-candidate-evidence", "--repository", self.repo,
+                                     "--pr-number", "7", "--request-file", str(path), *extra])
+            return code, json.loads(out.getvalue()), factory.call_count
+
+    def test_cli_observes_same_native_candidate_without_authority(self):
+        code, result, calls = self.run_request(json.dumps(self.packet))
+        self.assertEqual((code, calls), (0, 1))
+        self.assertEqual(result["historical_candidate_decision"]["action"], "REUSE_CANDIDATE")
+        for key in ("producer_approval_verified", "can_authorize_execution",
+                    "can_authorize_merge", "can_skip_verification"):
+            self.assertFalse(result[key])
+        self.assertIsNone(result["tested_tree"])
+
+    def test_unknown_native_evidence_is_not_success(self):
+        self.fixture.f.run.update(status="in_progress", conclusion=None)
+        code, result, calls = self.run_request(json.dumps(self.packet))
+        self.assertEqual((code, calls, result["status"]), (2, 1, "UNKNOWN"))
+        self.assertEqual(result["native_run_outcome"], "in_progress")
+        self.assertFalse(result["can_authorize_execution"])
+
+    def test_invalid_and_conflicting_requests_fail_before_service(self):
+        producer = self.packet["producer"]
+        for raw in ("{}", "[]", '{"producer": {}, "producer": {}}',
+                    json.dumps({"producer": dict(producer, repository_id=True)}),
+                    json.dumps({"producer": dict(producer, approved=True)}),
+                    json.dumps({"producer": dict(producer, required_jobs=[["verify", "bad"]])})):
+            with self.subTest(raw=raw):
+                code, result, calls = self.run_request(raw)
+                self.assertEqual((code, calls, result["reason_code"]),
+                                 (2, 0, "INVALID_CI_CANDIDATE_REQUEST"))
+        code, result, calls = self.run_request(json.dumps(self.packet), "--run-id", "42")
+        self.assertEqual((code, calls, result["reason_code"]), (2, 0, "INVALID_CI_TARGET"))
+        self.assertEqual(self.fixture.f.calls, [])
+
+    def test_in_process_rejects_candidate_request_on_other_operation(self):
+        with self.assertRaises(ValueError):
+            cli.read_operation(self.service, operation="ci-pr-evidence",
+                               repository=self.repo, pr_number=7,
+                               candidate_request=self.packet)
+        self.assertEqual(self.fixture.f.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

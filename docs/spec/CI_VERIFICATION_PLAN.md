@@ -115,3 +115,8 @@ GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致す
 ## 実行中native CIの限定自動回復
 
 #1368の実WAIT→軽量job再実行を、既存metadata gate内の限定再観測へ置換する。通常の一回判定は`wait_for_running=False`で利用可能。既定の実行入口はWAIT_NATIVEの場合だけ、既に同定済みのnative run IDを10秒間隔・最大6回GETする（通信時間別）。待機中にPR inventory・job一覧・recipe全体を反復取得しない。run ID/attempt/対象/workflow等の変化・取得不能はHOLD、回数上限はWAIT_NATIVEのまま失敗終了。完了観測は成功許可ではなく、現候補・最新run・実checkout・recipe・metadataの全判定を一度だけやり直す。新run起動・rerun・権限・スケジューラ追加なし。変更された候補・失敗した検証は従来の通常CI回復とし、無人での再検証起動は含めない。既存check保護とmain push維持。実待機の受入は本番反映後の通常PRで行う。
+
+
+## 既存read CLIへのnative候補観測接続
+
+`python -m tools.devflow_read_cli ci-candidate-evidence --repository OWNER/REPO --pr-number N --request-file FILE` は既存read CLIから同じ `read_native_candidate_evidence` を一回呼ぶ。UTF-8 JSON requestは `{"producer":{...}}` のみ。producerはNativeCandidateProducerの全field（repository_id, branch, workflow_id, workflow_path, workflow_blob_sha, checkout_prefix, required_jobs）を宣言し、required_jobsは [job名, [必要step名...]] の配列。未知field/型不正/重複JSON/混合targetはsource read前に拒否。OBSERVEDは0、UNKNOWNは2。producer_approval_verified/can_authorize_execution/can_authorize_mergeはfalse、既存can_skip_verification=false、tested_tree=nullを保持する。caller宣言は承認済みrecipeの証拠ではない。CLIはread-only、一回観測で待機/再実行せず、Workflow側の限定wait/統合権限を共有しない。MCP登録数/schema、token、runner、配備channelは不変。
