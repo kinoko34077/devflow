@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import redirect_stdout
+from dataclasses import replace
 import io
 from datetime import datetime, timezone
 import hashlib
@@ -47,13 +48,15 @@ def _time(value: str) -> datetime:
     return parsed
 
 
-def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
-                      work_root: Path, receipt_dir: Path, attempt: str,
-                      observed_sha256: str, *, now: datetime) -> TrustedLocalExecutionReceipt:
-    """Read an independently pinned successful observation; never self-attest.
+def _witnessed_measurement(policy: job.Policy, policy_path: Path, state_dir: Path,
+                           work_root: Path, receipt_dir: Path, attempt: str,
+                           observed_sha256: str, *, now: datetime,
+                           allow_failed_suite: bool = False):
+    """Validate the same protected witness before considering any step.
 
-    Historical head/base remain provenance. No current guarantee is inferred
-    until the independently measured current inputs are compared below.
+    Exit 1 is the fixed job entry's fully measured, unsuccessful suite.
+    Exit 2, interrupted attempts and partial receipts establish no evidence.
+    The independent caller must authenticate the host and witness digest.
     """
     if not all(job._match(job._SHA256, value) for value in (attempt, observed_sha256)):
         raise job.JobError("EXTERNAL_WITNESS_REQUIRED")
@@ -74,11 +77,14 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
                        if item["id"] == attempt]
     finally:
         lock.close()
+    permitted = (("SUCCESS", 0), ("FAILED", 1)) if allow_failed_suite else (("SUCCESS", 0),)
     if (type(state) is not dict or state.get("slot") != "once"
-            or state.get("status") != "SUCCESS" or type(state.get("attempts")) is not int
-            or state["attempts"] != 1 or type(state.get("exit_code")) is not int
-            or state["exit_code"] != 0 or len(records) != 1):
+            or type(state.get("attempts")) is not int or state["attempts"] != 1
+            or type(state.get("exit_code")) is not int
+            or (state.get("status"), state["exit_code"]) not in permitted
+            or len(records) != 1):
         raise job.JobError("WITNESS_ATTEMPT_NOT_SUCCESSFUL")
+    successful = state["exit_code"] == 0
     if (value.get("schema") != "local-ci-measurement.v3"
             or value.get("guarantee") != job.guarantee(policy)
             or (value.get("source_roots", []) != list(policy.source_roots))
@@ -107,7 +113,7 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
     if record not in specs or record["id"] != attempt:
         raise job.JobError("WITNESS_RESERVATION_MISMATCH")
     measurement = value["measurement"]
-    if (type(measurement) is not dict or measurement.get("all_steps_success") is not True
+    if (type(measurement) is not dict or measurement.get("all_steps_success") is not successful
             or measurement.get("tree_sha") != inputs.tree_sha
             or measurement.get("workflow_blob") != policy.recipe.workflow_blob
             or measurement.get("native_ci") is not False
@@ -117,10 +123,11 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
     expected = [(v, step) for v in policy.recipe.versions for step, _ in verification_steps(policy.recipe)]
     if (type(steps) is not list or len(steps) != len(expected)
             or any(type(s) is not dict or (s.get("version"),s.get("step")) != pair
-                   or type(s.get("exit_code")) is not int or s["exit_code"] != 0
+                   or type(s.get("exit_code")) is not int
                    or not job._match(job._SHA256, s.get("output_sha256"))
-                   or (pair[1]=="unit" and not job._positive(s.get("tests")))
-                   for s,pair in zip(steps,expected))):
+                   or (pair[1]=="unit" and s["exit_code"] == 0 and not job._positive(s.get("tests")))
+                   for s,pair in zip(steps,expected))
+            or all(s["exit_code"] == 0 for s in steps) != successful):
         raise job.JobError("WITNESS_STEPS_INVALID")
     completed = _time(value["completed_at"])
     # AutoRunner records second-resolution timestamps. Completion can be
@@ -131,9 +138,58 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
         raise job.JobError("WITNESS_TIME_INVALID")
     return TrustedLocalExecutionReceipt(
         policy.repository, policy.repository_id, policy.pr, job.guarantee(policy),
-        value["head"], value["base"], inputs, "success",
+        value["head"], value["base"], inputs, "success" if successful else "failure",
         "owner-host:sha256:"+observed_sha256, None,
+    ), tuple((s["version"], s["step"], s["exit_code"]) for s in steps)
+
+
+def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
+                      work_root: Path, receipt_dir: Path, attempt: str,
+                      observed_sha256: str, *, now: datetime) -> TrustedLocalExecutionReceipt:
+    """Preserve the existing whole-suite success-only witness contract."""
+    receipt, _ = _witnessed_measurement(
+        policy, policy_path, state_dir, work_root, receipt_dir, attempt, observed_sha256,
+        now=now,
     )
+    return receipt
+
+
+def assess_witnessed_steps(policy, policy_path, work_root, state_dir, receipt_dir,
+                           attempt, observed_sha256, *, now=None):
+    """Read-only plan for the existing fixed sandbox matrix.
+
+    Each version/step has a fresh sandbox and no output dependency on other
+    steps. Reuse that fixed recipe contract, not arbitrary workflow steps.
+    All measured input dimensions remain mandatory for each guarantee. A
+    changed input conservatively invalidates each affected comparison here;
+    this is not an authority to skip tests, register retries or pass CI.
+    """
+    now = datetime.now(timezone.utc) if now is None else now
+    receipt, steps = _witnessed_measurement(
+        policy, policy_path, state_dir, work_root, receipt_dir, attempt, observed_sha256,
+        now=now, allow_failed_suite=True,
+    )
+    _, required = current_inputs(policy, work_root)
+
+    def decision(evidence):
+        return assess_local_execution_verification(
+            policy.repository, policy.repository_id, policy.pr, evidence.guarantee,
+            required, evidence, now=now,
+        )["decision"]
+
+    rows = []
+    for version, label, code in steps:
+        evidence = replace(receipt, guarantee=f"{receipt.guarantee}:step:{version}:{label}",
+                           outcome="success" if code == 0 else "failure",
+                           source_ref=f"{receipt.source_ref}#{version}/{label}")
+        rows.append({"version": version, "step": label, "outcome": evidence.outcome,
+                     "guarantee": evidence.guarantee, **decision(evidence)})
+    return {"suite": decision(receipt), "steps": rows,
+            "changed_inputs": [k for k in vars(required)
+                               if getattr(required, k) != getattr(receipt.inputs, k)],
+            "registration": "NONE", "native_ci": False,
+            "can_skip_verification": False, "can_authorize_merge": False,
+            "requires_source_revalidation": True}
 
 
 def current_inputs(policy: job.Policy, work_root: Path):
@@ -265,13 +321,20 @@ def main(argv=None):
     parser.add_argument("--policy-sha256",required=True)
     parser.add_argument("--observed-attempt",required=True)
     parser.add_argument("--observed-receipt-sha256",required=True)
-    parser.add_argument("--enqueue-if-needed",action="store_true")
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument("--enqueue-if-needed",action="store_true")
+    mode.add_argument("--step-plan",action="store_true",
+                      help="Read witnessed fixed matrix step decisions without registration")
     args=parser.parse_args(argv)
     try:
         policy=job.parse_policy(_read(args.policy,8192),args.policy_sha256)
-        result=assess_and_register(policy,args.policy,args.work_root,args.state_dir,
-                                   args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
-                                   enqueue=args.enqueue_if_needed)
+        if args.step_plan:
+            result=assess_witnessed_steps(policy,args.policy,args.work_root,args.state_dir,
+                                          args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256)
+        else:
+            result=assess_and_register(policy,args.policy,args.work_root,args.state_dir,
+                                       args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
+                                       enqueue=args.enqueue_if_needed)
         print(json.dumps(result,sort_keys=True))
         return 0 if result.get("registration")!="HOLD" else 2
     except (ValueError,TypeError,KeyError,OSError,RuntimeError):
