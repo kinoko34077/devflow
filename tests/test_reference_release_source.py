@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 import tempfile
 import subprocess
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader
 from tools.reference_host_policy import (
@@ -30,6 +30,7 @@ class ReleaseSourceTests(unittest.TestCase):
                         "immutable": True, "draft": False, "prerelease": False,
                         "published_at": "2026-12-09T00:00:00Z"}
         self.reader.get_latest_release.return_value = self.release
+        self.reader.get_release_by_tag.return_value = self.release
         self.reader.get_release_tag_commit.return_value = COMMIT
         self.native = {"status": "NATIVE_SOURCE_CANDIDATE", "repository": REPO,
                        "repository_id": CHANNEL.repository_id, "channel": CHANNEL.channel,
@@ -199,6 +200,9 @@ required_jobs = ["verify", "mcp-stdio-python311"]
         return policy, hashlib.sha256(policy).hexdigest()
 
     def test_approved_policy_matches_exact_source_without_extra_ci_read(self):
+        # Another release can be published without interrupting the selected
+        # one. The protected policy alone selects the source revision.
+        self.reader.get_latest_release.return_value = dict(self.release, id=43)
         with patch("tools.reference_host_policy.read_fixed_source_verification",
                    return_value=self.native) as check:
             packet = self.approved_policy()
@@ -208,12 +212,19 @@ required_jobs = ["verify", "mcp-stdio-python311"]
             self.assertEqual(candidate["approved_policy_digest"], packet[1])
             self.assertFalse(candidate["can_authorize_execution"])
             check.assert_called_once()
+            self.assertEqual(self.reader.get_release_by_tag.call_args_list, [call(REPO, TAG)] * 2)
+            self.assertTrue(release_source_pointer_matches(
+                self.reader, CHANNEL, candidate, selected_by_policy=True))
+            self.assertEqual(self.reader.get_release_by_tag.call_args_list, [call(REPO, TAG)] * 3)
+            self.reader.get_latest_release.assert_not_called()
 
-    def test_old_latest_or_mismatched_policy_is_rejected_before_ci_or_fetch(self):
+    def test_missing_selected_release_or_mismatched_policy_is_rejected_before_ci_or_fetch(self):
         packet = self.approved_policy(commit="4" * 40)
         good = self.approved_policy()
+        # The exact selected tag is absent even though latest exists.
+        self.reader.get_release_by_tag.return_value = None
         for channel, approval, reason in (
-            (CHANNEL, packet, "RELEASE_NOT_SELECTED_BY_POLICY"),
+            (CHANNEL, packet, "RELEASE_CHANNEL_UNAVAILABLE"),
             (CHANNEL, (good[0], "0" * 64), "RELEASE_POLICY_NOT_APPROVED"),
             (replace(CHANNEL, workflow_id=1), good, "RELEASE_POLICY_NOT_APPROVED"),
             (replace(CHANNEL, required_jobs=("verify",)), good, "RELEASE_POLICY_NOT_APPROVED"),
@@ -227,15 +238,31 @@ required_jobs = ["verify", "mcp-stdio-python311"]
                 self.assertEqual(result["reason"], reason)
                 check.assert_not_called()
                 self.reader.get_release_tag_commit.assert_not_called()
+                self.reader.get_latest_release.assert_not_called()
         with tempfile.TemporaryDirectory() as name:
             runner = Mock()
             with patch("tools.reference_host_policy.read_fixed_source_verification") as check:
                 with self.assertRaises(native_host.NativeVerifyError):
                     with native_host.staged_release_source(
                         self.reader, CHANNEL, Path(name).resolve(), runner, approved_policy=packet):
-                        self.fail("Older release staged")
+                        self.fail("Unselected release staged")
                 check.assert_not_called()
                 runner.assert_not_called()
+
+    def test_selected_release_drift_and_no_fallback(self):
+        packet = self.approved_policy()
+        for changed in (None, dict(self.release, id=43), dict(self.release, prerelease=True),
+                        dict(self.release, immutable=False), dict(self.release, author={"id": 2})):
+            with self.subTest(changed=changed):
+                self.reader.reset_mock()
+                self.reader.get_release_by_tag.side_effect = [self.release, changed]
+                with patch("tools.reference_host_policy.read_fixed_source_verification",
+                           return_value=self.native):
+                    result = observe_immutable_release_source(
+                        self.reader, CHANNEL, approved_policy=packet)
+                self.assertEqual(result["reason"], "RELEASE_SOURCE_CHANGED")
+                self.reader.get_latest_release.assert_not_called()
+        self.reader.get_release_by_tag.side_effect = None
 
     def test_policy_tree_mismatch_and_match(self):
         with patch("tools.reference_host_policy.read_fixed_source_verification",
@@ -317,23 +344,29 @@ required_jobs = ["verify", "mcp-stdio-python311"]
                 check.assert_not_called()
         self.reader.get_latest_release.assert_not_called()
 
-    def test_explicit_rollback_requires_both_policy_and_latest(self):
+    def test_explicit_rollback_selects_only_the_admitted_existing_release(self):
         older = "4" * 40
         packet = self.approved_policy(commit=older)
+        original_latest = dict(self.release)
+        self.reader.get_latest_release.return_value = original_latest
+        self.reader.get_release_by_tag.return_value = None
         with patch("tools.reference_host_policy.read_fixed_source_verification",
                    return_value=self.native) as check:
             self.assertEqual(observe_immutable_release_source(
                 self.reader, CHANNEL, approved_policy=packet)["reason"],
-                "RELEASE_NOT_SELECTED_BY_POLICY")
+                "RELEASE_CHANNEL_UNAVAILABLE")
             check.assert_not_called()
             tag = CHANNEL.channel + "-" + older
-            self.release.update(tag_name=tag, html_url=f"https://github.com/{REPO}/releases/tag/{tag}")
+            self.reader.get_release_by_tag.return_value = dict(
+                self.release, tag_name=tag, html_url=f"https://github.com/{REPO}/releases/tag/{tag}")
             self.reader.get_release_tag_commit.return_value = older
             self.native.update(commit=older, policy_revision=f"release:42:{tag}")
             result = observe_immutable_release_source(
                 self.reader, CHANNEL, approved_policy=packet)
             self.assertEqual(result["commit"], older)
             self.assertFalse(result["can_authorize_execution"])
+            self.reader.get_latest_release.assert_not_called()
+            self.assertEqual(self.reader.get_release_by_tag.call_args_list, [call(REPO, tag)] * 3)
 
     def central_fixture(self):
         from tools.reference_host_policy import _CENTRAL_POLICY_PATHS
@@ -430,6 +463,21 @@ class ReleaseReaderTests(unittest.TestCase):
         light = GitHubReader(transport=lambda url, headers: {
             "ref": "refs/tags/" + TAG, "object": {"type": "commit", "sha": COMMIT}})
         self.assertEqual(light.get_release_tag_commit(REPO, TAG), COMMIT)
+
+    def test_exact_release_lookup_and_no_unrelated_tag(self):
+        prefix = f"https://api.github.com/repos/{REPO}/"
+        release = {"id": 42, "tag_name": TAG}
+        transport = Mock(return_value=release)
+        reader = GitHubReader(transport=transport)
+        self.assertEqual(reader.get_release_by_tag(REPO, TAG), release)
+        self.assertEqual(transport.call_args.args[0], prefix + "releases/tags/" + TAG)
+        transport.return_value = dict(release, tag_name="other")
+        with self.assertRaises(DevflowMCPError):
+            reader.get_release_by_tag(REPO, TAG)
+        transport.reset_mock()
+        with self.assertRaises(DevflowMCPError):
+            reader.get_release_by_tag(REPO, "../main")
+        transport.assert_not_called()
 
     def test_annotated_tag_identity_and_target_type(self):
         prefix = f"https://api.github.com/repos/{REPO}/"

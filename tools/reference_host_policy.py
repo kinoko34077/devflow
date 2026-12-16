@@ -271,13 +271,23 @@ def _release_identity(release: object, channel: ReleaseChannel) -> tuple | None:
     return release["id"], author["id"], tag, published
 
 
-def release_source_pointer_matches(
-    reader: GitHubReader, channel: ReleaseChannel, candidate: dict,
-) -> bool:
-    """Re-read only the selected release and tag after a source fetch.
+def _read_release_selection(reader: GitHubReader, channel: ReleaseChannel,
+                            selected_tag: str | None) -> dict | None:
+    # Latest is discovery only. An admitted policy selects one immutable
+    # release directly, so publishing another release cannot interrupt it.
+    if selected_tag is None:
+        return reader.get_latest_release(channel.repository)
+    return reader.get_release_by_tag(channel.repository, selected_tag)
 
-    This does not redo native CI evidence, authorize execution, or implement
-    channel governance. A different or unavailable pointer is not a fallback.
+
+def release_source_pointer_matches(
+    reader: GitHubReader, channel: ReleaseChannel, candidate: dict, *,
+    selected_by_policy: bool = False,
+) -> bool:
+    """Re-read the same release selection and tag after a source fetch.
+
+    The protected caller owns policy selection and revalidates its snapshot
+    separately. A missing, changed or unproven release is not a fallback.
     """
     if (not isinstance(channel, ReleaseChannel) or type(candidate) is not dict
             or candidate.get("status") != "RELEASE_SOURCE_CANDIDATE"
@@ -288,13 +298,18 @@ def release_source_pointer_matches(
             or candidate.get("publisher_id") != channel.publisher_id):
         return False
     tag, commit = candidate.get("tag"), candidate.get("commit")
+    digest = candidate.get("approved_policy_digest")
     if (type(commit) is not str or _TREE.fullmatch(commit) is None
-            or tag != channel.channel + "-" + commit):
+            or tag != channel.channel + "-" + commit
+            or type(selected_by_policy) is not bool
+            or (selected_by_policy and (not isinstance(digest, str) or not _DIGEST.fullmatch(digest)))
+            or (not selected_by_policy and digest is not None)):
         return False
     expected = (candidate.get("release_id"), candidate.get("publisher_id"),
                 tag, candidate.get("published_at"))
     try:
-        return (_release_identity(reader.get_latest_release(channel.repository), channel)
+        return (_release_identity(_read_release_selection(
+                    reader, channel, tag if selected_by_policy else None), channel)
                 == expected and reader.get_release_tag_commit(channel.repository, tag) == commit)
     except (DevflowMCPError, TypeError, ValueError, KeyError):
         return False
@@ -306,8 +321,9 @@ def observe_immutable_release_source(
 ) -> dict:
     """Resolve immutable release source evidence through the existing CI core.
 
-    The tag format is <channel>-<exact commit>. The immutable release, native
-    numeric publisher and tag must agree, and the exact main push must satisfy
+    The tag format is <channel>-<exact commit>. With admitted policy, read
+    only its exact tag; latest is only used for non-authoritative discovery.
+    The immutable release, native numeric publisher and tag must agree, and the exact main push must satisfy
     the host-selected required jobs. This is a candidate observation ONLY.
     The protected consumer must authenticate the host-selected channel and
     publisher authority, enforce revocation, verify fetched Git tree and
@@ -340,8 +356,9 @@ def observe_immutable_release_source(
             return result("HOLD", "RELEASE_POLICY_NOT_APPROVED")
 
 
+    selected_tag = channel.channel + "-" + expected[0].commit if expected is not None else None
     try:
-        release = reader.get_latest_release(channel.repository)
+        release = _read_release_selection(reader, channel, selected_tag)
         if release is None:
             return result("HOLD", "RELEASE_CHANNEL_UNAVAILABLE")
         current = _release_identity(release, channel)
@@ -376,7 +393,7 @@ def observe_immutable_release_source(
             return result("HOLD", "RELEASE_NATIVE_EVIDENCE_UNPROVEN")
         if expected is not None and tree != expected[1]:
             return result("HOLD", "RELEASE_POLICY_TREE_MISMATCH")
-        if (_release_identity(reader.get_latest_release(channel.repository), channel) != current
+        if (_release_identity(_read_release_selection(reader, channel, selected_tag), channel) != current
                 or reader.get_release_tag_commit(channel.repository, tag) != commit):
             return result("HOLD", "RELEASE_SOURCE_CHANGED")
         return result("RELEASE_SOURCE_CANDIDATE", "IMMUTABLE_RELEASE_AND_NATIVE_SOURCE_OBSERVED",

@@ -139,6 +139,8 @@ GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致す
 
 ## Release候補の既存承認policy照合
 
+> この節のlatest照合・rollback操作は後掲「中央policy選択の一本化」で置換。その他の信頼境界は保持。
+
 #1375の取得境界に、保護hostが別途承認した既存fixed policy bytes/digestを指定できる経路を追加する。新規台帳を設けず、`approved_release_requirement` は既存policy parser/digest、repo/ID/channel、branch/workflow/required jobs、exact commit/treeを利用する。policy不正・未選択latestはnative CI読取やGit fetch前にHOLD、tree不一致もfetch前にHOLD。選択された同一commit/treeのみ、既存一回のnative証拠取得と取得後pointer再読でstageする。旧releaseの暗黙復帰は許さず、明示rollbackも別途承認したpolicyの対象とlatestが一致することを必要条件とする。policy digestは結果に記録するが、自己申告digestやsource bytesは承認元の真正性を証明しない。既存source-only観測の互換性は維持し、両経路ともcan_authorize_execution=false。本番dispatcherは保護hostによる最新承認policyの取得・publisher authority・失効/rollback再確認を必須とし、観測単独の実行を許さない。中央policyの通常更新はconsumer個別変更なしで供給できる保護入口を別途受入する。既存workflow/権限/固定供給pinは不変。release公開なし。#1375の独立Reviewで判明した直接的な境界負例を併せて検証する。
 
 
@@ -150,3 +152,8 @@ GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致す
 ## 正式publisher承認後のdynamic metadata実行接続
 
 利用者明示承認（2026-12-16、#1121 c7765149525）によりdevflowのみImmutable Releaseを有効化、owner ID79015263をnative-verify-v1の公開主体に指定。初回release ID484522074 は既存承認済み429c94f2/tree98032006、native main49738732166成功、immutable/tag/author実確認。固定Actionを独立したdispatcherとして拡張し、`dynamic-metadata` modeはLinux/public pull_requestのみ。既存protected native Git/subprocess準備・中央policy snapshot・Release stageを共用。host固定のpublisher/channel/required jobsと、独立したReleaseのauthor/immutable/tag、現中央policy commit/tree、native成功、実Git checkout、pointer/scope再照合の全部が一致した場合のみ、隔離sourceの既存metadata gateとvalidatorを子Python -I -Bで実行する。main policyのdigest単独、任意callerのpublisher/pin、候補コード、secret、固定版への暗黙fallbackは不可。edited時だけprotected baseの固有producerを参照。非成功はjob非成功、既存verify/merge権限を解除しない。固定verify/package-pathを維持。新生成callerは別途承認された固定dispatcher SHAを参照し、通常の中央release版更新とdispatcher自身の安全更新を区別する。既存main workflow/consumer切替は行わない。source受入後にpublic代表Draftで実Release実行・本文編集を検証、中央版変更時にconsumer tree不変を実証してから展開する。
+
+
+## 中央policy選択の一本化（供給更新の停止を除去）
+
+#1381は実GitHub Actionsで動的Releaseを取得し同HEAD本文編集のKEEP/追加heavy0（14秒）まで成功。独立consumer testapp #55/#56は初回供給を成功済み。現行の承認済みpolicyのcommit/treeとGitHub latestの二重選択は、別々の更新を不可避とし、切替途中に正当な旧版までHOLDする。latest指定の変更自体は、真正な公開主体やCI成功を追加証明しない。したがって承認済みpolicyを指定する実行側は、そのcommitから導いた exact release tag だけを取得・再取得する。未承認のrelease探索のみ従来のlatest観測を維持する。owner publisher ID・公開済みimmutable/non-draft/non-prerelease・release identity・exact tag commit・native成功・policy treeとGit checkout・stage後のpolicy scope再照合は全て保持。選択tag欠落・削除・変更・非成功時はHOLD、他版の探索/暗黙復帰なし。次版Releaseを事前公開しても既存選択は変化しない。通常昇格は別途承認・検証された中央policy変更の一回のみ、明示rollbackも有効な過去Releaseへの中央policy変更のみ。latestを移動するだけでは版変更/失効にならないため、失効は承認policyからの選択除去/変更または当該releaseの拒否条件で行う。既存公開主体・認証・権限・固定caller/productionは変更しない。供給機構受入前の固定dispatcher更新は一度だけ実施し、通常の供給版変更と区別する。実Release新規公開・実consumer更新は別受入。

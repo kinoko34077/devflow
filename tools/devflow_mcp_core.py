@@ -544,13 +544,26 @@ class GitHubReader:
             raise DevflowMCPError("GitHub latest release unavailable.")
         return result
 
-    def get_release_tag_commit(self, repository: str, tag: str) -> str:
-        """Resolve an exact native tag, including one annotated tag object."""
+    @staticmethod
+    def _checked_release_tag(tag: str) -> str:
         if (not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", tag)
                 or ".." in tag or tag.endswith(".") or tag.endswith(".lock")):
             raise DevflowMCPError("Invalid release tag.")
+        return urllib.parse.quote(tag, safe="")
+
+    def get_release_by_tag(self, repository: str, tag: str) -> dict[str, Any] | None:
+        """Read the exact published release selected by an admitted policy."""
+        result = self._read(self._repository_url(
+            repository, "releases/tags/" + self._checked_release_tag(tag)), allow_404=True)
+        if result is not None and (not isinstance(result, dict) or result.get("tag_name") != tag):
+            raise DevflowMCPError("GitHub selected release identity unavailable.")
+        return result
+
+    def get_release_tag_commit(self, repository: str, tag: str) -> str:
+        """Resolve an exact native tag, including one annotated tag object."""
+        quoted = self._checked_release_tag(tag)
         ref = "refs/tags/" + tag
-        result = self._read(self._repository_url(repository, "git/ref/tags/" + urllib.parse.quote(tag, safe="")))
+        result = self._read(self._repository_url(repository, "git/ref/tags/" + quoted))
         obj = result.get("object") if isinstance(result, dict) and result.get("ref") == ref else None
         if not isinstance(obj, dict) or not isinstance(obj.get("sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", obj["sha"]):
             raise DevflowMCPError("Release tag identity unavailable.")
