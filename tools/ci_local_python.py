@@ -342,10 +342,10 @@ def run_python_verify(git_repository: Path, source: Path, tree_sha: str,
                 rc = 125
             steps.append(StepResult(version, label, rc,
                                     hashlib.sha256(output).hexdigest(), count, elapsed))
-            if rc:
-                if failure_sink is not None:
-                    failure_sink(version, label, output)
-                break
+            # Each invocation has a fresh sandbox; a failed or timed-out
+            # check is not a dependency failure for the remaining checks.
+            if rc and failure_sink is not None:
+                failure_sink(version, label, output)
     if fixed_package is not None:
         package_files(fixed_package)
     host_profile_files(host_root)
