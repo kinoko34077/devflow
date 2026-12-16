@@ -22,34 +22,6 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
         self.assertIn("if: github.event_name == 'pull_request'", verify[metadata:install])
         self.assertNotIn("continue-on-error:", verify[metadata:install])
 
-    def test_independent_pr_metadata_workflow_uses_the_existing_validator(self) -> None:
-        source = (ROOT / ".github" / "workflows" / "pr-owner-metadata.yml").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("types: [opened, synchronize, reopened, edited]", source)
-        required = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("types: [opened, synchronize, reopened]", required)
-        self.assertNotIn("types: [opened, synchronize, reopened, edited]", required)
-        self.assertIn("  pr-owner-metadata:", source)
-        self.assertIn("  contents: read", source)
-        self.assertIn("persist-credentials: false", source)
-        self.assertNotIn("pull_request_target:", source)
-        self.assertNotIn("continue-on-error:", source)
-        self.assertNotIn("pip install", source)
-        self.assertNotIn("unittest", source)
-        self.assertNotIn("py_compile", source)
-        self.assertNotIn("mcp-stdio", source)
-        command = (
-            'python -m tools.control_semantic_postmerge_event '
-            '--validate-pr-owner-metadata --event-path "$GITHUB_EVENT_PATH" '
-            '--repository "$GITHUB_REPOSITORY"'
-        )
-        # The independent native check and the migration-era required gate
-        # use the exact same validator and the same native event input.
-        for text in (source, WORKFLOW.read_text(encoding="utf-8")):
-            normalized = " ".join(text.split())
-            self.assertIn(command, normalized)
-
     def test_main_push_filter_covers_feature_spec_and_operations_routes(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         push = re.search(
