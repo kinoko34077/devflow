@@ -151,6 +151,40 @@ def staged_central_policy_release(reader, channel, host_root: Path, git_run):
 
 
 @contextmanager
+def _prepared_native_commands(env, consumer, source_root, temp, actual_os):
+    """Use the existing credential-free native Git/subprocess boundary."""
+    excluded = (consumer, temp, source_root)
+    clean = _clean_environment(env, temp)
+    git = _host_executable("git.exe" if actual_os == "Windows" else "git", clean["PATH"], excluded)
+    python = Path(sys.executable).resolve(strict=True)
+    if not python.is_file() or any(_within(python, root) for root in excluded):
+        raise NativeVerifyError("Invalid native Python executable")
+    with tempfile.TemporaryDirectory(prefix="knt-reference-verify.", dir=temp) as name:
+        host = Path(name).resolve(strict=True)
+        hooks = host / "empty-hooks"
+        hooks.mkdir()
+        empty_config = host / "empty.gitconfig"
+        empty_config.write_bytes(b"")
+        git_env = dict(clean, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(empty_config),
+                       GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+        git_args = [str(git), "--no-replace-objects", "-c", "credential.helper=",
+                    "-c", "core.hooksPath=" + str(hooks), "-c", "http.followRedirects=false",
+                    "-c", "http.sslVerify=true", "-c", "core.autocrlf=false"]
+
+        def run(argv, *, environment=clean, capture=True):
+            # Keep the subprocess working directory outside the disposable host
+            # so Windows descendants cannot retain its cwd during cleanup.
+            # Explicit empty input provides EOF without inheriting caller stdin.
+            return subprocess.run(argv, cwd=temp, env=environment, input=b"",
+                                  capture_output=capture, check=True).stdout
+
+        def git_run(*args):
+            return run(git_args + list(map(str, args)), environment=git_env).decode("ascii").strip()
+
+        yield host, run, git_run, git, python, clean
+
+
+@contextmanager
 def prepared_reference_host(env: dict, *, for_seed: bool = False):
     """Share the fixed native host setup; seed mode is a read-only devflow job."""
 
@@ -182,35 +216,10 @@ def prepared_reference_host(env: dict, *, for_seed: bool = False):
     if (not consumer.is_dir() or not temp.is_dir()
             or any(_within(a, b) or _within(b, a) for a, b in pairs)):
         raise NativeVerifyError("Native consumer, source and temporary roots must be independent")
-    excluded = (consumer, temp, source_root)
-    clean = _clean_environment(env, temp)
-    git = _host_executable("git.exe" if actual_os == "Windows" else "git", clean["PATH"], excluded)
-    pwsh = _host_executable(engine, clean["PATH"], excluded)
-    python = Path(sys.executable).resolve(strict=True)
-    if not python.is_file() or any(_within(python, root) for root in excluded):
-        raise NativeVerifyError("Invalid native Python executable")
-    with tempfile.TemporaryDirectory(prefix="knt-reference-verify.", dir=temp) as name:
-        host = Path(name).resolve(strict=True)
-        hooks = host / "empty-hooks"
-        hooks.mkdir()
-        empty_config = host / "empty.gitconfig"
-        empty_config.write_bytes(b"")
-        git_env = dict(clean, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(empty_config),
-                       GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
-        git_args = [str(git), "--no-replace-objects", "-c", "credential.helper=",
-                    "-c", "core.hooksPath=" + str(hooks), "-c", "http.followRedirects=false",
-                    "-c", "http.sslVerify=true", "-c", "core.autocrlf=false"]
-
-        def run(argv, *, environment=clean, capture=True):
-            # Keep the subprocess working directory outside the disposable host
-            # so Windows descendants cannot retain its cwd during cleanup.
-            # Explicit empty input provides EOF without inheriting caller stdin.
-            return subprocess.run(argv, cwd=temp, env=environment, input=b"",
-                                  capture_output=capture, check=True).stdout
-
-        def git_run(*args):
-            return run(git_args + list(map(str, args)), environment=git_env).decode("ascii").strip()
-
+    pwsh = _host_executable(engine, env["PATH"], (consumer, temp, source_root))
+    with _prepared_native_commands(env, consumer, source_root, temp, actual_os) as (
+        host, run, git_run, git, python, clean,
+    ):
         if git_run("-C", consumer, "rev-parse", "HEAD") != sha:
             raise NativeVerifyError("Native checkout identity mismatch")
         # The fixed remote action package is already present. Reuse it.
@@ -257,6 +266,115 @@ def run_native_verify(env: dict) -> None:
             environment=child, capture=False)
 
 
+def run_native_dynamic_metadata(env: dict) -> None:
+    """Execute only the separately owner-admitted immutable Release.
+
+    The immutable dispatcher selects the publisher and channel. The central
+    policy is data, not execution authority on its own. The existing stage
+    requires the independent publisher Release, policy, native CI, exact Git
+    tree and latest-pointer/scope rechecks to agree. No candidate code, write
+    credentials or fallback to an unapproved source.
+    """
+    from tools.ci_metadata_edit_gate import _decode_object, _EVENT_LIMIT
+    from tools.devflow_mcp_core import GitHubReader
+    from tools.reference_host_policy import ReleaseChannel
+
+    source_root = Path(__file__).resolve().parents[1]
+    action = source_root / "actions/reference-verify"
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("RUNNER_OS") != "Linux"
+            or not sys.platform.startswith("linux")
+            or env.get("GITHUB_EVENT_NAME") != "pull_request"
+            or not re.fullmatch(r"[0-9a-f]{40}", env.get("KNT_VERIFY_SOURCE_SHA", ""))
+            or not re.fullmatch(r"[0-9a-f]{40}", env.get("GITHUB_SHA", ""))
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", env.get("GITHUB_REPOSITORY", ""))
+            or Path(env.get("KNT_VERIFY_ACTION_PATH", "")).resolve(strict=True) != action):
+        raise NativeVerifyError("Native immutable metadata caller context required")
+    consumer = Path(env["GITHUB_WORKSPACE"]).resolve(strict=True)
+    temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
+    if (not consumer.is_dir() or not temp.is_dir()
+            or any(_within(a, b) or _within(b, a)
+                   for a, b in ((consumer, temp), (temp, source_root), (consumer, source_root)))):
+        raise NativeVerifyError("Native metadata roots must be independent")
+    event_path = Path(env["GITHUB_EVENT_PATH"])
+    if (not event_path.is_absolute() or event_path.resolve(strict=True) != event_path
+            or not _within(event_path, temp) or not event_path.is_file()):
+        raise NativeVerifyError("Native metadata event unavailable")
+    with event_path.open("rb") as stream:
+        raw = stream.read(_EVENT_LIMIT + 1)
+    if len(raw) > _EVENT_LIMIT:
+        raise NativeVerifyError("Native metadata event unavailable")
+    event = _decode_object(raw)
+    repo = event.get("repository")
+    kind = event.get("action")
+    if (type(repo) is not dict or repo.get("private") is not False
+            or repo.get("full_name") != env["GITHUB_REPOSITORY"]
+            or kind not in ("opened", "synchronize", "reopened", "edited")):
+        raise NativeVerifyError("Public native metadata event required")
+    base_root = consumer / "trusted-base"
+    if kind == "edited":
+        pr = event.get("pull_request")
+        base = pr.get("base") if isinstance(pr, dict) else None
+        if (not isinstance(base, dict) or not repo.get("default_branch")
+                or base.get("ref") != repo["default_branch"]
+                or not base_root.is_dir() or base_root.resolve(strict=True) != base_root):
+            raise NativeVerifyError("Protected base declaration unavailable")
+    # Publisher authority: explicit owner approval on 2026-12-16, #1121.
+    # No caller input can select another publisher, channel or guarantee.
+    channel = ReleaseChannel(
+        repository="kinoko34077/devflow", repository_id=1385584542,
+        channel="native-verify-v1", publisher_id=79015263, branch="main",
+        workflow_id=366716152, workflow_path=".github/workflows/project-sync-tests.yml",
+        required_jobs=("verify", "mcp-stdio-python311"),
+    )
+    with _prepared_native_commands(env, consumer, source_root, temp, "Linux") as (
+        host, run, git_run, _git, python, clean,
+    ):
+        # All network reads here use the existing public reader. Child inputs
+        # contain only the host event fields, never tokens or caller PYTHONPATH.
+        with staged_central_policy_release(GitHubReader(), channel, host, git_run) as (source, receipt):
+            if (receipt.get("status") != "RELEASE_SOURCE_STAGED"
+                    or receipt.get("checkout_identity_verified") is not True
+                    or receipt.get("publisher_id") != channel.publisher_id
+                    or receipt.get("channel") != channel.channel
+                    or receipt.get("repository") != channel.repository
+                    or receipt.get("repository_id") != channel.repository_id
+                    or not re.fullmatch(r"[0-9a-f]{40}", receipt.get("commit", ""))
+                    or not re.fullmatch(r"[0-9a-f]{40}", receipt.get("tree_sha", ""))
+                    or not re.fullmatch(r"[0-9a-f]{64}", receipt.get("approved_policy_digest", ""))):
+                raise NativeVerifyError("Admitted metadata release unavailable")
+            scripts = [source / "tools/control_semantic_postmerge_event.py"]
+            if kind == "edited":
+                scripts.append(source / "tools/ci_metadata_edit_gate.py")
+            if any(not f.is_file() or f.resolve(strict=True) != f for f in scripts):
+                raise NativeVerifyError("Admitted metadata entry unavailable")
+            print(f"Central metadata release={receipt['release_id']} source={receipt['commit']} "
+                  f"tree={receipt['tree_sha']} policy={receipt['approved_policy_digest']}", flush=True)
+            child = dict(clean, GITHUB_EVENT_NAME="pull_request", GITHUB_EVENT_PATH=str(event_path))
+            py = [str(python), "-I", "-B"]
+            if kind == "edited":
+                run(py + [str(scripts[1]), "--base-root", str(base_root)],
+                    environment=child, capture=False)
+            # Load the exact staged validator, never a consumer import path.
+            run(py + ["-c", "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
+                      "runpy.run_module('tools.control_semantic_postmerge_event',run_name='__main__')",
+                      str(source), "--validate-pr-owner-metadata", "--event-path",
+                      str(event_path), "--repository", env["GITHUB_REPOSITORY"]],
+                environment=child, capture=False)
+
+
+def dynamic_metadata_main() -> int:
+    # Direct Python -I entry: import only the immutable dispatcher package.
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        run_native_dynamic_metadata(dict(os.environ))
+    except (NativeVerifyError, OSError, ValueError, KeyError, TypeError,
+            subprocess.SubprocessError):
+        print("Trusted dynamic metadata verification failed", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main() -> int:
     try:
         run_native_verify(dict(os.environ))
@@ -267,4 +385,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(dynamic_metadata_main() if sys.argv[1:] == ["--dynamic-metadata"]
+                     else main() if not sys.argv[1:] else 2)

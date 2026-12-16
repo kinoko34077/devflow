@@ -127,6 +127,7 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
             "actions/reference-verify/reference-host-policy.sha256",
             "templates/bootstrap/verify.yml",
             "templates/bootstrap/pr-owner-metadata.yml",
+            "templates/bootstrap/pr-owner-metadata-dynamic.yml",
             ".devflow/native-ci-producer.json",
         ):
             with self.subTest(reference_path=reference_path):

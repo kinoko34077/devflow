@@ -1,0 +1,32 @@
+name: PR owner metadata
+
+# Immutable dispatcher; only owner-admitted release + policy may execute.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-owner-metadata:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restrict edit admission to the default base lane
+        if: github.event.action == 'edited'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch }}
+        run: test -n "$DEFAULT_REF" && test "$BASE_REF" = "$DEFAULT_REF"
+      - name: Checkout protected base producer declaration
+        if: github.event.action == 'edited'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted-base
+          persist-credentials: false
+      - name: Execute owner-admitted central metadata release
+        uses: kinoko34077/devflow/actions/reference-verify@APPROVED_NATIVE_SOURCE@
+        with:
+          mode: dynamic-metadata

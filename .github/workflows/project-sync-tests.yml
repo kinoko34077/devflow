@@ -31,6 +31,7 @@ on:
       - 'actions/reference-verify/**'
       - 'templates/bootstrap/verify.yml'
       - 'templates/bootstrap/pr-owner-metadata.yml'
+      - 'templates/bootstrap/pr-owner-metadata-dynamic.yml'
 
 permissions:
   contents: read

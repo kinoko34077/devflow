@@ -254,10 +254,26 @@ class ReferenceVerifyCallerTests(unittest.TestCase):
     def test_legacy_package_path_mode_preserves_default_verify(self):
         action = (ACTION / "action.yml").read_text()
         self.assertIn("default: verify", action)
-        self.assertIn("if: inputs.mode != 'verify'", action)
-        self.assertEqual(action.count("if: inputs.mode == 'verify'"), 2)
+        self.assertIn("if: inputs.mode != 'verify' && inputs.mode != 'dynamic-metadata'", action)
+        self.assertIn("if: inputs.mode == 'verify' || inputs.mode == 'dynamic-metadata'", action)
+        self.assertIn("if: inputs.mode == 'dynamic-metadata'", action)
+        self.assertIn("--dynamic-metadata", action)
         self.assertIn("steps.package-path.outputs.pythonpath", action)
         self.assertIn("package-path.ps1", action)
+
+    def test_dynamic_metadata_caller_keeps_one_job_and_immutable_dispatcher(self):
+        sha = "a" * 40
+        source = render_reference_metadata_caller(sha, dynamic=True).decode()
+        self.assertIn("uses: kinoko34077/devflow/actions/reference-verify@" + sha, source)
+        self.assertIn("mode: dynamic-metadata", source)
+        self.assertIn("types: [opened, synchronize, reopened, edited]", source)
+        self.assertIn("\npermissions:\n  contents: read\n\njobs:\n  pr-owner-metadata:", source)
+        self.assertEqual(source.count("if: github.event.action == 'edited'"), 2)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", source)
+        self.assertIn("persist-credentials: false", source)
+        self.assertNotIn("continue-on-error", source)
+        self.assertNotIn("pull_request_target", source)
+        self.assertNotIn("mode: package-path", source)
 
     def test_package_path_native_powershell_contract(self):
         pwsh = shutil.which("pwsh")
