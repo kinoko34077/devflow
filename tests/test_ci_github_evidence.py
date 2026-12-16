@@ -1152,10 +1152,10 @@ class MetadataEditAdmissionTests(unittest.TestCase):
             "changes": {"body": {"from": "previous body"}},
         }
 
-    def admit(self):
+    def admit(self, event_checkout=MERGE):
         from tools.ci_metadata_edit_gate import assess_metadata_edit_admission
         return assess_metadata_edit_admission(
-            self.reader, REPO, self.event, MERGE, self.producer,
+            self.reader, REPO, self.event, event_checkout, self.producer,
             now=datetime.now(timezone.utc))
 
     def test_body_and_title_edits_keep_only_the_existing_native_check(self):
@@ -1168,6 +1168,17 @@ class MetadataEditAdmissionTests(unittest.TestCase):
                 self.assertFalse(r["can_skip_verification"])
                 self.assertFalse(r["can_authorize_merge"])
                 self.assertTrue(r["requires_native_verify"])
+
+    def test_regenerated_synthetic_sha_is_checked_by_tree_and_parents(self):
+        r = self.admit(self.other_sha)
+        self.assertEqual(r["action"], "KEEP_NATIVE_CHECK")
+        self.assertEqual(r["target_sha"], MERGE)
+        self.assertEqual(r["event_checkout_sha"], self.other_sha)
+        self.other_commit["tree"]["sha"] = "7" * 40
+        self.assertEqual(self.admit(self.other_sha)["action"], "REQUIRE_NATIVE_RECHECK")
+        self.other_commit["tree"]["sha"] = TREE
+        self.other_commit["parents"][0]["sha"] = "6" * 40
+        self.assertEqual(self.admit(self.other_sha)["action"], "REQUIRE_NATIVE_RECHECK")
 
     def test_retarget_requires_normal_native_verification(self):
         self.event["changes"] = {"base": {"ref": {"from": "other"}}}
