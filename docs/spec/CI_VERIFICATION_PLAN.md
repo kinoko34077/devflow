@@ -103,3 +103,5 @@ GitHub native step名に記録したcheckout SHAは、レビュー済みrecipe�
 `assess_metadata_edit_admission` は一般CI省略ではなく、本文/titleだけを編集した現行PRで、既存native verify保証の対象が変わっていないことを確認する限定consumer候補。保護ownerの選択済みrecipeとnative eventから、同一repo・base/head/ref・実合成候補・最新run/step/recipe・現行owner metadataを既存取得器で照合する。確認後にlive候補/metadataと最新runを再読する。非原子的観測であり、既存native verifyと独立metadata checkの必須性は保持する。
 
 KEEP_NATIVE_CHECKは既存code checkを保持できる候補であって、code checkの生成・新実行の等価性・merge/skip権限ではない。未完runはWAIT_NATIVE（軽量再観測）、候補変更・失敗・欠落はREQUIRE_NATIVE_RECHECK（通常のopened/synchronize/reopenedによる現候補CI）、不明/矛盾はHOLD、metadata不正はINVALID_METADATA。いずれも成功にしない。変更対象外のbase/fork/recipe、真正な実行receipt、全入力・環境/依存の新実行等価性は別保証。現段階はsource/testのみ、Workflow・保護・権限変更なし。次段階で保護base側からの実呼出と、旧edited停止時の実正負・復旧を代表Draftで確認する。
+
+<!-- #1121 nonproduction canary: representative source change; do not merge. -->
