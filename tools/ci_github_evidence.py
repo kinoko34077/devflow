@@ -658,6 +658,194 @@ def read_retained_artifact_candidate(
     }
 
 
+@dataclass(frozen=True)
+class NativeCandidateProducer:
+    """Reviewed native recipe selected by the trusted policy owner.
+
+    This identifies only the historical candidate-check observation, not
+    the full execution environment or an authenticated execution receipt.
+    """
+    repository_id: int
+    branch: str
+    workflow_id: int
+    workflow_path: str
+    workflow_blob_sha: str
+    checkout_prefix: str
+    required_jobs: tuple[tuple[str, tuple[str, ...]], ...]
+
+    def valid(self) -> bool:
+        if (not _id(self.repository_id) or not _id(self.workflow_id)
+                or not _sha(self.workflow_blob_sha)
+                or not all(_text(v) for v in (
+                    self.branch, self.workflow_path, self.checkout_prefix))
+                or type(self.required_jobs) is not tuple or not self.required_jobs):
+            return False
+        names = set()
+        for entry in self.required_jobs:
+            if type(entry) is not tuple or len(entry) != 2:
+                return False
+            name, steps = entry
+            if (not _text(name) or name in names or type(steps) is not tuple
+                    or not steps or not all(_text(step) for step in steps)
+                    or len(set(steps)) != len(steps)
+                    or any(step.startswith(self.checkout_prefix) for step in steps)):
+                return False
+            names.add(name)
+        return True
+
+
+def read_native_candidate_evidence(
+    reader: GitHubReader, repository: str, pr_number: int,
+    producer: NativeCandidateProducer, *, now: datetime,
+) -> dict:
+    """Observe the latest native code-check run for a live same-repo PR.
+
+    A reviewed recipe must explicitly bind its native checkout marker to the
+    actual checkout and execute the named checks after it. We do not infer a
+    tested tree from the PR head or a green check. This narrower observation
+    does not authenticate a general execution receipt, measure dependencies
+    or environment, establish freshness policy, or authorize skipping CI.
+    """
+    def unknown(reason: str) -> dict:
+        return {
+            "status": "UNKNOWN", "reason": reason, "tested_tree": None,
+            "historical_candidate_decision": {
+                "action": "HOLD", "reason": reason, "evidence_refs": ()},
+            "code_equivalence": _read_failure("EXECUTION_IDENTITY_UNPROVEN"),
+            "can_skip_verification": False, "requires_source_revalidation": True,
+        }
+
+    if (type(producer) is not NativeCandidateProducer or not producer.valid()
+            or not _id(pr_number) or not isinstance(now, datetime)
+            or now.utcoffset() is None):
+        return unknown("NATIVE_CANDIDATE_REQUIREMENT_INVALID")
+    repository = normalize_repository(repository)
+    pr = read_pr_verification(reader, repository, pr_number, include_source_identity=True)
+    candidate = _object(pr.get("candidate"))
+    source = _object(pr.get("source_identity"))
+    if (pr.get("status") != "OBSERVED" or candidate.get("status") != "OBSERVED"
+            or candidate.get("kind") != "SYNTHETIC_MERGE"
+            or not _text(source.get("head_ref")) or source.get("base_ref") != producer.branch
+            or any(not _id(source.get(key)) or source[key] != producer.repository_id
+                   for key in ("head_repository_id", "base_repository_id"))):
+        return unknown("NATIVE_CANDIDATE_TARGET_UNPROVEN")
+    try:
+        packet = reader.get_fixed_pr_workflow_runs(
+            repository, producer.workflow_id, pr["head_sha"], source["head_ref"])
+    except DevflowMCPError:
+        return unknown("NATIVE_CANDIDATE_RUNS_UNAVAILABLE")
+    rows = packet.get("workflow_runs")
+    count = packet.get("total_count")
+    if type(count) is not int or not isinstance(rows, list) or count != len(rows):
+        return unknown("NATIVE_CANDIDATE_RUNS_INCOMPLETE")
+    if not rows:
+        return unknown("NATIVE_CANDIDATE_RUN_MISSING")
+    numbered = {}
+    for raw in rows:
+        raw = _object(raw)
+        run_id, sequence = raw.get("id"), raw.get("run_number")
+        identity = _run_identity(raw, repository, run_id)
+        if (identity is None or not _id(sequence) or sequence in numbered
+                or (identity["event"], identity["repository_id"],
+                    identity["head_repository_id"], identity["head_sha"],
+                    identity["head_branch"], identity["workflow_id"], identity["path"]) != (
+                    "pull_request", producer.repository_id, producer.repository_id,
+                    pr["head_sha"], source["head_ref"], producer.workflow_id,
+                    producer.workflow_path)):
+            return unknown("NATIVE_CANDIDATE_RUN_IDENTITY_MISMATCH")
+        numbered[sequence] = (raw, identity)
+    # Do not select an older success when the latest run failed or is active.
+    raw, identity = numbered[max(numbered)]
+    if _outcome(identity) != "success":
+        return unknown("NATIVE_CANDIDATE_LATEST_RUN_NOT_SUCCESSFUL")
+    native = _read_run_jobs(
+        reader, repository, identity["id"], raw, identity, include_steps=True)
+    if native.get("status") != "OBSERVED" or native.get("job_coverage") != "COMPLETE_PAGE":
+        return unknown("NATIVE_CANDIDATE_JOBS_UNPROVEN")
+
+    # GitHub sometimes returns [] for PR association even before merge.
+    # In that case require exact live base/head parents and same repo/ref.
+    # Nonempty contradictory or malformed associations never use this fallback.
+    associations = native.get("pull_requests")
+    if associations != []:
+        links = [x for x in associations if isinstance(x, dict)
+                 and x.get("number") == pr_number] if isinstance(associations, list) else []
+        if len(links) != 1:
+            return unknown("NATIVE_CANDIDATE_PR_ASSOCIATION_UNPROVEN")
+        linked_head, linked_base = _object(links[0].get("head")), _object(links[0].get("base"))
+        if (linked_head.get("sha") != pr["head_sha"]
+                or linked_base.get("sha") != pr["base_sha"]
+                or linked_base.get("ref") != producer.branch
+                or any(not _id(_object(x.get("repo")).get("id"))
+                       or _object(x.get("repo")).get("id") != producer.repository_id
+                       for x in (linked_head, linked_base))):
+            return unknown("NATIVE_CANDIDATE_PR_ASSOCIATION_MISMATCH")
+
+    checkouts = set()
+    job_refs = []
+    for name, required_steps in producer.required_jobs:
+        jobs = [job for job in native["jobs"] if job["name"] == name]
+        if len(jobs) != 1 or _outcome(jobs[0]) != "success":
+            return unknown("NATIVE_CANDIDATE_REQUIRED_JOB_UNPROVEN")
+        job = jobs[0]
+        if not isinstance(job.get("steps"), list):
+            return unknown("NATIVE_CANDIDATE_REQUIRED_STEPS_UNPROVEN")
+        steps = [_object(step) for step in job["steps"]]
+        markers = [step for step in steps if isinstance(step.get("name"), str)
+                   and step["name"].startswith(producer.checkout_prefix)]
+        if len(markers) != 1 or _outcome(markers[0]) != "success" or not _id(markers[0].get("number")):
+            return unknown("NATIVE_CANDIDATE_CHECKOUT_UNPROVEN")
+        marker = markers[0]
+        checkout = marker["name"][len(producer.checkout_prefix):]
+        if not _sha(checkout):
+            return unknown("NATIVE_CANDIDATE_CHECKOUT_UNPROVEN")
+        for required_step in required_steps:
+            checks = [step for step in steps if step.get("name") == required_step]
+            if (len(checks) != 1 or _outcome(checks[0]) != "success"
+                    or not _id(checks[0].get("number"))
+                    or checks[0]["number"] <= marker["number"]):
+                return unknown("NATIVE_CANDIDATE_REQUIRED_STEPS_UNPROVEN")
+        checkouts.add(checkout)
+        job_refs.append(job["source_ref"])
+    if len(checkouts) != 1:
+        return unknown("NATIVE_CANDIDATE_CHECKOUT_MISMATCH")
+    checkout_sha = next(iter(checkouts))
+    try:
+        if checkout_sha == candidate["sha"]:
+            tree = candidate["tree_sha"]
+        else:
+            commit = reader.get_git_commit(repository, checkout_sha)
+            parents = commit.get("parents")
+            tree = _object(commit.get("tree")).get("sha")
+            if (commit.get("sha") != checkout_sha or not _sha(tree)
+                    or not isinstance(parents, list)
+                    or [_object(p).get("sha") for p in parents] != [pr["base_sha"], pr["head_sha"]]):
+                return unknown("NATIVE_CANDIDATE_CHECKOUT_UNPROVEN")
+        workflow = reader.get_file(repository, producer.workflow_path, ref=checkout_sha)
+    except DevflowMCPError:
+        return unknown("NATIVE_CANDIDATE_CHECKOUT_OR_RECIPE_UNAVAILABLE")
+    if not workflow or not _sha(workflow.get("sha")):
+        return unknown("NATIVE_CANDIDATE_RECIPE_UNPROVEN")
+
+    guarantee = "historical-native-candidate-checks:" + str(producer.workflow_id)
+    required = Requirement(repository, guarantee, {
+        "tree_sha": candidate["tree_sha"], "workflow_blob_sha": producer.workflow_blob_sha})
+    observed = Requirement(repository, guarantee, {
+        "tree_sha": tree, "workflow_blob_sha": workflow["sha"]})
+    decision = assess_verification(required, (
+        Observation(observed, "success", native["source_ref"], None),
+    ), now=now)
+    return {
+        "status": "OBSERVED", "target_sha": candidate["sha"],
+        "target_tree": candidate["tree_sha"], "checkout_sha": checkout_sha,
+        "checkout_tree": tree, "tested_tree": None,
+        "run_source_ref": native["source_ref"], "job_source_refs": tuple(job_refs),
+        "historical_candidate_decision": asdict(decision),
+        "code_equivalence": _read_failure("EXECUTION_IDENTITY_UNPROVEN"),
+        "can_skip_verification": False, "requires_source_revalidation": True,
+    }
+
+
 def read_native_ci_observation(
     reader: GitHubReader, repository: str, *,
     pr_number: int | None = None, run_id: int | None = None,
