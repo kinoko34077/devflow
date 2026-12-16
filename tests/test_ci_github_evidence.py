@@ -1152,11 +1152,11 @@ class MetadataEditAdmissionTests(unittest.TestCase):
             "changes": {"body": {"from": "previous body"}},
         }
 
-    def admit(self, event_checkout=MERGE):
+    def admit(self, event_checkout=MERGE, *, wait_for_running=False):
         from tools.ci_metadata_edit_gate import assess_metadata_edit_admission
         return assess_metadata_edit_admission(
             self.reader, REPO, self.event, event_checkout, self.producer,
-            now=datetime.now(timezone.utc))
+            now=datetime.now(timezone.utc), wait_for_running=wait_for_running)
 
     def test_body_and_title_edits_keep_only_the_existing_native_check(self):
         for changes in ({"body": {"from": ""}}, {"title": {"from": "old"}},
@@ -1201,6 +1201,57 @@ class MetadataEditAdmissionTests(unittest.TestCase):
     def test_pending_run_is_not_success_and_not_a_new_run_request(self):
         self.f.run.update(status="in_progress", conclusion=None)
         self.assertEqual(self.admit()["action"], "WAIT_NATIVE")
+
+    def test_normal_edit_does_not_poll(self):
+        with patch("tools.ci_metadata_edit_gate.time.sleep") as sleep:
+            self.assertEqual(self.admit(wait_for_running=True)["action"], "KEEP_NATIVE_CHECK")
+        sleep.assert_not_called()
+
+    def test_wait_completes_then_rechecks_full_native_evidence(self):
+        self.f.run.update(status="in_progress", conclusion=None)
+        def complete(_seconds):
+            self.f.run.update(status="completed", conclusion="success")
+        with patch("tools.ci_metadata_edit_gate.time.sleep", side_effect=complete) as sleep:
+            r = self.admit(wait_for_running=True)
+        self.assertEqual(r["action"], "KEEP_NATIVE_CHECK")
+        sleep.assert_called_once_with(10)
+        self.assertGreaterEqual(self.f.calls.count(f"/repos/{REPO}/pulls/7"), 3)
+        self.assertFalse(r["can_skip_verification"])
+
+    def test_wait_never_accepts_changed_metadata_or_failed_run(self):
+        self.f.run.update(status="in_progress", conclusion=None)
+        def change(_seconds):
+            self.f.run.update(status="completed", conclusion="success")
+            self.f.pr["body"] = "- Owning-Issue: #1122"
+        with patch("tools.ci_metadata_edit_gate.time.sleep", side_effect=change):
+            self.assertEqual(self.admit(wait_for_running=True)["reason"],
+                             "EDIT_METADATA_CHANGED_DURING_READ")
+        self.f.pr["body"] = self.event["pull_request"]["body"]
+        self.f.run.update(status="in_progress", conclusion=None)
+        def fail(_seconds):
+            self.f.run.update(status="completed", conclusion="failure")
+        with patch("tools.ci_metadata_edit_gate.time.sleep", side_effect=fail):
+            self.assertEqual(self.admit(wait_for_running=True)["action"], "REQUIRE_NATIVE_RECHECK")
+
+    def test_wait_is_bounded_and_does_not_repeat_inventory(self):
+        self.f.run.update(status="in_progress", conclusion=None)
+        with patch("tools.ci_metadata_edit_gate.time.sleep") as sleep:
+            r = self.admit(wait_for_running=True)
+        self.assertEqual(r["action"], "WAIT_NATIVE")
+        self.assertEqual(r["reason"], "EDIT_WAIT_NATIVE_LIMIT_REACHED")
+        self.assertEqual(sleep.call_count, 6)
+        self.assertEqual(self.f.calls.count(f"/repos/{REPO}/actions/runs/42"), 6)
+        self.assertEqual(self.f.calls.count(f"/repos/{REPO}/actions/workflows/13/runs"), 1)
+
+    def test_wait_run_identity_or_read_failure_is_held(self):
+        self.f.run.update(status="in_progress", conclusion=None)
+        def change_attempt(_seconds):
+            self.f.run["run_attempt"] += 1
+        with patch("tools.ci_metadata_edit_gate.time.sleep", side_effect=change_attempt):
+            self.assertEqual(self.admit(wait_for_running=True)["reason"], "EDIT_WAIT_RUN_CHANGED")
+        self.f.failed.add(f"/repos/{REPO}/actions/runs/42")
+        with patch("tools.ci_metadata_edit_gate.time.sleep"):
+            self.assertEqual(self.admit(wait_for_running=True)["reason"], "EDIT_WAIT_RUN_UNAVAILABLE")
 
     def test_failed_run_requires_normal_native_verification(self):
         self.f.run.update(status="completed", conclusion="failure")

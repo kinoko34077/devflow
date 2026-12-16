@@ -7,16 +7,18 @@ required. No write API, new runner, or generic execution-receipt claim.
 from __future__ import annotations
 
 from datetime import datetime
+import time
 
 from tools.ci_github_evidence import (
     NativeCandidateProducer, _digest, _id, _latest_native_candidate_run,
-    _object, _sha, _text, read_native_candidate_evidence, read_pr_verification,
+    _object, _outcome, _run_identity, _sha, _text,
+    read_native_candidate_evidence, read_pr_verification,
 )
 from tools.control_semantic_postmerge_event import validate_pr_owner_metadata_event
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader, normalize_repository
 
 
-def assess_metadata_edit_admission(
+def _assess_metadata_edit_admission_once(
     reader: GitHubReader, repository: str, event: dict, event_checkout_sha: str,
     producer: NativeCandidateProducer, *, now: datetime,
 ) -> dict:
@@ -76,7 +78,7 @@ def assess_metadata_edit_admission(
     if evidence.get("status") != "OBSERVED":
         reason = evidence.get("reason", "EDIT_EVIDENCE_UNKNOWN")
         if evidence.get("native_run_outcome") in ("queued", "in_progress"):
-            return result("WAIT_NATIVE", reason)
+            return result("WAIT_NATIVE", reason, native_run=evidence.get("native_run"))
         if reason in ("NATIVE_CANDIDATE_RUN_MISSING", "NATIVE_CANDIDATE_LATEST_RUN_NOT_SUCCESSFUL",
                       "NATIVE_CANDIDATE_TARGET_UNPROVEN", "NATIVE_CANDIDATE_CHECKOUT_UNPROVEN",
                       "NATIVE_CANDIDATE_PR_ASSOCIATION_MISMATCH"):
@@ -136,3 +138,46 @@ def assess_metadata_edit_admission(
         target_tree=evidence["target_tree"],
         run_source_ref=evidence["run_source_ref"],
     )
+
+
+# Poll only the already identified native run, not the entire PR inventory.
+# Six reads at ten-second intervals bound additional traffic and waiting.
+_NATIVE_WAIT_POLLS = 6
+_NATIVE_WAIT_INTERVAL_SECONDS = 10
+
+
+def assess_metadata_edit_admission(
+    reader: GitHubReader, repository: str, event: dict, event_checkout_sha: str,
+    producer: NativeCandidateProducer, *, now: datetime,
+    wait_for_running: bool = True,
+) -> dict:
+    """Existing metadata-gate entry; bounded recovery for a running native CI.
+
+    A poll is never evidence of candidate equivalence. Once the observed run
+    completes, repeat the complete admission including latest-run, candidate,
+    recipe and live metadata checks. Never start or rerun a workflow here.
+    """
+    first = _assess_metadata_edit_admission_once(
+        reader, repository, event, event_checkout_sha, producer, now=now)
+    if not wait_for_running or first["action"] != "WAIT_NATIVE":
+        return first
+    original = _object(first.get("native_run"))
+    run_id = original.get("id")
+    if not _id(run_id):
+        return first | {"action": "HOLD", "reason": "EDIT_WAIT_RUN_ID_UNPROVEN"}
+    stable = {k: v for k, v in original.items() if k not in ("status", "conclusion")}
+    for _ in range(_NATIVE_WAIT_POLLS):
+        time.sleep(_NATIVE_WAIT_INTERVAL_SECONDS)
+        try:
+            raw = reader.get_action_run(repository, run_id)
+        except DevflowMCPError:
+            return first | {"action": "HOLD", "reason": "EDIT_WAIT_RUN_UNAVAILABLE"}
+        observed = _run_identity(raw, repository, run_id)
+        if observed is None or {
+            k: v for k, v in observed.items() if k not in ("status", "conclusion")
+        } != stable:
+            return first | {"action": "HOLD", "reason": "EDIT_WAIT_RUN_CHANGED"}
+        if _outcome(observed) not in ("queued", "in_progress"):
+            return _assess_metadata_edit_admission_once(
+                reader, repository, event, event_checkout_sha, producer, now=now)
+    return first | {"reason": "EDIT_WAIT_NATIVE_LIMIT_REACHED"}

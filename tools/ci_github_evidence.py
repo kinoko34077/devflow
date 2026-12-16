@@ -771,6 +771,7 @@ def read_native_candidate_evidence(
     if _outcome(identity) != "success":
         return unknown("NATIVE_CANDIDATE_LATEST_RUN_NOT_SUCCESSFUL") | {
             "native_run_outcome": _outcome(identity),
+            "native_run": identity,
         }
     native = _read_run_jobs(
         reader, repository, identity["id"], raw, identity, include_steps=True)
