@@ -10,12 +10,12 @@ import unittest
 from unittest.mock import patch
 
 from tools.ci_metadata_edit_gate import native_metadata_edit_entry
-from tests.test_ci_github_evidence import MetadataEditAdmissionTests, REPO, MERGE
+from tests import test_ci_github_evidence as evidence
 
 
 class NativeMetadataEntryTests(unittest.TestCase):
     def setUp(self):
-        self.fixture = MetadataEditAdmissionTests()
+        self.fixture = evidence.MetadataEditAdmissionTests()
         self.fixture.setUp()
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -32,7 +32,7 @@ class NativeMetadataEntryTests(unittest.TestCase):
         self.event = copy.deepcopy(self.fixture.event)
         self.event_path = self.root.parent / "event.json"
         self.env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
-                    "GITHUB_REPOSITORY": REPO, "GITHUB_SHA": MERGE,
+                    "GITHUB_REPOSITORY": evidence.REPO, "GITHUB_SHA": evidence.MERGE,
                     "GITHUB_EVENT_PATH": str(self.event_path)}
         self.commit_descriptor()
 

@@ -19,7 +19,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.reference_host_policy import resolve_fixed_reference
-from tools.devflow_mcp_core import GitHubReader
+from tools.devflow_mcp_core import DevflowMCPError, GitHubReader
 
 
 class ReferenceHostStageError(RuntimeError):
@@ -142,14 +142,10 @@ def render_reference_verify_caller(source_sha: str) -> bytes:
     ).encode("ascii")
 
 
-def render_admitted_reference_verify_caller(
+def _admitted_native_source(
     reader: GitHubReader, approved_policy: bytes, approved_digest: str,
-) -> bytes:
-    """Select the single approved native caller using existing fixed evidence.
-
-    This is for protected host composition, never consumer/request input.
-    The host owner separately admits the policy bytes and digest.
-    """
+) -> str:
+    """Select the exact approved native source for protected host composition."""
     decision = resolve_fixed_reference(
         reader, approved_policy, approved_digest,
         repository="kinoko34077/devflow", channel="native-verify-v1",
@@ -161,7 +157,56 @@ def render_admitted_reference_verify_caller(
             or decision.get("channel") != "native-verify-v1"
             or decision.get("policy_revision") != approved_digest):
         raise ReferenceHostStageError("Native Verify source is not admitted")
-    return render_reference_verify_caller(decision.get("commit"))
+    commit = decision.get("commit")
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ReferenceHostStageError("Native Verify source is not immutable")
+    return commit
+
+
+def render_admitted_reference_verify_caller(
+    reader: GitHubReader, approved_policy: bytes, approved_digest: str,
+) -> bytes:
+    """Select the single approved native caller using existing fixed evidence."""
+    return render_reference_verify_caller(
+        _admitted_native_source(reader, approved_policy, approved_digest))
+
+
+def render_reference_metadata_caller(source_sha: str) -> bytes:
+    """Render a thin fixed-source caller for representative acceptance.
+
+    The host owner selects the admitted source. A consumer needs only its
+    reviewed producer descriptor and its own native Verify recipe. This
+    fixed form is not the final dynamic channel and grants no CI authority.
+    """
+    if not isinstance(source_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+        raise ReferenceHostStageError("Immutable metadata source SHA required")
+    template = (Path(__file__).resolve().parents[1]
+                / "templates/bootstrap/pr-owner-metadata.yml").read_bytes()
+    token = b"@APPROVED_NATIVE_SOURCE@"
+    if template.count(token) != 1:
+        raise ReferenceHostStageError("Metadata caller template contract changed")
+    return template.replace(token, b"@" + source_sha.encode("ascii"))
+
+
+def render_admitted_reference_metadata_caller(
+    reader: GitHubReader, approved_policy: bytes, approved_digest: str,
+) -> bytes:
+    """Reuse the existing fixed resolver, not consumer-selected code.
+
+    The tracked producer declaration first appeared with the shared native
+    entry. Older approved packages without it are not compatible callers.
+    """
+    source = _admitted_native_source(reader, approved_policy, approved_digest)
+    try:
+        descriptor = reader.get_file("kinoko34077/devflow",
+                                     ".devflow/native-ci-producer.json", ref=source)
+    except DevflowMCPError as exc:
+        raise ReferenceHostStageError("Native metadata capability unavailable") from exc
+    if (not isinstance(descriptor, dict)
+            or not isinstance(descriptor.get("sha"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", descriptor["sha"])):
+        raise ReferenceHostStageError("Native metadata capability unavailable")
+    return render_reference_metadata_caller(source)
 
 
 def main(argv: list[str] | None = None) -> int:
