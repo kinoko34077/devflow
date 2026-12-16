@@ -103,3 +103,10 @@ GitHub native step名に記録したcheckout SHAは、レビュー済みrecipe�
 `assess_metadata_edit_admission` は一般CI省略ではなく、本文/titleだけを編集した現行PRで、既存native verify保証の対象が変わっていないことを確認する限定consumer候補。保護ownerの選択済みrecipeとnative eventから、同一repo・base/head/ref・実合成候補・最新run/step/recipe・現行owner metadataを既存取得器で照合する。確認後にlive候補/metadataと最新runを再読する。非原子的観測であり、既存native verifyと独立metadata checkの必須性は保持する。
 
 KEEP_NATIVE_CHECKは既存code checkを保持できる候補であって、code checkの生成・新実行の等価性・merge/skip権限ではない。未完runはWAIT_NATIVE（軽量再観測）、候補変更・失敗・欠落はREQUIRE_NATIVE_RECHECK（通常のopened/synchronize/reopenedによる現候補CI）、不明/矛盾はHOLD、metadata不正はINVALID_METADATA。いずれも成功にしない。変更対象外のbase/fork/recipe、真正な実行receipt、全入力・環境/依存の新実行等価性は別保証。現段階はsource/testのみ、Workflow・保護・権限変更なし。次段階で保護base側からの実呼出と、旧edited停止時の実正負・復旧を代表Draftで確認する。
+
+
+## devflow 本番接続候補・旧edited退役
+
+#1368の非本番実証で通常本文編集とWAIT→軽量再判定、所有Issue不正拒否/修正復帰、base retarget拒否/後続編集での旧候補拒否、reopenedによる通常CI復旧を確認した。本文編集/retarget 5回の追加heavy runは0。通常KEEPは12/13 runner-job秒、旧heavy初回は102 runner-job秒（別実行時点、同一条件速度比ではない）。本番は既存main必須verifyとpr-owner-metadata（App15368）・main push・既存recipeを保持し、旧heavyのeditedのみ退役候補とする。独立metadataのeditedでは、承認済みmainのevent base SHAをcheckoutし、base側の共通判定器とworkflow blobを利用する。公開repoのGETのみ、追加token/権限なし。candidate validatorは従来通り後段で実行する。非main/fork/未受入recipeは成功扱いしない。既存通常CI経路で回復し、WAITは実run完了後に軽量jobのみ再実行する。base変更は承認対象が変わるため保守的に回復を要求する。実際のretargetではtree同一だったため異なるtreeのnative実負例ではない。
+
+GitHubのsynthetic SHA再生成は、現行base/headの実親とtreeが一致することを既存Git原典で証明できればSHA差だけで再実行を要求しない。現行候補/metadata/最新native run再読と必須checkは維持。実証結果は#1121、#1368。本PRの正式Review/CI/統合後検証までは本番受入としない。自動回復の無人実行、全repo展開、一般実行receipt・環境/依存等価性は別。

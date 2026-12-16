@@ -85,11 +85,25 @@ def assess_metadata_edit_admission(
     decision = _object(evidence.get("historical_candidate_decision"))
     if decision.get("action") != "REUSE_CANDIDATE":
         return result("REQUIRE_NATIVE_RECHECK", decision.get("reason", "EDIT_EVIDENCE_NOT_EQUIVALENT"))
-    if (evidence.get("target_sha") != event_checkout_sha
-            or evidence.get("pr_head_sha") != head["sha"]
+    if (evidence.get("pr_head_sha") != head["sha"]
             or evidence.get("pr_base_sha") != base["sha"]
-            or evidence.get("pr_head_ref") != head["ref"]):
+            or evidence.get("pr_head_ref") != head["ref"]
+            or not _sha(evidence.get("target_tree"))):
         return result("REQUIRE_NATIVE_RECHECK", "EDIT_CANDIDATE_CHANGED")
+    # GitHub can regenerate its synthetic merge SHA without changing either
+    # parent or the tree. An exact Git object, not SHA inequality alone,
+    # determines whether the native edit still targets the same candidate.
+    if evidence.get("target_sha") != event_checkout_sha:
+        try:
+            event_commit = reader.get_git_commit(repository, event_checkout_sha)
+        except DevflowMCPError:
+            return result("HOLD", "EDIT_EVENT_CHECKOUT_UNAVAILABLE")
+        parents = event_commit.get("parents")
+        if (event_commit.get("sha") != event_checkout_sha
+                or _object(event_commit.get("tree")).get("sha") != evidence["target_tree"]
+                or not isinstance(parents, list)
+                or [_object(p).get("sha") for p in parents] != [base["sha"], head["sha"]]):
+            return result("REQUIRE_NATIVE_RECHECK", "EDIT_CANDIDATE_CHANGED")
     current_metadata = _object(evidence.get("metadata"))
     if (current_metadata.get("status") != "VALID"
             or current_metadata.get("input_digest") != expected_metadata):
@@ -102,7 +116,6 @@ def assess_metadata_edit_admission(
     live_candidate = _object(live.get("candidate"))
     live_metadata = _object(live.get("metadata"))
     if (live.get("status") != "OBSERVED" or live_candidate.get("status") != "OBSERVED"
-            or live_candidate.get("sha") != event_checkout_sha
             or live_candidate.get("tree_sha") != evidence.get("target_tree")
             or live.get("head_sha") != head["sha"] or live.get("base_sha") != base["sha"]
             or live_source.get("head_ref") != head["ref"]
@@ -119,6 +132,7 @@ def assess_metadata_edit_admission(
         return result("HOLD", "EDIT_NATIVE_RUN_CHANGED_DURING_READ")
     return result(
         "KEEP_NATIVE_CHECK", "SAME_CANDIDATE_NATIVE_CHECK_AND_VALID_METADATA",
-        target_sha=event_checkout_sha, target_tree=evidence["target_tree"],
+        target_sha=live_candidate["sha"], event_checkout_sha=event_checkout_sha,
+        target_tree=evidence["target_tree"],
         run_source_ref=evidence["run_source_ref"],
     )
