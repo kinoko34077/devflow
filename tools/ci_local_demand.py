@@ -643,8 +643,14 @@ def main(argv=None):
         print(json.dumps(result,sort_keys=True))
         return 0 if (result.get("registration")!="HOLD"
                      and result.get("operational_verification")!="HOLD") else 2
-    except (ValueError,TypeError,KeyError,OSError,RuntimeError):
-        print('{"action":"HOLD","reason":"LOCAL_EVIDENCE_OR_CURRENT_INPUT_UNPROVEN","registration":"NONE","native_ci":false,"can_authorize_merge":false}')
+    except (ValueError,TypeError,KeyError,OSError,RuntimeError) as exc:
+        # Preserve the existing fail-closed response. Only the known lock
+        # contention code is safe and actionable; never emit exception text.
+        reason = ("AUTORUNNER_BUSY" if type(exc) is job.JobError
+                  and exc.args == ("AUTORUNNER_BUSY",)
+                  else "LOCAL_EVIDENCE_OR_CURRENT_INPUT_UNPROVEN")
+        print(json.dumps({"action":"HOLD","reason":reason,"registration":"NONE",
+                          "native_ci":False,"can_authorize_merge":False},sort_keys=True))
         return 2
 
 

@@ -504,6 +504,33 @@ class DemandTests(unittest.TestCase):
                 self.assertEqual(demand.main(argv),2)
             reg.assert_not_called()
 
+    def test_cli_lock_contention_is_actionable_without_leaking_other_errors(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        argv=["--policy",str(self.policy_path),"--policy-sha256",self.p.digest,
+              "--state-dir",str(self.root),"--work-root",str(self.root),"--receipt-dir",str(self.root),
+              "--observed-attempt","a"*64,"--observed-receipt-sha256","b"*64]
+        fallback="LOCAL_EVIDENCE_OR_CURRENT_INPUT_UNPROVEN"
+        cases=((JobError("AUTORUNNER_BUSY"),"AUTORUNNER_BUSY"),
+               (JobError("private detail"),fallback),
+               (JobError("AUTORUNNER_BUSY","private detail"),fallback),
+               (ValueError("AUTORUNNER_BUSY"),fallback),
+               (OSError("private detail"),fallback))
+        with patch.object(demand,"_read",return_value=b"policy"),patch.object(
+                demand.job,"parse_policy",return_value=self.p),patch.object(
+                demand,"assess_and_register") as assess,patch.object(
+                demand,"operational_preflight") as preflight:
+            for mode,call in (("--enqueue-if-needed",assess),("--operational-preflight",preflight)):
+                for error,reason in cases:
+                    with self.subTest(mode=mode,reason=reason,error=type(error).__name__):
+                        call.side_effect=error
+                        out=StringIO()
+                        with redirect_stdout(out):
+                            self.assertEqual(demand.main(argv+[mode]),2)
+                        self.assertEqual(json.loads(out.getvalue()),{"action":"HOLD","reason":reason,
+                            "registration":"NONE","native_ci":False,"can_authorize_merge":False})
+                        self.assertNotIn("private detail",out.getvalue())
+
     def test_retry_missing_uses_existing_registration_and_only_missing_steps(self):
         from tools import ci_local_pr_job as job
         result={"suite":{"action":"RUN"},"steps":[
