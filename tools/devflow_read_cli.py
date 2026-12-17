@@ -14,7 +14,7 @@ from typing import Any
 from tools import agent_inbox
 from tools.ci_github_evidence import (
     parse_retained_artifact_request, read_native_ci_observation, read_retained_artifact_candidate,
-    parse_native_candidate_request, read_native_candidate_evidence,
+    parse_native_candidate_request, read_declared_native_candidate_evidence,
 )
 from tools.devflow_mcp_core import DevflowMCPError, default_service, normalize_repository
 from tools.devflow_read_errors import SAFE_READ_FAILURE_CODES, SAFE_ARGUMENT_FAILURE_CODES, failure_reason_code
@@ -84,10 +84,9 @@ def read_operation(
             ) | {"producer_approval_verified": False, "can_authorize_execution": False}
         if operation == "ci-candidate-evidence":
             producer = parse_native_candidate_request(candidate_request)
-            return read_native_candidate_evidence(
+            return read_declared_native_candidate_evidence(
                 service.reader, ci_target[0], pr_number, producer, now=datetime.now(timezone.utc),
-            ) | {"producer_approval_verified": False, "can_authorize_execution": False,
-                 "can_authorize_merge": False}
+            )
         return read_native_ci_observation(
             service.reader, ci_target[0], pr_number=pr_number, run_id=run_id,
         )

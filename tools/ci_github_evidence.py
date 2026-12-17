@@ -884,6 +884,17 @@ def read_native_candidate_evidence(
     }
 
 
+def read_declared_native_candidate_evidence(
+    reader: GitHubReader, repository: str, pr_number: int,
+    producer: NativeCandidateProducer, *, now: datetime,
+) -> dict:
+    """Public read surface for an unapproved declaration; never an admission."""
+    return read_native_candidate_evidence(
+        reader, repository, pr_number, producer, now=now,
+    ) | {"producer_approval_verified": False, "can_authorize_execution": False,
+         "can_authorize_merge": False}
+
+
 def read_native_ci_observation(
     reader: GitHubReader, repository: str, *,
     pr_number: int | None = None, run_id: int | None = None,
