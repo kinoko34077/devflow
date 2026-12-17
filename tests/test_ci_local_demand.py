@@ -268,6 +268,32 @@ class DemandTests(unittest.TestCase):
                 demand.assess_witnessed_steps(*args,now=self.now)
             measure.assert_not_called()
 
+    def test_native_candidate_observes_exact_pr_parents_and_current_branch(self):
+        from tests.test_ci_local_pr_job import pr_data, OLD
+        data=pr_data()
+        data["base"]["sha"]=BASE
+        data["merge_commit_sha"]="e"*40
+        candidate={"sha":"e"*40,"tree":{"sha":TREE},"parents":[{"sha":BASE},{"sha":HEAD}]}
+        branch={"name":"main","commit":{"sha":BASE}}
+        def read(policy,url,headers=None):
+            if url.endswith(f"/pulls/{self.p.pr}"):
+                return data
+            if url.endswith("/branches/main"):
+                return branch
+            raise AssertionError("unexpected URL")
+        with patch.object(demand.job,"_native_get",side_effect=read),patch.object(
+            demand.job,"_native_json",return_value=candidate) as git:
+            result=demand._read_candidate(self.p,Snapshot(HEAD,BASE))
+            self.assertEqual(result["tree_sha"],TREE)
+            git.assert_called_once_with(f"repos/{self.p.repository}/git/commits/"+candidate["sha"])
+            for parents in ([{"sha":OLD},{"sha":HEAD}],[{"sha":HEAD},{"sha":BASE}]):
+                git.return_value=dict(candidate,parents=parents)
+                with self.assertRaisesRegex(JobError,"CURRENT_CANDIDATE_UNPROVEN"):
+                    demand._read_candidate(self.p,Snapshot(HEAD,BASE))
+            branch["commit"]["sha"]=OLD
+            with self.assertRaisesRegex(JobError,"CURRENT_CANDIDATE_STALE"):
+                demand._read_candidate(self.p,Snapshot(HEAD,BASE))
+
     def test_bound_candidate_requires_full_tree_and_projection(self):
         candidate={"status":"OBSERVED","kind":"SYNTHETIC_MERGE","sha":"e"*40,"tree_sha":TREE}
         snap=Snapshot(HEAD,BASE)

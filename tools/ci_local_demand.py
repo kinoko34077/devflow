@@ -284,7 +284,7 @@ def _read_candidate(policy, snapshot):
         return job._native_get(policy,url,headers)
 
     reader=GitHubReader(transport=get)
-    if job.read_snapshot(reader,policy)!=snapshot or initial.get("base",{}).get("sha")!=snapshot.base:
+    if job.read_snapshot(reader,policy)!=snapshot or job._obj(initial.get("base")).get("sha")!=snapshot.base:
         raise job.JobError("CURRENT_CANDIDATE_STALE")
     observation=read_pr_verification(reader,policy.repository,policy.pr)
     candidate=observation.get("candidate",{})
@@ -334,12 +334,15 @@ def _native_protection(policy, snapshot):
                 or checks.get("contexts",[])!=[] or checks.get("checks",[])!=[]):
             return "PROTECTED_OR_UNKNOWN"
     endpoint=f"repos/{policy.repository}/rules/branches/main?per_page=100"
-    proc=subprocess.run([job._GH,"api","--hostname","github.com","--method","GET",
-        "-H","Accept: application/vnd.github+json",endpoint,"--jq","{rules: .}"],
-        env=job._host_env(),stdin=subprocess.DEVNULL,capture_output=True,timeout=30,check=False)
-    if proc.returncode or len(proc.stdout)>job._MAX_JSON:
+    try:
+        proc=subprocess.run([job._GH,"api","--hostname","github.com","--method","GET",
+            "-H","Accept: application/vnd.github+json",endpoint,"--jq","{rules: .}"],
+            env=job._host_env(),stdin=subprocess.DEVNULL,capture_output=True,timeout=30,check=False)
+        if proc.returncode or len(proc.stdout)>job._MAX_JSON:
+            return "RULES_UNAVAILABLE"
+        rules=parse_json_object(proc.stdout.decode("utf-8"),max_bytes=job._MAX_JSON).get("rules")
+    except (ValueError,OSError,RuntimeError,subprocess.SubprocessError):
         return "RULES_UNAVAILABLE"
-    rules=parse_json_object(proc.stdout.decode("utf-8"),max_bytes=job._MAX_JSON).get("rules")
     if type(rules) is not list:
         return "RULES_UNAVAILABLE"
     return "OBSERVED_NO_PROTECTION" if not rules else "ACTIVE_RULES_PRESENT"
@@ -361,7 +364,7 @@ def operational_preflight(policy,policy_path,work_root,state_dir,receipt_dir,
         selected_sha256=selected_sha256,bind_candidate=True)
     result.update(operational_verification="HOLD",native_protection="NOT_OBSERVED",
                   native_route="NOT_OBSERVED",requires_operational_admission=True)
-    if not all(row["action"]=="REUSE_CANDIDATE" for row in result["steps"]):
+    if not result["steps"] or not all(row["action"]=="REUSE_CANDIDATE" for row in result["steps"]):
         return result | {"operational_reason":"REQUIRED_RECIPE_STEPS_UNFULFILLED"}
     if not job.native_route_inactive(policy):
         return result | {"native_route":"ACTIVE_OR_UNKNOWN",
