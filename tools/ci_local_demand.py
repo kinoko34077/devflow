@@ -15,7 +15,9 @@ import io
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import subprocess
 
@@ -55,7 +57,7 @@ def _witnessed_measurement(policy: job.Policy, policy_path: Path, state_dir: Pat
                            work_root: Path, receipt_dir: Path, attempt: str,
                            observed_sha256: str, *, now: datetime,
                            allow_failed_suite: bool = False,
-                           retry: job.RetrySelection | None = None):
+                           retry: job.RetrySelection | None = None, include_record=False):
     """Validate the same protected witness before considering any step.
 
     Exit 1 is the fixed job entry's fully measured, unsuccessful suite.
@@ -153,12 +155,14 @@ def _witnessed_measurement(policy: job.Policy, policy_path: Path, state_dir: Pat
     if not (started <= completed <= now and started <= finished <= now
             and completed.timestamp() < finished.timestamp()+1):
         raise job.JobError("WITNESS_TIME_INVALID")
-    return TrustedLocalExecutionReceipt(
+    receipt = TrustedLocalExecutionReceipt(
         policy.repository, policy.repository_id, policy.pr,
         job.guarantee(policy) if retry is None else job.guarantee(policy)+":selected",
         value["head"], value["base"], inputs, "success" if successful else "failure",
         "owner-host:sha256:"+observed_sha256, None,
-    ), tuple((s["version"], s["step"], s["exit_code"]) for s in steps)
+    )
+    result = (receipt, tuple((s["version"], s["step"], s["exit_code"]) for s in steps))
+    return (*result, record) if include_record else result
 
 
 def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
@@ -172,9 +176,107 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
     return receipt
 
 
+def _verify_fixed_checkout(record, approved_commit):
+    """Locate an already registered protected checkout; the caller owns approval.
+
+    The historical reservation supplies a locator, never source selection.
+    Compare actual checkout bytes to the separately selected Git commit, not
+    the index or a clean-status assertion. Candidate files cannot select it.
+    """
+    if not job._match(job._SHA, approved_commit):
+        raise job.JobError("FIXED_RECIPE_PIN_REQUIRED")
+    root = job._private_dir(Path(record["cwd"]))
+    if ((root / ".git").is_symlink() or not (root / ".git").is_dir()
+            or job._git(root, "rev-parse", "HEAD").strip() != approved_commit.encode("ascii")
+            or job._git(root, "rev-parse", "--show-toplevel").rstrip(b"\n") != os.fsencode(root)):
+        raise job.JobError("FIXED_RECIPE_SOURCE_MISMATCH")
+    expected = {}
+    for entry in job._git(root, "ls-tree", "-rz", "--full-tree", approved_commit).split(b"\0"):
+        if not entry:
+            continue
+        meta, name = entry.split(b"\t", 1)
+        mode, kind, sha = meta.split()
+        relative = Path(os.fsdecode(name))
+        if (kind != b"blob" or mode not in (b"100644", b"100755")
+                or not job._match(job._SHA, sha.decode("ascii"))
+                or relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts
+                or b"\n" in name or b"\r" in name or name.startswith(b'"')
+                or relative in expected):
+            raise job.JobError("FIXED_RECIPE_TREE_UNSUPPORTED")
+        expected[relative] = (mode, sha)
+    observed = set()
+    def walk_error(error):
+        raise error
+    for folder, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
+        if Path(folder) == root:
+            dirs.remove(".git")
+        for name in dirs:
+            if (Path(folder) / name).is_symlink():
+                raise job.JobError("FIXED_RECIPE_SOURCE_MISMATCH")
+        for name in files:
+            path = Path(folder) / name
+            relative = path.relative_to(root)
+            info = path.lstat()
+            mode = b"100755" if info.st_mode & stat.S_IXUSR else b"100644"
+            if (relative not in expected or mode != expected[relative][0]
+                    or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022 or info.st_nlink != 1):
+                raise job.JobError("FIXED_RECIPE_SOURCE_MISMATCH")
+            observed.add(relative)
+    if not expected or observed != set(expected):
+        raise job.JobError("FIXED_RECIPE_SOURCE_MISMATCH")
+    # One native Git byte-hash operation; no filter, index refresh or checkout.
+    paths = sorted(expected)
+    actual = job._git(root, "hash-object", "--no-filters", "--stdin-paths",
+                      input_bytes=b"".join(os.fsencode(p) + b"\n" for p in paths)).splitlines()
+    if actual != [expected[p][1] for p in paths]:
+        raise job.JobError("FIXED_RECIPE_SOURCE_MISMATCH")
+    return root
+
+
+def _measure_fixed_inputs(policy, policy_path, work_root, record, approved_commit):
+    """Call the approved version's existing read-only measurement, not its runner.
+
+    The protected local caller must independently select the currently
+    approved commit. A receipt, registry entry or native CI success cannot
+    establish that approval. This retains the existing owner-host trust model;
+    a compromised host or arbitrary same-UID process is outside that model.
+    """
+    job._private_dir(work_root)
+    code = """import dataclasses, json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd()))
+from tools import ci_local_demand as demand, ci_local_pr_job as job
+policy = job.parse_policy(demand._read(Path(sys.argv[1]), 8192), sys.argv[2])
+snapshot, inputs = demand.current_inputs(policy, Path(sys.argv[3]))
+print(json.dumps({'snapshot': dataclasses.asdict(snapshot), 'inputs': dataclasses.asdict(inputs)}))
+"""
+    try:
+        root = _verify_fixed_checkout(record, approved_commit)
+        proc = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", "-c", code, str(policy_path), policy.digest, str(work_root)],
+            cwd=root, env=job._host_env(), stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=180, check=False,
+        )
+        if proc.returncode or len(proc.stdout) > job._MAX_JSON:
+            raise job.JobError("FIXED_RECIPE_MEASUREMENT_UNPROVEN")
+        value = parse_json_object(proc.stdout.decode("utf-8"), max_bytes=job._MAX_JSON)
+        if set(value) != {"snapshot", "inputs"}:
+            raise job.JobError("FIXED_RECIPE_MEASUREMENT_UNPROVEN")
+        snapshot = job.Snapshot(**value["snapshot"])
+        inputs = ExecutionInputs(**value["inputs"])
+        if (snapshot.head != policy.head or not job._match(job._SHA, snapshot.base)
+                or not inputs.valid() or _verify_fixed_checkout(record, approved_commit) != root):
+            raise job.JobError("FIXED_RECIPE_MEASUREMENT_UNPROVEN")
+    except subprocess.SubprocessError:
+        raise job.JobError("FIXED_RECIPE_MEASUREMENT_UNPROVEN") from None
+    return snapshot, inputs
+
+
 def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
                attempt, observed_sha256, *, now=None,
-               selected_attempt=None, selected_sha256=None, bind_candidate=False):
+               selected_attempt=None, selected_sha256=None, bind_candidate=False,
+               approved_recipe_commit=None):
     """Read-only plan for the existing fixed sandbox matrix.
 
     Each version/step has a fresh sandbox and no output dependency on other
@@ -184,10 +286,18 @@ def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
     this is not an authority to skip tests, register retries or pass CI.
     """
     now = datetime.now(timezone.utc) if now is None else now
-    receipt, steps = _witnessed_measurement(
+    if approved_recipe_commit is not None and (
+            not bind_candidate or not policy.private or policy.source_roots
+            or policy.package_commit is not None or policy.recipe.cli_module is not None
+            or selected_attempt is not None or selected_sha256 is not None
+            or not job._match(job._SHA, approved_recipe_commit)):
+        raise job.JobError("FIXED_RECIPE_PREFLIGHT_SCOPE_REQUIRED")
+    witnessed = _witnessed_measurement(
         policy, policy_path, state_dir, work_root, receipt_dir, attempt, observed_sha256,
         now=now, allow_failed_suite=True,
+        **({"include_record": True} if approved_recipe_commit is not None else {}),
     )
+    receipt, steps = witnessed[:2]
     selected = None
     replacements = {}
     if (selected_attempt is None) != (selected_sha256 is None):
@@ -202,7 +312,13 @@ def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
             raise job.JobError("SELECTED_WITNESS_INPUTS_MISMATCH")
         replacements = {(v,label):code for v,label,code in selected_steps}
     candidate = None
-    if bind_candidate:
+    if approved_recipe_commit is not None:
+        snapshot, required = _measure_fixed_inputs(
+            policy, policy_path, work_root, witnessed[2], approved_recipe_commit)
+        # Only the full-tree unit-only route is admitted for this adapter.
+        candidate = {"kind":"LOCAL_MERGE_TREE","head_sha":snapshot.head,"base_sha":snapshot.base,
+                     "tree_sha":required.tree_sha,"measured_tree":required.tree_sha,"source_roots":[]}
+    elif bind_candidate:
         snapshot, required, candidate = current_inputs(policy, work_root, bind_candidate=True)
     else:
         snapshot, required = current_inputs(policy, work_root)
@@ -423,7 +539,7 @@ def _native_history(policy):
 
 def operational_preflight(policy,policy_path,work_root,state_dir,receipt_dir,
                           attempt,observed_sha256,*,now=None,
-                          selected_attempt=None,selected_sha256=None):
+                          selected_attempt=None,selected_sha256=None,approved_recipe_commit=None):
     """Read-only prerequisite evidence; no admission, check or merge grant."""
     if not policy.private:
         raise job.JobError("PRIVATE_FIXED_ROUTE_REQUIRED")
@@ -443,8 +559,11 @@ def operational_preflight(policy,policy_path,work_root,state_dir,receipt_dir,
         return result | {"operational_reason":"NATIVE_NON_EXECUTION_UNPROVEN"}
     snapshot,_,plan=_step_plan(policy,policy_path,work_root,state_dir,receipt_dir,
         attempt,observed_sha256,now=now,selected_attempt=selected_attempt,
-        selected_sha256=selected_sha256,bind_candidate=True)
+        selected_sha256=selected_sha256,bind_candidate=True,
+        **({"approved_recipe_commit":approved_recipe_commit} if approved_recipe_commit is not None else {}))
     result=plan | result
+    if approved_recipe_commit is not None:
+        result["approved_recipe_commit"] = approved_recipe_commit
     if snapshot!=initial:
         return result | {"operational_reason":"CURRENT_CANDIDATE_CHANGED"}
     if not result["steps"] or not all(row["action"]=="REUSE_CANDIDATE" for row in result["steps"]):
@@ -609,6 +728,8 @@ def main(argv=None):
     parser.add_argument("--observed-receipt-sha256",required=True)
     parser.add_argument("--selected-attempt")
     parser.add_argument("--selected-receipt-sha256")
+    parser.add_argument("--approved-recipe-commit",
+                        help="Independently owner-approved fixed execution commit; preflight only")
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument("--enqueue-if-needed",action="store_true")
     mode.add_argument("--step-plan",action="store_true",
@@ -624,10 +745,14 @@ def main(argv=None):
                 not (args.step_plan or args.operational_preflight)
                 or args.selected_attempt is None or args.selected_receipt_sha256 is None):
             raise job.JobError("SELECTED_WITNESS_READ_ONLY_REQUIRED")
+        if args.approved_recipe_commit is not None and not args.operational_preflight:
+            raise job.JobError("FIXED_RECIPE_PREFLIGHT_SCOPE_REQUIRED")
         if args.operational_preflight:
             result=operational_preflight(policy,args.policy,args.work_root,args.state_dir,
                 args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
-                selected_attempt=args.selected_attempt,selected_sha256=args.selected_receipt_sha256)
+                selected_attempt=args.selected_attempt,selected_sha256=args.selected_receipt_sha256,
+                **({"approved_recipe_commit":args.approved_recipe_commit}
+                   if args.approved_recipe_commit is not None else {}))
         elif args.step_plan:
             result=assess_witnessed_steps(policy,args.policy,args.work_root,args.state_dir,
                                           args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
