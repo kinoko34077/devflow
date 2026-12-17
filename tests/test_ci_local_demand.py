@@ -504,6 +504,125 @@ class DemandTests(unittest.TestCase):
                 self.assertEqual(demand.main(argv),2)
             reg.assert_not_called()
 
+    def test_fixed_checkout_verifies_actual_bytes_not_index_or_status(self):
+        import subprocess
+        root=self.root/"fixed"
+        root.mkdir(mode=0o700)
+        def git(*args):
+            return subprocess.check_output(["/usr/bin/git","-C",str(root),*args])
+        git("init","-q","--template=")
+        path=root/"module.py"; path.write_text("x = 1\n")
+        (root/".gitignore").write_text("ignored.py\n")
+        git("add",".")
+        git("-c","user.name=fixture","-c","user.email=fixture@invalid","commit","-qm","fixture")
+        pin=git("rev-parse","HEAD").decode().strip()
+        record={"cwd":str(root)}
+        self.assertEqual(demand._verify_fixed_checkout(record,pin),root)
+        with self.assertRaises(JobError):
+            demand._verify_fixed_checkout(record,"0"*40)
+        git("update-index","--assume-unchanged","module.py")
+        path.write_text("x = 2\n")
+        with self.assertRaises(JobError):
+            demand._verify_fixed_checkout(record,pin)
+        path.write_text("x = 1\n")
+        (root/"ignored.py").write_text("raise RuntimeError\n")
+        with self.assertRaises(JobError):
+            demand._verify_fixed_checkout(record,pin)
+        (root/"ignored.py").unlink()
+        path.unlink()
+        path.symlink_to(root/".gitignore")
+        with self.assertRaises(JobError):
+            demand._verify_fixed_checkout(record,pin)
+
+    def test_fixed_measurement_is_isolated_read_only_and_strict(self):
+        from dataclasses import asdict
+        from subprocess import CompletedProcess
+        pin="e"*40
+        snapshot=Snapshot(HEAD,BASE)
+        payload={"snapshot":asdict(snapshot),"inputs":asdict(self.inputs)}
+        record={"cwd":str(self.root)}
+        with patch.object(demand,"_verify_fixed_checkout",return_value=self.root) as verify,patch.object(
+                demand.subprocess,"run",return_value=CompletedProcess([],0,json.dumps(payload).encode(),b"")) as run:
+            self.assertEqual(demand._measure_fixed_inputs(self.p,self.policy_path,self.root,record,pin),
+                             (snapshot,self.inputs))
+            self.assertEqual(verify.call_count,2)
+            argv=run.call_args.args[0]
+            self.assertEqual(argv[:4],["/usr/bin/python3","-I","-B","-c"])
+            self.assertIn("demand.current_inputs",argv[4])
+            self.assertNotIn("enqueue",argv[4])
+            self.assertEqual(run.call_args.kwargs["cwd"],self.root)
+            for bad in (dict(payload,extra=True),dict(payload,snapshot={"head":"0"*40,"base":BASE}),
+                        dict(payload,inputs=dict(payload["inputs"],recipe_sha256="bad"))):
+                run.return_value=CompletedProcess([],0,json.dumps(bad).encode(),b"")
+                with self.assertRaises(JobError):
+                    demand._measure_fixed_inputs(self.p,self.policy_path,self.root,record,pin)
+            run.return_value=CompletedProcess([],2,b"{}",b"private error")
+            with self.assertRaises(JobError):
+                demand._measure_fixed_inputs(self.p,self.policy_path,self.root,record,pin)
+            verify.side_effect=JobError("FIXED_RECIPE_SOURCE_MISMATCH")
+            run.reset_mock()
+            with self.assertRaises(JobError):
+                demand._measure_fixed_inputs(self.p,self.policy_path,self.root,record,pin)
+            run.assert_not_called()
+
+    def test_fixed_preflight_uses_current_comparator_and_never_registers(self):
+        p=policy(schema="local-python-pr-job.v3",cli_module=None)
+        receipt=replace(self.receipt,guarantee=demand.job.guarantee(p))
+        args=(p,*self.args[1:])
+        pin="e"*40
+        snap=Snapshot(HEAD,BASE)
+        record={"cwd":str(self.root)}
+        steps=((p.recipe.versions[0],"unit",0),)
+        with patch.object(demand,"_witnessed_measurement",return_value=(receipt,steps,record)) as witness,patch.object(
+                demand,"_measure_fixed_inputs",return_value=(snap,self.inputs)) as fixed,patch.object(
+                demand,"current_inputs") as current,patch.object(demand.job,"register_request") as reg,patch.object(
+                demand.job,"observe_snapshot",return_value=snap),patch.object(
+                demand,"_native_protection",return_value="OBSERVED_NO_PROTECTION"),patch.object(
+                demand,"_native_history",return_value=("OBSERVED_PRE_START_REFUSAL",("fixed",{}))),patch.object(
+                demand.job,"_native_read",return_value={}),patch.object(
+                demand,"_read_candidate",return_value={"status":"OBSERVED","tree_sha":TREE}):
+            result=demand.operational_preflight(*args,now=self.now,approved_recipe_commit=pin)
+            self.assertEqual(result["operational_verification"],"RECIPE_EVIDENCE_CANDIDATE")
+            self.assertEqual(result["approved_recipe_commit"],pin)
+            self.assertEqual(result["changed_inputs"],[])
+            self.assertFalse(result["can_authorize_merge"])
+            self.assertTrue(witness.call_args.kwargs["include_record"])
+            fixed.assert_called_once_with(p,self.policy_path,self.root,record,pin)
+            fixed.return_value=(snap,replace(self.inputs,environment_sha256="0"*64))
+            changed=demand.operational_preflight(*args,now=self.now,approved_recipe_commit=pin)
+            self.assertEqual(changed["operational_reason"],"REQUIRED_RECIPE_STEPS_UNFULFILLED")
+            self.assertEqual(changed["changed_inputs"],["environment_sha256"])
+            fixed.return_value=(Snapshot(HEAD,"0"*40),self.inputs)
+            stale=demand.operational_preflight(*args,now=self.now,approved_recipe_commit=pin)
+            self.assertEqual(stale["operational_reason"],"CURRENT_CANDIDATE_CHANGED")
+            for bad in ({"approved_recipe_commit":"main"},{"approved_recipe_commit":pin,"selected_attempt":"a"*64}):
+                with self.assertRaises(JobError):
+                    demand.operational_preflight(*args,now=self.now,**bad)
+            with self.assertRaises(JobError):
+                demand.operational_preflight(*self.args,now=self.now,approved_recipe_commit=pin)
+            current.assert_not_called()
+            reg.assert_not_called()
+
+    def test_fixed_pin_cli_is_preflight_only(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        argv=["--policy",str(self.policy_path),"--policy-sha256",self.p.digest,
+              "--state-dir",str(self.root),"--work-root",str(self.root),"--receipt-dir",str(self.root),
+              "--observed-attempt","a"*64,"--observed-receipt-sha256","b"*64,
+              "--approved-recipe-commit","e"*40]
+        with patch.object(demand,"_read",return_value=b"policy"),patch.object(
+                demand.job,"parse_policy",return_value=self.p),patch.object(
+                demand,"assess_and_register") as assess,patch.object(
+                demand,"operational_preflight",return_value={"operational_verification":"RECIPE_EVIDENCE_CANDIDATE"}) as preflight:
+            for mode in ([],["--enqueue-if-needed"],["--retry-missing"],["--step-plan"]):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(demand.main(argv+mode),2)
+            assess.assert_not_called()
+            preflight.assert_not_called()
+            with redirect_stdout(StringIO()):
+                self.assertEqual(demand.main(argv+["--operational-preflight"]),0)
+            self.assertEqual(preflight.call_args.kwargs["approved_recipe_commit"],"e"*40)
+
     def test_cli_lock_contention_is_actionable_without_leaking_other_errors(self):
         from contextlib import redirect_stdout
         from io import StringIO
