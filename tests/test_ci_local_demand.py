@@ -460,6 +460,17 @@ class DemandTests(unittest.TestCase):
             protection.side_effect=["OBSERVED_NO_PROTECTION","PROTECTED_OR_UNKNOWN"]
             self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_verification"],"HOLD")
             protection.side_effect=None
+            # The candidate was valid when read, then changed during the
+            # final native observations. A successful receipt cannot admit it.
+            protection.return_value="OBSERVED_NO_PROTECTION"
+            with patch.object(demand.job,"observe_snapshot",side_effect=[snap,Snapshot(HEAD,"f"*40)]):
+                changed=demand.operational_preflight(*self.args,now=self.now)
+                self.assertEqual(changed["operational_verification"],"HOLD")
+                self.assertEqual(changed["operational_reason"],"CURRENT_CANDIDATE_CHANGED")
+                self.assertFalse(changed["can_authorize_merge"])
+            with patch.object(demand.job,"observe_snapshot",side_effect=[snap,JobError("PR_SCOPE_OR_HEAD_CHANGED")]):
+                with self.assertRaisesRegex(JobError,"PR_SCOPE_OR_HEAD_CHANGED"):
+                    demand.operational_preflight(*self.args,now=self.now)
             protection.return_value="BRANCH_LIST_UNAVAILABLE"
             measure.reset_mock()
             native.reset_mock()

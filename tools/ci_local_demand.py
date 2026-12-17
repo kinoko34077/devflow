@@ -585,6 +585,10 @@ def operational_preflight(policy,policy_path,work_root,state_dir,receipt_dir,
     result["native_protection"]=protection
     if protection!="OBSERVED_NO_PROTECTION":
         return result | {"operational_reason":"NATIVE_PROTECTION_OR_RULES_UNPROVEN"}
+    # A PR head can change while the final history/protection requests run.
+    # Reuse the authoritative snapshot read; this is not an atomic merge grant.
+    if job.observe_snapshot(policy)!=snapshot:
+        return result | {"operational_reason":"CURRENT_CANDIDATE_CHANGED"}
     return result | {"operational_verification":"RECIPE_EVIDENCE_CANDIDATE",
                      "operational_reason":"CURRENT_FIXED_RECIPE_AND_NATIVE_OBSERVATIONS"}
 
