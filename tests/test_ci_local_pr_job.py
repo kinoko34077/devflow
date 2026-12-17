@@ -330,7 +330,46 @@ class EntryTests(unittest.TestCase):
                 self.assertFalse(result["native_ci"])
                 self.assertFalse(result["can_authorize_merge"])
                 self.assertEqual(result["retry"],asdict(retry))
+                run.return_value=LocalVerification(TREE,p.recipe.workflow_blob,
+                    (StepResult("3.11.18","unit",1,"b"*64,3,1),),False)
+                failed=run_job(p,root,expected_inputs_sha256=digest,retry=retry,retry_receipt_dir=root)
+                self.assertFalse(failed["selected_steps_success"])
+                self.assertFalse(failed["measurement"]["all_steps_success"])
+                for invalid in (
+                    LocalVerification(TREE,p.recipe.workflow_blob,(),False),
+                    LocalVerification(TREE,p.recipe.workflow_blob,
+                        (StepResult("3.11.18","compile",0,"b"*64,None,1),),False),
+                    LocalVerification(TREE,p.recipe.workflow_blob,
+                        (StepResult("3.11.18","unit",0,"b"*64,3,1),),True),
+                ):
+                    run.return_value=invalid
+                    with self.assertRaisesRegex(JobError,"RETRY_MEASUREMENT_MISMATCH"):
+                        run_job(p,root,expected_inputs_sha256=digest,retry=retry,retry_receipt_dir=root)
                 run.reset_mock()
+                for args in ({"retry":retry},{"retry_receipt_dir":root}):
+                    with self.assertRaisesRegex(JobError,
+                            "RETRY_PROTECTED_INPUTS_REQUIRED|RETRY_ORIGIN_WITHOUT_SELECTION"):
+                        run_job(p,root,expected_inputs_sha256=digest,**args)
+                # Re-pin changed bytes to isolate each semantic check from digest mismatch.
+                for field,bad in (("schema","other"),("policy_sha256","0"*64),
+                    ("guarantee","other"),("repository","other/repo"),
+                    ("repository_id",True),("repository_id",99),("pr",99),
+                    ("head",OLD),("native_ci",True),("can_authorize_merge",True),
+                    ("trusted_collector",True)):
+                    with self.subTest(field=field,bad=bad):
+                        origin.write_text(json.dumps(dict(value,**{field:bad})))
+                        pinned=replace(retry,witness_sha256=hashlib.sha256(origin.read_bytes()).hexdigest())
+                        with self.assertRaisesRegex(JobError,"RETRY_ORIGIN_SCOPE_MISMATCH"):
+                            run_job(p,root,expected_inputs_sha256=digest,retry=pinned,retry_receipt_dir=root)
+                for measurement in (dict(value["measurement"],all_steps_success=True),
+                    dict(value["measurement"],steps=[dict(row,exit_code=True) if index==0 else row
+                        for index,row in enumerate(value["measurement"]["steps"])])):
+                    origin.write_text(json.dumps(dict(value,measurement=measurement)))
+                    pinned=replace(retry,witness_sha256=hashlib.sha256(origin.read_bytes()).hexdigest())
+                    with self.assertRaisesRegex(JobError,"RETRY_ORIGIN_STEPS_MISMATCH"):
+                        run_job(p,root,expected_inputs_sha256=digest,retry=pinned,retry_receipt_dir=root)
+                origin.write_text(json.dumps(value))
+
                 with self.assertRaisesRegex(JobError,"RETRY_ORIGIN_STEPS_MISMATCH"):
                     run_job(p,root,expected_inputs_sha256=digest,
                             retry=replace(retry,steps=(("3.11.18","cli"),)),retry_receipt_dir=root)
@@ -339,6 +378,41 @@ class EntryTests(unittest.TestCase):
                 origin.write_text(json.dumps(value)+" ")
                 with self.assertRaisesRegex(JobError,"RETRY_WITNESS_DIGEST_MISMATCH"):
                     run_job(p,root,expected_inputs_sha256=digest,retry=retry,retry_receipt_dir=root)
+                run.assert_not_called()
+
+    def test_selected_cli_exit_and_receipt_distinguish_success_from_failure(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from tools import ci_local_pr_job as job
+        p=policy()
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()
+            policy_path=root/"policy.json"
+            raw,digest=policy_bytes()
+            policy_path.write_bytes(raw)
+            policy_path.chmod(0o600)
+            common=["--policy",str(policy_path),"--policy-sha256",digest,
+                "--work-root",str(root),"--expected-inputs-sha256","f"*64]
+            retry_args=["--retry-attempt","a"*64,"--retry-witness-sha256","b"*64,
+                        "--selected-step","3.11.18:unit"]
+            for success in (True,False):
+                with self.subTest(success=success):
+                    path=root/("success.json" if success else "failure.json")
+                    result={"schema":"local-ci-selected-measurement.v1",
+                        "measurement":{"all_steps_success":False},"selected_steps_success":success}
+                    out=StringIO()
+                    with patch.object(job,"run_job",return_value=result) as run,redirect_stdout(out):
+                        code=job.main(common+["--receipt",str(path)]+retry_args)
+                    self.assertEqual(code,0 if success else 1)
+                    self.assertEqual(out.getvalue().strip(),
+                        "LOCAL_SELECTED_STEPS_PASS" if success else "LOCAL_SELECTED_STEPS_FAILED")
+                    self.assertEqual(json.loads(path.read_text()),result)
+                    self.assertEqual(run.call_args.kwargs["retry"].steps,(("3.11.18","unit"),))
+            with patch.object(job,"run_job") as run,redirect_stdout(StringIO()):
+                for missing in (0,2,4):
+                    args=retry_args[:missing]+retry_args[missing+2:]
+                    self.assertEqual(job.main(common+["--receipt",str(root/"invalid.json")]+args),2)
+                self.assertFalse((root/"invalid.json").exists())
                 run.assert_not_called()
 
     def test_selected_request_is_canonical_and_bound_to_origin(self):

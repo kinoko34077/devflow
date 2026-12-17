@@ -216,6 +216,16 @@ class DemandTests(unittest.TestCase):
                              "PARTIAL_EQUIVALENT_WITNESS_REQUIRED")
             reg.assert_not_called()
             wake.assert_not_called()
+            for actions,expected in (
+                (("REUSE_CANDIDATE",)*3,"NONE"),
+                (("RUN",)*3,"HOLD"),
+                (("RUN","WAIT","REUSE_CANDIDATE"),"HOLD"),
+            ):
+                plan.return_value=(Snapshot(HEAD,BASE),self.inputs,dict(result,changed_inputs=[],
+                    steps=[dict(row,action=action) for row,action in zip(result["steps"],actions)]))
+                self.assertEqual(demand.retry_missing_steps(*self.args,now=self.now)["registration"],expected)
+                reg.assert_not_called()
+                wake.assert_not_called()
 
     def test_native_route_recovered_started_or_incomplete_holds(self):
         from tests.test_ci_local_pr_job import OWNER
