@@ -268,6 +268,84 @@ class DemandTests(unittest.TestCase):
                 demand.assess_witnessed_steps(*args,now=self.now)
             measure.assert_not_called()
 
+    def test_bound_candidate_requires_full_tree_and_projection(self):
+        candidate={"status":"OBSERVED","kind":"SYNTHETIC_MERGE","sha":"e"*40,"tree_sha":TREE}
+        snap=Snapshot(HEAD,BASE)
+        with patch.object(demand,"_read_candidate",return_value=candidate),patch.object(
+            demand.job,"_git") as git,patch.object(demand.job,"project_candidate_tree") as project:
+            self.assertEqual(demand._bind_candidate(self.p,snap,self.root,BASE,TREE)["tree_sha"],TREE)
+            git.assert_not_called()
+            with self.assertRaisesRegex(JobError,"CURRENT_CANDIDATE_TREE_MISMATCH"):
+                demand._bind_candidate(self.p,snap,self.root,BASE,"f"*40)
+            projected=replace(self.p,source_roots=(".github","src","tests"))
+            git.return_value=(TREE+"\n").encode()
+            project.return_value="f"*40
+            result=demand._bind_candidate(projected,snap,self.root,BASE,"f"*40)
+            self.assertEqual(result["measured_tree"],"f"*40)
+            self.assertEqual(result["tree_sha"],TREE)
+            with self.assertRaisesRegex(JobError,"CURRENT_CANDIDATE_PROJECTION_MISMATCH"):
+                demand._bind_candidate(projected,snap,self.root,BASE,"0"*40)
+
+    def test_native_protection_requires_explicit_branch_and_empty_rules(self):
+        from subprocess import CompletedProcess
+        snap=Snapshot(HEAD,BASE)
+        branch={"name":"main","commit":{"sha":BASE},"protected":False,
+                "protection":{"enabled":False,"required_status_checks":{"enforcement_level":"off","contexts":[]}}}
+        with patch.object(demand.job,"_native_get",return_value=branch) as get,patch.object(
+                demand.subprocess,"run",return_value=CompletedProcess([],0,b'{"rules":[]}',b'')) as run:
+            self.assertEqual(demand._native_protection(self.p,snap),"OBSERVED_NO_PROTECTION")
+            self.assertIn(f"repos/{self.p.repository}/rules/branches/main?per_page=100",run.call_args.args[0])
+            self.assertIn("GET",run.call_args.args[0])
+            for bad in (dict(branch,protected=True),dict(branch,protected=None),
+                        dict(branch,commit={"sha":HEAD}),dict(branch,protection={"enabled":True}),
+                        dict(branch,protection={"required_status_checks":{"contexts":["verify"]}})):
+                get.return_value=bad
+                run.reset_mock()
+                self.assertEqual(demand._native_protection(self.p,snap),"PROTECTED_OR_UNKNOWN")
+                run.assert_not_called()
+            get.return_value=branch
+            for code,raw,expected in ((0,b'{"rules":[{"type":"required_status_checks"}]}',"ACTIVE_RULES_PRESENT"),
+                                      (1,b'',"RULES_UNAVAILABLE"),(0,b'{"rules":null}',"RULES_UNAVAILABLE")):
+                run.return_value=CompletedProcess([],code,raw,b'')
+                self.assertEqual(demand._native_protection(self.p,snap),expected)
+
+    def test_operational_preflight_is_read_only_and_holds_unknown_or_missing(self):
+        candidate={"kind":"SYNTHETIC_MERGE","sha":"e"*40,"tree_sha":TREE}
+        row={"action":"REUSE_CANDIDATE"}
+        plan={"steps":[row],"candidate":candidate,"registration":"NONE","native_ci":False,
+              "can_skip_verification":False,"can_authorize_merge":False,"requires_source_revalidation":True}
+        snap=Snapshot(HEAD,BASE)
+        def planned(*args,**kwargs):
+            self.assertTrue(kwargs["bind_candidate"])
+            return snap,self.inputs,dict(plan)
+        with patch.object(demand,"_step_plan",side_effect=planned),patch.object(
+            demand.job,"native_route_inactive",return_value=True) as native,patch.object(
+            demand,"_native_protection",return_value="OBSERVED_NO_PROTECTION") as protection,patch.object(
+            demand,"_read_candidate",return_value=candidate) as read,patch.object(
+            demand.job,"register_request") as reg:
+            result=demand.operational_preflight(*self.args,now=self.now)
+            self.assertEqual(result["operational_verification"],"RECIPE_EVIDENCE_CANDIDATE")
+            self.assertFalse(result["can_authorize_merge"])
+            self.assertFalse(result["can_skip_verification"])
+            self.assertTrue(result["requires_operational_admission"])
+            self.assertTrue(result["requires_source_revalidation"])
+            read.return_value=dict(candidate,sha="f"*40)
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
+                             "CURRENT_CANDIDATE_CHANGED")
+            protection.return_value="RULES_UNAVAILABLE"
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_verification"],"HOLD")
+            protection.reset_mock()
+            native.return_value=False
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
+                             "NATIVE_NON_EXECUTION_UNPROVEN")
+            protection.assert_not_called()
+            native.reset_mock()
+            plan["steps"]=[{"action":"RUN"}]
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
+                             "REQUIRED_RECIPE_STEPS_UNFULFILLED")
+            native.assert_not_called()
+            reg.assert_not_called()
+
     def test_retry_missing_uses_existing_registration_and_only_missing_steps(self):
         from tools import ci_local_pr_job as job
         result={"suite":{"action":"RUN"},"steps":[
