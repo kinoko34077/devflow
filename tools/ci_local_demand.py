@@ -218,9 +218,13 @@ def _verify_fixed_checkout(record, approved_commit):
             relative = path.relative_to(root)
             info = path.lstat()
             mode = b"100755" if info.st_mode & stat.S_IXUSR else b"100644"
+            # The canonical owner-only root is the path access boundary.
+            # Reject aliases/foreign owners and check actual bytes and Git
+            # executable mode; do not require chmod of the protected files.
+            # Their full mode remains part of the fixed recipe fingerprint.
             if (relative not in expected or mode != expected[relative][0]
                     or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o022 or info.st_nlink != 1):
+                    or info.st_nlink != 1):
                 raise job.JobError("FIXED_RECIPE_SOURCE_MISMATCH")
             observed.add(relative)
     if not expected or observed != set(expected):

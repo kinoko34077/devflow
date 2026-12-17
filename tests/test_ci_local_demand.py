@@ -518,6 +518,25 @@ class DemandTests(unittest.TestCase):
         pin=git("rev-parse","HEAD").decode().strip()
         record={"cwd":str(root)}
         self.assertEqual(demand._verify_fixed_checkout(record,pin),root)
+        # A checkout made under umask 002 may have group-write bits, but
+        # external users cannot traverse the canonical owner-only root.
+        # Preserve actual modes (part of the measured recipe), not chmod.
+        path.chmod(0o664)
+        self.assertEqual(demand._verify_fixed_checkout(record,pin),root)
+        self.assertEqual(path.stat().st_mode & 0o777,0o664)
+        root.chmod(0o770)
+        try:
+            with self.assertRaises(JobError):
+                demand._verify_fixed_checkout(record,pin)
+        finally:
+            root.chmod(0o700)
+        alias=self.root/"alias.py"
+        os.link(path,alias)
+        try:
+            with self.assertRaises(JobError):
+                demand._verify_fixed_checkout(record,pin)
+        finally:
+            alias.unlink()
         with self.assertRaises(JobError):
             demand._verify_fixed_checkout(record,"0"*40)
         git("update-index","--assume-unchanged","module.py")
