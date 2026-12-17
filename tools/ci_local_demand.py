@@ -51,7 +51,8 @@ def _time(value: str) -> datetime:
 def _witnessed_measurement(policy: job.Policy, policy_path: Path, state_dir: Path,
                            work_root: Path, receipt_dir: Path, attempt: str,
                            observed_sha256: str, *, now: datetime,
-                           allow_failed_suite: bool = False):
+                           allow_failed_suite: bool = False,
+                           retry: job.RetrySelection | None = None):
     """Validate the same protected witness before considering any step.
 
     Exit 1 is the fixed job entry's fully measured, unsuccessful suite.
@@ -85,7 +86,16 @@ def _witnessed_measurement(policy: job.Policy, policy_path: Path, state_dir: Pat
             or len(records) != 1):
         raise job.JobError("WITNESS_ATTEMPT_NOT_SUCCESSFUL")
     successful = state["exit_code"] == 0
-    if (value.get("schema") != "local-ci-measurement.v3"
+    schema = "local-ci-measurement.v3"
+    if retry is not None:
+        retry = job.validated_retry(policy, retry)
+        schema = "local-ci-selected-measurement.v1"
+        expected_retry = {"attempt":retry.attempt,"witness_sha256":retry.witness_sha256,
+                          "steps":[list(pair) for pair in retry.steps]}
+        if (value.get("retry") != expected_retry or attempt == retry.attempt
+                or value.get("selected_steps_success") is not successful):
+            raise job.JobError("WITNESS_SELECTED_ORIGIN_MISMATCH")
+    if (value.get("schema") != schema
             or value.get("guarantee") != job.guarantee(policy)
             or (value.get("source_roots", []) != list(policy.source_roots))
             or value.get("repository") != policy.repository
@@ -108,19 +118,23 @@ def _witnessed_measurement(policy: job.Policy, policy_path: Path, state_dir: Pat
     record = records[0]
     specs = [job.request_spec(policy, policy_path, work_root, receipt_dir,
              expected_base=value["base"], recipe_sha256=inputs.recipe_sha256,
-             cwd=Path(record["cwd"]), expected_inputs=expected)
-             for expected in (None, inputs)]
+             cwd=Path(record["cwd"]), expected_inputs=expected,
+             **({"retry":retry} if retry is not None else {}))
+             for expected in ((inputs,) if retry is not None else (None, inputs))]
     if record not in specs or record["id"] != attempt:
         raise job.JobError("WITNESS_RESERVATION_MISMATCH")
     measurement = value["measurement"]
-    if (type(measurement) is not dict or measurement.get("all_steps_success") is not successful
+    if (type(measurement) is not dict
+            or measurement.get("all_steps_success") is not (successful if retry is None else False)
             or measurement.get("tree_sha") != inputs.tree_sha
             or measurement.get("workflow_blob") != policy.recipe.workflow_blob
             or measurement.get("native_ci") is not False
             or measurement.get("can_authorize_merge") is not False):
         raise job.JobError("WITNESS_MEASUREMENT_INVALID")
     steps = measurement["steps"]
-    expected = [(v, step) for v in policy.recipe.versions for step, _ in verification_steps(policy.recipe)]
+    expected = ([(v, step) for v in policy.recipe.versions
+                 for step, _ in verification_steps(policy.recipe)]
+                if retry is None else retry.steps)
     if (type(steps) is not list or len(steps) != len(expected)
             or any(type(s) is not dict or (s.get("version"),s.get("step")) != pair
                    or type(s.get("exit_code")) is not int
@@ -137,7 +151,8 @@ def _witnessed_measurement(policy: job.Policy, policy_path: Path, state_dir: Pat
             and completed.timestamp() < finished.timestamp()+1):
         raise job.JobError("WITNESS_TIME_INVALID")
     return TrustedLocalExecutionReceipt(
-        policy.repository, policy.repository_id, policy.pr, job.guarantee(policy),
+        policy.repository, policy.repository_id, policy.pr,
+        job.guarantee(policy) if retry is None else job.guarantee(policy)+":selected",
         value["head"], value["base"], inputs, "success" if successful else "failure",
         "owner-host:sha256:"+observed_sha256, None,
     ), tuple((s["version"], s["step"], s["exit_code"]) for s in steps)
@@ -155,7 +170,8 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
 
 
 def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
-               attempt, observed_sha256, *, now=None):
+               attempt, observed_sha256, *, now=None,
+               selected_attempt=None, selected_sha256=None):
     """Read-only plan for the existing fixed sandbox matrix.
 
     Each version/step has a fresh sandbox and no output dependency on other
@@ -169,6 +185,19 @@ def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
         policy, policy_path, state_dir, work_root, receipt_dir, attempt, observed_sha256,
         now=now, allow_failed_suite=True,
     )
+    selected = None
+    replacements = {}
+    if (selected_attempt is None) != (selected_sha256 is None):
+        raise job.JobError("SELECTED_EXTERNAL_WITNESS_REQUIRED")
+    if selected_attempt is not None:
+        retry = job.validated_retry(policy, job.RetrySelection(
+            attempt, observed_sha256, tuple((v,label) for v,label,code in steps if code != 0)))
+        selected, selected_steps = _witnessed_measurement(
+            policy, policy_path, state_dir, work_root, receipt_dir,
+            selected_attempt, selected_sha256, now=now, allow_failed_suite=True, retry=retry)
+        if selected.inputs != receipt.inputs:
+            raise job.JobError("SELECTED_WITNESS_INPUTS_MISMATCH")
+        replacements = {(v,label):code for v,label,code in selected_steps}
     snapshot, required = current_inputs(policy, work_root)
 
     def decision(evidence):
@@ -179,12 +208,20 @@ def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
 
     rows = []
     for version, label, code in steps:
-        evidence = replace(receipt, guarantee=f"{receipt.guarantee}:step:{version}:{label}",
+        # Only the explicitly linked retry may supersede its own failed step.
+        # Keep original successful evidence and whole-suite outcome unchanged.
+        source = selected if (version,label) in replacements else receipt
+        code = replacements.get((version,label),code)
+        evidence = replace(source, guarantee=f"{receipt.guarantee}:step:{version}:{label}",
                            outcome="success" if code == 0 else "failure",
-                           source_ref=f"{receipt.source_ref}#{version}/{label}")
+                           source_ref=f"{source.source_ref}#{version}/{label}")
         rows.append({"version": version, "step": label, "outcome": evidence.outcome,
                      "guarantee": evidence.guarantee, **decision(evidence)})
     return snapshot, required, {"suite": decision(receipt), "steps": rows,
+            **({} if selected is None else {
+                "selected_execution": {"outcome":selected.outcome,"source_ref":selected.source_ref},
+                "all_required_steps_have_reusable_evidence":
+                    all(row["action"] == "REUSE_CANDIDATE" for row in rows)}),
             "changed_inputs": [k for k in vars(required)
                                if getattr(required, k) != getattr(receipt.inputs, k)],
             "registration": "NONE", "native_ci": False,
@@ -193,9 +230,11 @@ def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
 
 
 def assess_witnessed_steps(policy, policy_path, work_root, state_dir, receipt_dir,
-                           attempt, observed_sha256, *, now=None):
+                           attempt, observed_sha256, *, now=None,
+                           selected_attempt=None, selected_sha256=None):
     return _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
-                      attempt, observed_sha256, now=now)[2]
+                      attempt, observed_sha256, now=now,
+                      selected_attempt=selected_attempt, selected_sha256=selected_sha256)[2]
 
 
 def retry_missing_steps(policy, policy_path, work_root, state_dir, receipt_dir,
@@ -354,6 +393,8 @@ def main(argv=None):
     parser.add_argument("--policy-sha256",required=True)
     parser.add_argument("--observed-attempt",required=True)
     parser.add_argument("--observed-receipt-sha256",required=True)
+    parser.add_argument("--selected-attempt")
+    parser.add_argument("--selected-receipt-sha256")
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument("--enqueue-if-needed",action="store_true")
     mode.add_argument("--step-plan",action="store_true",
@@ -363,9 +404,14 @@ def main(argv=None):
     args=parser.parse_args(argv)
     try:
         policy=job.parse_policy(_read(args.policy,8192),args.policy_sha256)
+        if (args.selected_attempt is not None or args.selected_receipt_sha256 is not None) and (
+                not args.step_plan or args.selected_attempt is None or args.selected_receipt_sha256 is None):
+            raise job.JobError("SELECTED_WITNESS_READ_ONLY_REQUIRED")
         if args.step_plan:
             result=assess_witnessed_steps(policy,args.policy,args.work_root,args.state_dir,
-                                          args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256)
+                                          args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
+                                          selected_attempt=args.selected_attempt,
+                                          selected_sha256=args.selected_receipt_sha256)
         elif args.retry_missing:
             result=retry_missing_steps(policy,args.policy,args.work_root,args.state_dir,
                                        args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256)
