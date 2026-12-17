@@ -167,6 +167,88 @@ class DemandTests(unittest.TestCase):
             self.assertTrue(all(s["action"]=="RUN" for s in changed["steps"]))
             reg.assert_not_called()
 
+        # A second, independently pinned receipt is usable only for its
+        # exact linked failed steps. Keep the original suite failure visible.
+        retry=job.RetrySelection(attempt,digest(),tuple((s["version"],s["step"]) for s in steps if s["exit_code"]))
+        selected_spec=job.request_spec(self.p,self.policy_path,self.root,self.root,
+            expected_base=BASE,recipe_sha256=self.inputs.recipe_sha256,cwd=self.root,
+            expected_inputs=self.inputs,retry=retry)
+        selected_id=selected_spec["id"]
+        selected_path=self.root/(selected_id+".json")
+        selected=dict(value,schema="local-ci-selected-measurement.v1",retry=dataclasses.asdict(retry),
+            selected_steps_success=True,completed_at="2026-12-05T11:00:03.500+00:00",
+            measurement=dict(value["measurement"],steps=[dict(s,exit_code=0) for s in steps if s["exit_code"]]))
+        selected_state=dict(state,status="SUCCESS",exit_code=0,
+            started_at="2026-12-05T11:00:02+00:00",finished_at="2026-12-05T11:00:03+00:00")
+        states={attempt:state,selected_id:selected_state}
+        write(self.root/"jobs.json",{"schema_version":1,"jobs":[spec,selected_spec]})
+        write(self.root/"state.json",states)
+        def selected_digest():
+            return hashlib.sha256(selected_path.read_bytes()).hexdigest()
+        write(selected_path,selected)
+        def composed():
+            return demand.assess_witnessed_steps(*args,now=self.now,
+                selected_attempt=selected_id,selected_sha256=selected_digest())
+        with patch.object(demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),self.inputs)) as measure,patch.object(
+                job,"register_request") as reg,patch.object(job,"parse_policy",return_value=self.p):
+            combined=composed()
+            self.assertTrue(combined["all_required_steps_have_reusable_evidence"])
+            self.assertEqual(combined["suite"]["action"],"RUN")
+            self.assertEqual(combined["selected_execution"]["outcome"],"success")
+            self.assertFalse(combined["can_skip_verification"])
+            self.assertFalse(combined["can_authorize_merge"])
+            for row in combined["steps"]:
+                self.assertEqual(row["action"],"REUSE_CANDIDATE")
+                expected=selected_digest() if row["step"]=="unit" else digest()
+                self.assertTrue(any(expected in ref for ref in row["evidence_refs"]))
+            measure.assert_called_once()
+            output=io.StringIO()
+            argv=["--policy",str(self.policy_path),"--policy-sha256",self.p.digest,
+                  "--state-dir",str(self.root),"--work-root",str(self.root),"--receipt-dir",str(self.root),
+                  "--observed-attempt",attempt,"--observed-receipt-sha256",digest(),
+                  "--selected-attempt",selected_id,"--selected-receipt-sha256",selected_digest()]
+            with redirect_stdout(output):
+                self.assertEqual(demand.main(argv+["--step-plan"]),0)
+            self.assertTrue(json.loads(output.getvalue())["all_required_steps_have_reusable_evidence"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(demand.main(argv+["--retry-missing"]),2)
+                self.assertEqual(demand.main(argv[:-2]+["--step-plan"]),2)
+            measure.return_value=(Snapshot(HEAD,BASE),replace(self.inputs,tree_sha="a"*40))
+            changed=composed()
+            self.assertFalse(changed["all_required_steps_have_reusable_evidence"])
+            self.assertTrue(all(row["action"]=="RUN" for row in changed["steps"]))
+            measure.return_value=(Snapshot(HEAD,BASE),self.inputs)
+            failed=dict(selected,selected_steps_success=False,measurement=dict(selected["measurement"],
+                steps=[dict(s,exit_code=1) for s in selected["measurement"]["steps"]]))
+            write(self.root/"state.json",dict(states,**{selected_id:dict(selected_state,status="FAILED",exit_code=1)}))
+            write(selected_path,failed)
+            combined=composed()
+            self.assertFalse(combined["all_required_steps_have_reusable_evidence"])
+            self.assertEqual(combined["steps"][0]["action"],"RUN")
+            self.assertEqual(combined["selected_execution"]["outcome"],"failure")
+            reg.assert_not_called()
+        write(self.root/"state.json",states)
+        with patch.object(demand,"current_inputs") as measure:
+            for bad in (dict(selected,retry=dict(dataclasses.asdict(retry),witness_sha256="0"*64)),
+                        dict(selected,selected_steps_success=False),
+                        dict(selected,schema="local-ci-measurement.v3"),
+                        dict(selected,measurement=dict(selected["measurement"],all_steps_success=True)),
+                        dict(selected,measurement=dict(selected["measurement"],steps=[])),
+                        dict(selected,local_execution_inputs=dataclasses.asdict(replace(self.inputs,tree_sha="a"*40)))):
+                with self.subTest(bad=bad):
+                    write(selected_path,bad)
+                    with self.assertRaises(JobError):
+                        composed()
+            write(selected_path,selected)
+            with self.assertRaisesRegex(JobError,"WITNESS_DIGEST_MISMATCH"):
+                demand.assess_witnessed_steps(*args,now=self.now,
+                    selected_attempt=selected_id,selected_sha256="0"*64)
+            write(self.root/"jobs.json",{"schema_version":1,"jobs":[spec]})
+            with self.assertRaises(JobError):
+                composed()
+            measure.assert_not_called()
+        write(self.root/"state.json",{attempt:state})
+
         # A generic failure, timeout or incomplete matrix never grants
         # per-step evidence, even when some entries claim success.
         with patch.object(demand,"current_inputs") as measure:
