@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import devflow_mcp  # noqa: E402
 from tools.agent_inbox import validate_inbox_options  # noqa: E402
 from tools.devflow_mcp_core import DevflowService, DevflowMCPError  # noqa: E402
-from tests.test_ci_github_evidence import ReaderFixture, REPO  # noqa: E402
+from tests.test_ci_github_evidence import NativeCandidateEvidenceTests, ReaderFixture, REPO  # noqa: E402
 
 
 class FixedReader:
@@ -122,6 +122,10 @@ class RecordingService:
 
 
 SERVICE = RecordingService()
+if sys.argv[1:] == ["--candidate-fixture"]:
+    candidate_fixture = NativeCandidateEvidenceTests()
+    candidate_fixture.setUp()
+    SERVICE.reader = candidate_fixture.reader
 devflow_mcp.default_service = lambda: SERVICE
 # The contract subprocess must never read an operator's actual personal cache.
 devflow_mcp.get_configured_billing_observation = (

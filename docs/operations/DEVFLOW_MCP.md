@@ -97,8 +97,9 @@ The server exposes only read operations:
 - `get_github_actions_billing_observation(include_amounts=False)` (local private-cache read, no browser collection or GitHub mutation)
 - `get_ci_pr_evidence(repository, pr_number)`
 - `get_ci_run_evidence(repository, run_id)`
+- `get_ci_candidate_evidence(repository, pr_number, request)` (declared native recipe, historical candidate comparison only)
 
-The two native CI reads share the existing CLI observation implementation ([CI contract](../spec/CI_VERIFICATION_PLAN.md)). PR metadata/candidate identity and run/job status are separate from tested-tree evidence. Strict positive integer targets; no receipt, log, arbitrary URL or execution/skip authority. Inspect `status`, candidate and coverage fields; an observed failure is not a success.
+The native CI reads share the existing CLI observation implementation ([CI contract](../spec/CI_VERIFICATION_PLAN.md)). PR metadata/candidate identity and run/job status are separate from tested-tree evidence. Strict positive integer targets; no receipt, log, arbitrary URL or execution/skip authority. Inspect `status`, candidate and coverage fields; an observed failure is not a success. The candidate request uses the existing `ci-candidate-evidence` CLI JSON shape (`{"producer":{...}}`) and the same parser and comparison. It can report historical `REUSE_CANDIDATE`, `RUN` or `HOLD`, but never authenticates the producer, establishes `tested_tree`, or grants execution/skip/merge authority. It does not expose private owner-host receipt files or paths. The actual installed MCP catalog may lag the source; confirm the selected release before use.
 
 ### Workspace recipient TASK-cohort status and entries
 

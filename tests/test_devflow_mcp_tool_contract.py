@@ -61,10 +61,10 @@ def _tool_map(tools):
     }
 
 
-async def _stdio_exchange(calls=()):
+async def _stdio_exchange(calls=(), *, candidate_fixture=False):
     parameters = StdioServerParameters(
         command=sys.executable,
-        args=[str(SERVER)],
+        args=[str(SERVER)] + (["--candidate-fixture"] if candidate_fixture else []),
         cwd=str(ROOT),
     )
     async with stdio_client(parameters) as (read_stream, write_stream):
@@ -77,8 +77,8 @@ async def _stdio_exchange(calls=()):
             return initialized, listed, results
 
 
-def stdio_exchange(calls=()):
-    return asyncio.run(_stdio_exchange(calls))
+def stdio_exchange(calls=(), *, candidate_fixture=False):
+    return asyncio.run(_stdio_exchange(calls, candidate_fixture=candidate_fixture))
 
 
 class DevflowMCPToolContractTests(unittest.TestCase):
@@ -98,7 +98,8 @@ class DevflowMCPToolContractTests(unittest.TestCase):
         self.assertEqual(list(current)[:len(baseline)], list(baseline))
         self.assertEqual(
             list(current)[len(baseline):],
-            ["get_github_actions_billing_observation", "get_ci_pr_evidence", "get_ci_run_evidence"],
+            ["get_github_actions_billing_observation", "get_ci_pr_evidence", "get_ci_run_evidence",
+             "get_ci_candidate_evidence"],
         )
         private_read = current["get_github_actions_billing_observation"]
         self.assertIn("UNKNOWN", private_read["description"])
@@ -229,6 +230,45 @@ for name in ("get_ci_pr_evidence", "get_ci_run_evidence"):
         self.assertEqual(unknown["status"], "UNKNOWN")
         for reply in replies[5:]:
             self.assertTrue(reply.is_error)
+
+    def test_stdio_candidate_observation_shares_cli_contract_without_authority(self):
+        from dataclasses import asdict
+        from tests.test_ci_github_evidence import NativeCandidateEvidenceTests, REPO
+        from tools.devflow_read_cli import read_operation
+        from types import SimpleNamespace
+        fixture = NativeCandidateEvidenceTests()
+        fixture.setUp()
+        packet = json.loads(json.dumps({"producer": asdict(fixture.producer)}))
+        args = {"repository": REPO, "pr_number": 7, "request": packet}
+        wrong_id = {"producer": dict(packet["producer"], repository_id=101)}
+        wrong_blob = {"producer": dict(packet["producer"], workflow_blob_sha="7"*40)}
+        invalid = {"producer": dict(packet["producer"], approved="SECRET_SENTINEL")}
+        calls = [("get_ci_candidate_evidence", args | {"request": request})
+                 for request in (packet, wrong_id, wrong_blob, invalid)]
+        calls.append(("get_ci_candidate_evidence", args | {"pr_number": True}))
+        _, listed, replies = stdio_exchange(calls, candidate_fixture=True)
+        tool = _tool_map(listed.tools)["get_ci_candidate_evidence"]
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        self.assertFalse(tool["annotations"]["destructiveHint"])
+        self.assertEqual(set(tool["inputSchema"]["required"]), {"repository", "pr_number", "request"})
+        for reply, request in zip(replies[:3], (packet, wrong_id, wrong_blob)):
+            self.assertFalse(reply.is_error)
+            actual = reply.structured_content
+            expected = read_operation(SimpleNamespace(reader=fixture.reader),
+                operation="ci-candidate-evidence", repository=REPO, pr_number=7,
+                candidate_request=request)
+            self.assertEqual(actual, json.loads(json.dumps(expected)))
+            for key in ("producer_approval_verified", "can_authorize_execution",
+                        "can_authorize_merge", "can_skip_verification"):
+                self.assertIs(actual[key], False)
+            self.assertIsNone(actual["tested_tree"])
+        self.assertEqual(replies[0].structured_content["historical_candidate_decision"]["action"],
+                         "REUSE_CANDIDATE")
+        self.assertEqual(replies[1].structured_content["status"], "UNKNOWN")
+        self.assertEqual(replies[2].structured_content["historical_candidate_decision"]["action"], "RUN")
+        self.assertTrue(replies[3].is_error)
+        self.assertNotIn("SECRET_SENTINEL", " ".join(x.text for x in replies[3].content))
+        self.assertTrue(replies[4].is_error)
 
     def test_stdio_billing_tool_status_and_strict_details_flag(self):
         _, _, replies = stdio_exchange([

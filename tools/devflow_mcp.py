@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
 from mcp import types
@@ -18,7 +19,9 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.agent_inbox import MAX_INBOX_TASKS
-from tools.ci_github_evidence import read_native_ci_observation
+from tools.ci_github_evidence import (
+    parse_native_candidate_request, read_declared_native_candidate_evidence, read_native_ci_observation,
+)
 from tools.devflow_mcp_core import DEFAULT_OWNER, default_service
 from tools.kaep_mailbox_codec import RECIPIENT_ORDER
 from tools.private_ci_billing_mcp_read import get_configured_billing_observation
@@ -435,6 +438,31 @@ def get_ci_run_evidence(repository: RepositoryName, run_id: PositiveRunID) -> di
     equivalence proof; this read cannot authorize execution or skip CI.
     """
     return read_native_ci_observation(_service().reader, repository, run_id=run_id)
+
+
+@mcp.tool(annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+def get_ci_candidate_evidence(
+    repository: RepositoryName, pr_number: PositivePRNumber,
+    request: Annotated[dict[str, Any], Field(description=(
+        "Exactly {producer: {repository_id, branch, workflow_id, workflow_path, "
+        "workflow_blob_sha, checkout_prefix, required_jobs}}. required_jobs is "
+        "an array of [job name, [required step names]]. A declaration is not approval."
+    ))],
+) -> dict[str, Any]:
+    """Observe historical native candidate checks through the existing CLI comparator.
+
+    Compare the latest complete successful native run's checkout parents/tree
+    and declared recipe to the current candidate. UNKNOWN or RUN is not success.
+    No producer approval, trusted receipt, tested tree, raw logs, execution,
+    skip or merge authority. Private owner-host receipts are not exposed.
+    """
+    try:
+        producer = parse_native_candidate_request(request)
+    except ValueError:
+        raise ToolError("INVALID_CI_CANDIDATE_REQUEST") from None
+    return read_declared_native_candidate_evidence(
+        _service().reader, repository, pr_number, producer, now=datetime.now(timezone.utc),
+    )
 
 
 if __name__ == "__main__":
