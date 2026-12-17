@@ -17,12 +17,15 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 
 from tools import ci_local_pr_job as job
 from tools import local_autorunner
 from tools.ci_github_evidence import (
     ExecutionInputs, TrustedLocalExecutionReceipt, assess_local_execution_verification,
+    read_pr_verification,
 )
+from tools.devflow_mcp_core import GitHubReader
 from tools.ci_local_python import snapshot_host_profile, verify_materialized_tree, verification_steps
 from tools.safe_dispatch_contract import parse_json_object
 
@@ -171,7 +174,7 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
 
 def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
                attempt, observed_sha256, *, now=None,
-               selected_attempt=None, selected_sha256=None):
+               selected_attempt=None, selected_sha256=None, bind_candidate=False):
     """Read-only plan for the existing fixed sandbox matrix.
 
     Each version/step has a fresh sandbox and no output dependency on other
@@ -198,7 +201,11 @@ def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
         if selected.inputs != receipt.inputs:
             raise job.JobError("SELECTED_WITNESS_INPUTS_MISMATCH")
         replacements = {(v,label):code for v,label,code in selected_steps}
-    snapshot, required = current_inputs(policy, work_root)
+    candidate = None
+    if bind_candidate:
+        snapshot, required, candidate = current_inputs(policy, work_root, bind_candidate=True)
+    else:
+        snapshot, required = current_inputs(policy, work_root)
 
     def decision(evidence):
         return assess_local_execution_verification(
@@ -225,6 +232,7 @@ def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
             "changed_inputs": [k for k in vars(required)
                                if getattr(required, k) != getattr(receipt.inputs, k)],
             "registration": "NONE", "native_ci": False,
+            **({} if candidate is None else {"candidate": candidate}),
             "can_skip_verification": False, "can_authorize_merge": False,
             "requires_source_revalidation": True}
 
@@ -255,7 +263,210 @@ def retry_missing_steps(policy, policy_path, work_root, state_dir, receipt_dir,
                               snapshot,required,result,retry=retry)
 
 
-def current_inputs(policy: job.Policy, work_root: Path):
+def _read_candidate(policy, snapshot):
+    """Keep native candidate freshness separate from the current local tree."""
+    pr_url=f"https://api.github.com/repos/{policy.repository}/pulls/{policy.pr}"
+    initial=job._native_get(policy,pr_url)
+    sha=initial.get("merge_commit_sha")
+    endpoint=f"repos/{policy.repository}/git/commits/{sha}" if job._match(job._SHA,sha) else None
+
+    def get(url, headers=None):
+        if url==pr_url:
+            return initial
+        if endpoint is not None and url=="https://api.github.com/"+endpoint:
+            return job._native_json(endpoint)
+        return job._native_get(policy,url,headers)
+
+    reader=GitHubReader(transport=get)
+    if job.read_snapshot(reader,policy)!=snapshot:
+        raise job.JobError("CURRENT_CANDIDATE_CHANGED")
+    if job._obj(initial.get("base")).get("sha")!=snapshot.base:
+        return {"status":"STALE","reason":"CANDIDATE_BASE_STALE"}
+    if endpoint is None:
+        return {"status":"UNKNOWN","reason":"CURRENT_CANDIDATE_UNAVAILABLE"}
+    observation=read_pr_verification(reader,policy.repository,policy.pr)
+    candidate=observation.get("candidate",{})
+    if (observation.get("status")!="OBSERVED" or observation.get("head_sha")!=snapshot.head
+            or observation.get("base_sha")!=snapshot.base
+            or candidate.get("status")!="OBSERVED" or candidate.get("kind")!="SYNTHETIC_MERGE"
+            or candidate.get("sha")!=sha or not job._match(job._SHA,candidate.get("tree_sha"))):
+        return {"status":"UNKNOWN","reason":"CURRENT_CANDIDATE_UNPROVEN"}
+    return candidate
+
+
+def _bind_candidate(policy, snapshot, git_repo, ancestor, measured_tree):
+    # The measured projection and full integration candidate have distinct
+    # identities. Recompute only the inexpensive full Git merge-tree for a
+    # projected recipe; never materialize extra paths or run tests again.
+    full_tree=measured_tree
+    if policy.source_roots:
+        full_tree=job._object_sha(job._git(git_repo,"merge-tree","--write-tree",
+            "--merge-base="+ancestor,snapshot.base,snapshot.head))
+        if job.project_candidate_tree(git_repo,full_tree,policy.source_roots)!=measured_tree:
+            raise job.JobError("CURRENT_CANDIDATE_PROJECTION_MISMATCH")
+    return {"kind":"LOCAL_MERGE_TREE","head_sha":snapshot.head,"base_sha":snapshot.base,
+            "tree_sha":full_tree,"measured_tree":measured_tree,
+            "source_roots":list(policy.source_roots)}
+
+
+def _native_protection(policy, snapshot):
+    """Read positive, current unprotected-branch evidence via GitHub's branch API.
+
+    The protected filter includes branch protection and rulesets. Detailed
+    rules endpoints can be plan-restricted; a denied read is not evidence.
+    Require both the exact branch and a positive filtered-list observation.
+    Bound pagination; a missing row is unknown, never an absence proof.
+    """
+    branch=job._native_get(policy,f"https://api.github.com/repos/{policy.repository}/branches/main")
+    if (branch.get("name")!="main" or job._obj(branch.get("commit")).get("sha")!=snapshot.base
+            or branch.get("protected") is not False):
+        return "PROTECTED_OR_UNKNOWN"
+    protection=branch.get("protection")
+    if protection is not None:
+        if type(protection) is not dict or ("enabled" in protection and protection["enabled"] is not False):
+            return "PROTECTED_OR_UNKNOWN"
+        checks=protection.get("required_status_checks")
+        if checks is not None and (type(checks) is not dict
+                or checks.get("enforcement_level","off")!="off"
+                or checks.get("contexts",[])!=[] or checks.get("checks",[])!=[]):
+            return "PROTECTED_OR_UNKNOWN"
+    for page in range(1,11):
+        endpoint=f"repos/{policy.repository}/branches?protected=false&per_page=100&page={page}"
+        try:
+            proc=subprocess.run([job._GH,"api","--hostname","github.com","--method","GET",
+                "-H","Accept: application/vnd.github+json",endpoint,"--jq","{branches: .}"],
+                env=job._host_env(),stdin=subprocess.DEVNULL,capture_output=True,timeout=30,check=False)
+            if proc.returncode or len(proc.stdout)>job._MAX_JSON:
+                return "BRANCH_LIST_UNAVAILABLE"
+            rows=parse_json_object(proc.stdout.decode("utf-8"),max_bytes=job._MAX_JSON).get("branches")
+        except (ValueError,OSError,RuntimeError,subprocess.SubprocessError):
+            return "BRANCH_LIST_UNAVAILABLE"
+        if (type(rows) is not list or len(rows)>100
+                or any(type(row) is not dict or type(row.get("name")) is not str
+                       or not row["name"] or row.get("protected") is not False
+                       or not job._match(job._SHA,job._obj(row.get("commit")).get("sha"))
+                       for row in rows)):
+            return "BRANCH_LIST_UNAVAILABLE"
+        if len({row["name"] for row in rows})!=len(rows):
+            return "BRANCH_LIST_AMBIGUOUS"
+        matches=[row for row in rows if row["name"]=="main"]
+        if matches:
+            return ("OBSERVED_NO_PROTECTION" if matches[0]["commit"]["sha"]==snapshot.base
+                    else "BRANCH_LIST_STALE")
+        if len(rows)<100:
+            return "UNPROTECTED_MAIN_UNPROVEN"
+    return "UNPROTECTED_MAIN_UNPROVEN"
+
+def _native_history(policy):
+    """Reuse the existing current-route guard; reject unresolved historical executions.
+
+    Earlier actual failures are not erased by a new launch refusal. Inspect
+    only the same fixed workflow/head and all attempts of earlier runs.
+    Unknown/truncated history stays HOLD. No new execution or status write.
+    """
+    suffix=f"actions/workflows/verify.yml/runs?head_sha={policy.head}&event=pull_request&per_page=100"
+    try:
+        packet=job._native_read(policy,suffix)
+        if not job.native_route_inactive(policy):
+            return "ACTIVE_OR_UNKNOWN",None
+        runs=packet.get("workflow_runs")
+        if (type(runs) is not list or not runs or type(packet.get("total_count")) is not int
+                or packet["total_count"]!=len(runs) or len(runs)>100
+                or any(type(run) is not dict or not job._positive(run.get("id"))
+                       or not job._positive(run.get("run_number"))
+                       or not job._positive(run.get("run_attempt")) or run["run_attempt"]>100
+                       or run.get("head_sha")!=policy.head or run.get("event")!="pull_request"
+                       or run.get("path")!=".github/workflows/verify.yml"
+                       or not job._repo_matches(run.get("repository"),policy)
+                       or run.get("status")!="completed"
+                       or run.get("conclusion") not in ("success","failure","cancelled") for run in runs)
+                or len({run["id"] for run in runs})!=len(runs)
+                or len({run["run_number"] for run in runs})!=len(runs)):
+            return "HISTORY_UNKNOWN",None
+        latest=max(runs,key=lambda run:run["run_number"])
+        if latest["conclusion"]!="failure":
+            return "ACTIVE_OR_UNKNOWN",None
+        for run in runs:
+            # The existing guard already verifies the sole current attempt.
+            if run is latest and run["run_attempt"]==1:
+                continue
+            jobs=job._native_read(policy,f"actions/runs/{run['id']}/jobs?filter=all&per_page=100")
+            rows=jobs.get("jobs")
+            if (type(rows) is not list or not rows or type(jobs.get("total_count")) is not int
+                    or jobs["total_count"]!=len(rows) or len(rows)>100
+                    or any(type(row) is not dict or not job._positive(row.get("id"))
+                           or row.get("run_id")!=run["id"] or row.get("head_sha")!=policy.head
+                           or not job._positive(row.get("run_attempt"))
+                           or row["run_attempt"]>run["run_attempt"]
+                           or row.get("status")!="completed" for row in rows)
+                    or len({row["id"] for row in rows})!=len(rows)
+                    or {row["run_attempt"] for row in rows}!=set(range(1,run["run_attempt"]+1))):
+                return "HISTORY_UNKNOWN",None
+            for row in rows:
+                steps=row.get("steps")
+                if (row.get("conclusion")=="success" and type(steps) is list and steps
+                        and all(type(step) is dict and step.get("status")=="completed"
+                                and step.get("conclusion") in ("success","skipped") for step in steps)):
+                    continue
+                if (row.get("conclusion") in ("failure","cancelled")
+                        and "runner_id" in row and row["runner_id"] in (None,0)
+                        and "runner_name" in row and row["runner_name"] in (None,"")
+                        and steps==[]):
+                    continue
+                return "PRIOR_EXECUTION_UNRESOLVED",None
+        if job._native_read(policy,suffix)!=packet:
+            return "HISTORY_CHANGED",None
+        return "OBSERVED_PRE_START_REFUSAL",(suffix,packet)
+    except (ValueError,TypeError,KeyError,OSError,RuntimeError,subprocess.SubprocessError):
+        return "HISTORY_UNKNOWN",None
+
+
+def operational_preflight(policy,policy_path,work_root,state_dir,receipt_dir,
+                          attempt,observed_sha256,*,now=None,
+                          selected_attempt=None,selected_sha256=None):
+    """Read-only prerequisite evidence; no admission, check or merge grant."""
+    if not policy.private:
+        raise job.JobError("PRIVATE_FIXED_ROUTE_REQUIRED")
+    result={"operational_verification":"HOLD","native_protection":"NOT_OBSERVED",
+            "native_route":"NOT_OBSERVED","requires_operational_admission":True,
+            "requires_source_revalidation":True,"registration":"NONE","native_ci":False,
+            "can_skip_verification":False,"can_authorize_merge":False}
+    # Cheap disqualifiers precede Git materialization and archive hashing.
+    initial=job.observe_snapshot(policy)
+    protection=_native_protection(policy,initial)
+    result["native_protection"]=protection
+    if protection!="OBSERVED_NO_PROTECTION":
+        return result | {"operational_reason":"NATIVE_PROTECTION_OR_RULES_UNPROVEN"}
+    native,history=_native_history(policy)
+    result["native_route"]=native
+    if history is None:
+        return result | {"operational_reason":"NATIVE_NON_EXECUTION_UNPROVEN"}
+    snapshot,_,plan=_step_plan(policy,policy_path,work_root,state_dir,receipt_dir,
+        attempt,observed_sha256,now=now,selected_attempt=selected_attempt,
+        selected_sha256=selected_sha256,bind_candidate=True)
+    result=plan | result
+    if snapshot!=initial:
+        return result | {"operational_reason":"CURRENT_CANDIDATE_CHANGED"}
+    if not result["steps"] or not all(row["action"]=="REUSE_CANDIDATE" for row in result["steps"]):
+        return result | {"operational_reason":"REQUIRED_RECIPE_STEPS_UNFULFILLED"}
+    result["all_required_recipe_steps_have_reusable_evidence"]=True
+    current=_read_candidate(policy,snapshot)
+    result["native_candidate"]=current
+    if current["status"]!="OBSERVED":
+        return result | {"operational_reason":"NATIVE_CANDIDATE_FRESHNESS_UNPROVEN"}
+    if current["tree_sha"]!=result["candidate"]["tree_sha"]:
+        return result | {"operational_reason":"CURRENT_CANDIDATE_TREE_MISMATCH"}
+    if job._native_read(policy,history[0])!=history[1]:
+        return result | {"native_route":"HISTORY_CHANGED","operational_reason":"NATIVE_NON_EXECUTION_UNPROVEN"}
+    protection=_native_protection(policy,snapshot)
+    result["native_protection"]=protection
+    if protection!="OBSERVED_NO_PROTECTION":
+        return result | {"operational_reason":"NATIVE_PROTECTION_OR_RULES_UNPROVEN"}
+    return result | {"operational_verification":"RECIPE_EVIDENCE_CANDIDATE",
+                     "operational_reason":"CURRENT_FIXED_RECIPE_AND_NATIVE_OBSERVATIONS"}
+
+
+def current_inputs(policy: job.Policy, work_root: Path, *, bind_candidate=False):
     """Recompute only identity, not the test suite or extracted runtime."""
     job._private_dir(work_root)
     before = job.observe_snapshot(policy)
@@ -288,6 +499,9 @@ def current_inputs(policy: job.Policy, work_root: Path):
             if new_tree != tree or after != job.observe_snapshot(policy):
                 raise job.JobError("REQUEST_CANDIDATE_CHANGED")
             before=after
+            git_repo,ancestor=new_git,new_ancestor
+        if bind_candidate:
+            return before,inputs,_bind_candidate(policy,before,git_repo,ancestor,tree)
     return before,inputs
 
 
@@ -401,13 +615,20 @@ def main(argv=None):
                       help="Read witnessed fixed matrix step decisions without registration")
     mode.add_argument("--retry-missing",action="store_true",
                       help="Protected one-shot retry of missing steps from an equivalent failed suite")
+    mode.add_argument("--operational-preflight",action="store_true",
+                      help="Read-only candidate and native protection observations; no merge grant")
     args=parser.parse_args(argv)
     try:
         policy=job.parse_policy(_read(args.policy,8192),args.policy_sha256)
         if (args.selected_attempt is not None or args.selected_receipt_sha256 is not None) and (
-                not args.step_plan or args.selected_attempt is None or args.selected_receipt_sha256 is None):
+                not (args.step_plan or args.operational_preflight)
+                or args.selected_attempt is None or args.selected_receipt_sha256 is None):
             raise job.JobError("SELECTED_WITNESS_READ_ONLY_REQUIRED")
-        if args.step_plan:
+        if args.operational_preflight:
+            result=operational_preflight(policy,args.policy,args.work_root,args.state_dir,
+                args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
+                selected_attempt=args.selected_attempt,selected_sha256=args.selected_receipt_sha256)
+        elif args.step_plan:
             result=assess_witnessed_steps(policy,args.policy,args.work_root,args.state_dir,
                                           args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
                                           selected_attempt=args.selected_attempt,
@@ -420,7 +641,8 @@ def main(argv=None):
                                        args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
                                        enqueue=args.enqueue_if_needed)
         print(json.dumps(result,sort_keys=True))
-        return 0 if result.get("registration")!="HOLD" else 2
+        return 0 if (result.get("registration")!="HOLD"
+                     and result.get("operational_verification")!="HOLD") else 2
     except (ValueError,TypeError,KeyError,OSError,RuntimeError):
         print('{"action":"HOLD","reason":"LOCAL_EVIDENCE_OR_CURRENT_INPUT_UNPROVEN","registration":"NONE","native_ci":false,"can_authorize_merge":false}')
         return 2
