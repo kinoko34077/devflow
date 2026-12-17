@@ -285,6 +285,8 @@ class DemandTests(unittest.TestCase):
             demand.job,"_native_json",return_value=candidate) as git:
             result=demand._read_candidate(self.p,Snapshot(HEAD,BASE))
             self.assertEqual(result["tree_sha"],TREE)
+            self.assertEqual(result["kind"],"SYNTHETIC_MERGE")
+            self.assertEqual(result["sha"],candidate["sha"])
             git.assert_called_once_with(f"repos/{self.p.repository}/git/commits/"+candidate["sha"])
             for parents in ([{"sha":OLD},{"sha":HEAD}],[{"sha":HEAD},{"sha":BASE}]):
                 git.return_value=dict(candidate,parents=parents)
@@ -337,7 +339,8 @@ class DemandTests(unittest.TestCase):
             self.assertIn("GET",run.call_args.args[0])
             for bad in (dict(branch,protected=True),dict(branch,protected=None),
                         dict(branch,commit={"sha":HEAD}),dict(branch,protection={"enabled":True}),
-                        dict(branch,protection={"required_status_checks":{"contexts":["verify"]}})):
+                        dict(branch,protection={"required_status_checks":{"contexts":["verify"]}}),
+                        dict(branch,protection={"required_status_checks":{"enforcement_level":"everyone"}})):
                 get.return_value=bad
                 run.reset_mock()
                 self.assertEqual(demand._native_protection(self.p,snap),"PROTECTED_OR_UNKNOWN")
@@ -379,14 +382,35 @@ class DemandTests(unittest.TestCase):
                 demand.job,"native_route_inactive",return_value=True) as guard:
             self.assertEqual(demand._native_history(self.p)[0],"OBSERVED_PRE_START_REFUSAL")
             self.assertIn("filter=all",str(api.call_args_list))
-            rows["jobs"][0]=dict(refused,runner_id=7,steps=[{"status":"completed","conclusion":"failure"}])
-            self.assertEqual(demand._native_history(self.p),("PRIOR_EXECUTION_UNRESOLVED",None))
+            for bad in (dict(refused,runner_id=7),dict(refused,runner_name="runner"),
+                        dict(refused,steps=[{"status":"completed","conclusion":"failure"}]),
+                        dict(refused,steps=None)):
+                with self.subTest(bad=bad):
+                    rows["jobs"][0]=bad
+                    self.assertEqual(demand._native_history(self.p),("PRIOR_EXECUTION_UNRESOLVED",None))
             rows["jobs"][0]=refused
             rows["total_count"]=3
             self.assertEqual(demand._native_history(self.p),("HISTORY_UNKNOWN",None))
             rows["total_count"]=1
             rows["jobs"]=[latest]
             self.assertEqual(demand._native_history(self.p),("HISTORY_UNKNOWN",None))
+            rows.update(total_count=2,jobs=[refused,latest])
+            for malformed in (dict(packet,total_count=2),
+                              dict(packet,workflow_runs=[dict(run,run_attempt=101)]),
+                              {"total_count":2,"workflow_runs":[run,dict(run,id=2)]},
+                              {"total_count":2,"workflow_runs":[run,dict(run,run_number=2)]}):
+                with patch.object(demand.job,"_native_read",return_value=malformed):
+                    self.assertEqual(demand._native_history(self.p),("HISTORY_UNKNOWN",None))
+            for conclusion in ("success","cancelled"):
+                with patch.object(demand.job,"_native_read",return_value=dict(packet,
+                        workflow_runs=[dict(run,conclusion=conclusion)])):
+                    self.assertEqual(demand._native_history(self.p),("ACTIVE_OR_UNKNOWN",None))
+            with patch.object(demand.job,"_native_read",side_effect=[packet,rows,dict(packet,total_count=2)]):
+                self.assertEqual(demand._native_history(self.p),("HISTORY_CHANGED",None))
+            single=dict(packet,workflow_runs=[dict(run,run_attempt=1)])
+            with patch.object(demand.job,"_native_read",return_value=single) as single_read:
+                self.assertEqual(demand._native_history(self.p)[0],"OBSERVED_PRE_START_REFUSAL")
+                self.assertEqual(single_read.call_count,2)
             guard.return_value=False
             self.assertEqual(demand._native_history(self.p),("ACTIVE_OR_UNKNOWN",None))
 
@@ -414,6 +438,13 @@ class DemandTests(unittest.TestCase):
             self.assertFalse(result["can_skip_verification"])
             self.assertTrue(result["requires_operational_admission"])
             self.assertTrue(result["requires_source_revalidation"])
+            with patch.object(demand.job,"observe_snapshot") as observe:
+                with self.assertRaisesRegex(JobError,"PRIVATE_FIXED_ROUTE_REQUIRED"):
+                    demand.operational_preflight(replace(self.p,private=False),*self.args[1:],now=self.now)
+                observe.assert_not_called()
+            with patch.object(demand.job,"observe_snapshot",return_value=Snapshot(HEAD,"f"*40)):
+                self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
+                                 "CURRENT_CANDIDATE_CHANGED")
             read.return_value={"status":"STALE"}
             result=demand.operational_preflight(*self.args,now=self.now)
             self.assertEqual(result["operational_reason"],"NATIVE_CANDIDATE_FRESHNESS_UNPROVEN")
@@ -448,6 +479,30 @@ class DemandTests(unittest.TestCase):
             read.assert_not_called()
             reg.assert_not_called()
 
+
+    def test_operational_preflight_cli_exit_status_and_no_registration(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        argv=["--policy",str(self.policy_path),"--policy-sha256",self.p.digest,
+              "--state-dir",str(self.root),"--work-root",str(self.root),"--receipt-dir",str(self.root),
+              "--observed-attempt","a"*64,"--observed-receipt-sha256","b"*64,
+              "--operational-preflight"]
+        with patch.object(demand,"_read",return_value=b"policy"),patch.object(
+                demand.job,"parse_policy",return_value=self.p),patch.object(
+                demand,"operational_preflight") as preflight,patch.object(
+                demand.job,"register_request") as reg:
+            for status,expected in (("HOLD",2),("RECIPE_EVIDENCE_CANDIDATE",0)):
+                value={"operational_verification":status,"registration":"NONE",
+                       "native_ci":False,"can_authorize_merge":False}
+                preflight.return_value=value
+                out=StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(demand.main(argv),expected)
+                self.assertEqual(json.loads(out.getvalue()),value)
+            preflight.side_effect=JobError("fixture")
+            with redirect_stdout(StringIO()):
+                self.assertEqual(demand.main(argv),2)
+            reg.assert_not_called()
 
     def test_retry_missing_uses_existing_registration_and_only_missing_steps(self):
         from tools import ci_local_pr_job as job
