@@ -312,15 +312,20 @@ class DemandTests(unittest.TestCase):
             with self.assertRaisesRegex(JobError,"CURRENT_CANDIDATE_PROJECTION_MISMATCH"):
                 demand._bind_candidate(projected,snap,self.root,BASE,"0"*40)
 
-    def test_native_protection_requires_explicit_branch_and_empty_rules(self):
+    def test_native_protection_requires_positive_current_unprotected_branch(self):
+        import json
         from subprocess import CompletedProcess
         snap=Snapshot(HEAD,BASE)
-        branch={"name":"main","commit":{"sha":BASE},"protected":False,
-                "protection":{"enabled":False,"required_status_checks":{"enforcement_level":"off","contexts":[]}}}
+        row={"name":"main","commit":{"sha":BASE},"protected":False}
+        branch=dict(row,protection={"enabled":False,"required_status_checks":
+                    {"enforcement_level":"off","contexts":[],"checks":[]}})
+        def response(rows,code=0):
+            return CompletedProcess([],code,json.dumps({"branches":rows}).encode(),b"")
         with patch.object(demand.job,"_native_get",return_value=branch) as get,patch.object(
-                demand.subprocess,"run",return_value=CompletedProcess([],0,b'{"rules":[]}',b'')) as run:
+                demand.subprocess,"run",return_value=response([row])) as run:
             self.assertEqual(demand._native_protection(self.p,snap),"OBSERVED_NO_PROTECTION")
-            self.assertIn(f"repos/{self.p.repository}/rules/branches/main?per_page=100",run.call_args.args[0])
+            self.assertIn(f"repos/{self.p.repository}/branches?protected=false&per_page=100&page=1",
+                          run.call_args.args[0])
             self.assertIn("GET",run.call_args.args[0])
             for bad in (dict(branch,protected=True),dict(branch,protected=None),
                         dict(branch,commit={"sha":HEAD}),dict(branch,protection={"enabled":True}),
@@ -330,10 +335,25 @@ class DemandTests(unittest.TestCase):
                 self.assertEqual(demand._native_protection(self.p,snap),"PROTECTED_OR_UNKNOWN")
                 run.assert_not_called()
             get.return_value=branch
-            for code,raw,expected in ((0,b'{"rules":[{"type":"required_status_checks"}]}',"ACTIVE_RULES_PRESENT"),
-                                      (1,b'',"RULES_UNAVAILABLE"),(0,b'{"rules":null}',"RULES_UNAVAILABLE")):
-                run.return_value=CompletedProcess([],code,raw,b'')
+            for rows,code,expected in (([],0,"UNPROTECTED_MAIN_UNPROVEN"),
+                    (None,0,"BRANCH_LIST_UNAVAILABLE"),([row],1,"BRANCH_LIST_UNAVAILABLE"),
+                    ([dict(row,protected=True)],0,"BRANCH_LIST_UNAVAILABLE"),
+                    ([dict(row,commit={"sha":HEAD})],0,"BRANCH_LIST_STALE"),
+                    ([row,row],0,"BRANCH_LIST_AMBIGUOUS"),
+                    ([dict(row,name="other")],0,"UNPROTECTED_MAIN_UNPROVEN")):
+                run.return_value=response(rows,code)
                 self.assertEqual(demand._native_protection(self.p,snap),expected)
+            full=[dict(row,name=f"branch-{i}") for i in range(100)]
+            run.reset_mock()
+            run.side_effect=[response(full),response([row])]
+            self.assertEqual(demand._native_protection(self.p,snap),"OBSERVED_NO_PROTECTION")
+            self.assertEqual(run.call_count,2)
+            self.assertIn(f"repos/{self.p.repository}/branches?protected=false&per_page=100&page=2",
+                          run.call_args.args[0])
+            run.reset_mock()
+            run.side_effect=[response(full)]*10
+            self.assertEqual(demand._native_protection(self.p,snap),"UNPROTECTED_MAIN_UNPROVEN")
+            self.assertEqual(run.call_count,10)
 
     def test_operational_preflight_is_read_only_and_holds_unknown_or_missing(self):
         candidate={"kind":"SYNTHETIC_MERGE","sha":"e"*40,"tree_sha":TREE}
@@ -358,7 +378,7 @@ class DemandTests(unittest.TestCase):
             read.return_value=dict(candidate,sha="f"*40)
             self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
                              "CURRENT_CANDIDATE_CHANGED")
-            protection.return_value="RULES_UNAVAILABLE"
+            protection.return_value="BRANCH_LIST_UNAVAILABLE"
             self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_verification"],"HOLD")
             protection.reset_mock()
             native.return_value=False

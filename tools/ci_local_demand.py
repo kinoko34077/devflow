@@ -313,12 +313,12 @@ def _bind_candidate(policy, snapshot, git_repo, ancestor, measured_tree):
 
 
 def _native_protection(policy, snapshot):
-    """Read only the bounded initial route: explicit unprotected main + no active rules.
+    """Read positive, current unprotected-branch evidence via GitHub's branch API.
 
-    Reuse authenticated gh and fixed endpoint boundaries. The rules endpoint
-    returns a list, so wrap that single list with gh's fixed jq expression.
-    A nonempty first page is already sufficient to exclude this route.
-    Missing/denied/ambiguous reads are never evidence of no protection.
+    The protected filter includes branch protection and rulesets. Detailed
+    rules endpoints can be plan-restricted; a denied read is not evidence.
+    Require both the exact branch and a positive filtered-list observation.
+    Bound pagination; a missing row is unknown, never an absence proof.
     """
     branch=job._native_get(policy,f"https://api.github.com/repos/{policy.repository}/branches/main")
     if (branch.get("name")!="main" or job._obj(branch.get("commit")).get("sha")!=snapshot.base
@@ -333,20 +333,32 @@ def _native_protection(policy, snapshot):
                 or checks.get("enforcement_level","off")!="off"
                 or checks.get("contexts",[])!=[] or checks.get("checks",[])!=[]):
             return "PROTECTED_OR_UNKNOWN"
-    endpoint=f"repos/{policy.repository}/rules/branches/main?per_page=100"
-    try:
-        proc=subprocess.run([job._GH,"api","--hostname","github.com","--method","GET",
-            "-H","Accept: application/vnd.github+json",endpoint,"--jq","{rules: .}"],
-            env=job._host_env(),stdin=subprocess.DEVNULL,capture_output=True,timeout=30,check=False)
-        if proc.returncode or len(proc.stdout)>job._MAX_JSON:
-            return "RULES_UNAVAILABLE"
-        rules=parse_json_object(proc.stdout.decode("utf-8"),max_bytes=job._MAX_JSON).get("rules")
-    except (ValueError,OSError,RuntimeError,subprocess.SubprocessError):
-        return "RULES_UNAVAILABLE"
-    if type(rules) is not list:
-        return "RULES_UNAVAILABLE"
-    return "OBSERVED_NO_PROTECTION" if not rules else "ACTIVE_RULES_PRESENT"
-
+    for page in range(1,11):
+        endpoint=f"repos/{policy.repository}/branches?protected=false&per_page=100&page={page}"
+        try:
+            proc=subprocess.run([job._GH,"api","--hostname","github.com","--method","GET",
+                "-H","Accept: application/vnd.github+json",endpoint,"--jq","{branches: .}"],
+                env=job._host_env(),stdin=subprocess.DEVNULL,capture_output=True,timeout=30,check=False)
+            if proc.returncode or len(proc.stdout)>job._MAX_JSON:
+                return "BRANCH_LIST_UNAVAILABLE"
+            rows=parse_json_object(proc.stdout.decode("utf-8"),max_bytes=job._MAX_JSON).get("branches")
+        except (ValueError,OSError,RuntimeError,subprocess.SubprocessError):
+            return "BRANCH_LIST_UNAVAILABLE"
+        if (type(rows) is not list or len(rows)>100
+                or any(type(row) is not dict or type(row.get("name")) is not str
+                       or not row["name"] or row.get("protected") is not False
+                       or not job._match(job._SHA,job._obj(row.get("commit")).get("sha"))
+                       for row in rows)):
+            return "BRANCH_LIST_UNAVAILABLE"
+        if len({row["name"] for row in rows})!=len(rows):
+            return "BRANCH_LIST_AMBIGUOUS"
+        matches=[row for row in rows if row["name"]=="main"]
+        if matches:
+            return ("OBSERVED_NO_PROTECTION" if matches[0]["commit"]["sha"]==snapshot.base
+                    else "BRANCH_LIST_STALE")
+        if len(rows)<100:
+            return "UNPROTECTED_MAIN_UNPROVEN"
+    return "UNPROTECTED_MAIN_UNPROVEN"
 
 def operational_preflight(policy,policy_path,work_root,state_dir,receipt_dir,
                           attempt,observed_sha256,*,now=None,
