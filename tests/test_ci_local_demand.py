@@ -105,6 +105,446 @@ class DemandTests(unittest.TestCase):
         with self.assertRaisesRegex(JobError,"WITNESS_STEPS_INVALID"):
             demand.witnessed_receipt(*args[:-1],hashlib.sha256(path.read_bytes()).hexdigest(),now=self.now)
 
+    def test_completed_failed_suite_step_plan_uses_same_witness_and_current_inputs(self):
+        import dataclasses
+        from tools import ci_local_pr_job as job
+        from contextlib import redirect_stdout
+        import io
+
+        spec=job.request_spec(self.p,self.policy_path,self.root,self.root,
+                              expected_base=BASE,recipe_sha256=self.inputs.recipe_sha256,
+                              cwd=self.root,expected_inputs=self.inputs)
+        attempt=spec["id"]
+        path=self.root/(attempt+".json")
+        steps=[{"version":v,"step":label,"exit_code":1 if label=="unit" else 0,
+                "output_sha256":"a"*64,"tests":1 if label=="unit" else None}
+               for v in self.p.recipe.versions for label,_ in demand.verification_steps(self.p.recipe)]
+        value={"schema":"local-ci-measurement.v3","guarantee":demand._GUARANTEE,
+            "repository":self.p.repository,"repository_id":self.p.repository_id,"pr":self.p.pr,
+            "head":HEAD,"base":BASE,"merge_base":BASE,"policy_sha256":self.p.digest,
+            "runtime_archives":{a.version:a.sha256 for a in self.p.assets},
+            "completed_at":"2026-12-05T11:00:01.500+00:00",
+            "local_execution_inputs":dataclasses.asdict(self.inputs),
+            "native_ci":False,"can_authorize_merge":False,"trusted_collector":False,
+            "measurement":{"tree_sha":TREE,"workflow_blob":self.p.recipe.workflow_blob,
+                "native_ci":False,"can_authorize_merge":False,"all_steps_success":False,
+                "steps":steps}}
+        state={"slot":"once","status":"FAILED","attempts":1,"exit_code":1,
+               "started_at":"2026-12-05T11:00:00+00:00","finished_at":"2026-12-05T11:00:01+00:00"}
+        def write(path,obj):
+            path.write_text(json.dumps(obj))
+            path.chmod(0o600)
+        write(self.root/"jobs.json",{"schema_version":1,"jobs":[spec]})
+        write(self.root/"state.json",{attempt:state})
+        write(path,value)
+        digest=lambda: hashlib.sha256(path.read_bytes()).hexdigest()
+        args=(self.p,self.policy_path,self.root,self.root,self.root,attempt,digest())
+        with self.assertRaisesRegex(JobError,"WITNESS_ATTEMPT_NOT_SUCCESSFUL"):
+            demand.witnessed_receipt(*args,now=self.now)
+        with patch.object(demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),self.inputs)) as measure, patch.object(
+                demand.job,"register_request") as reg, patch.object(demand.job,"parse_policy",return_value=self.p):
+            result=demand.assess_witnessed_steps(*args,now=self.now)
+            self.assertEqual(result["suite"]["action"],"RUN")
+            self.assertEqual([s["action"] for s in result["steps"]],
+                ["RUN" if s["step"]=="unit" else "REUSE_CANDIDATE" for s in steps])
+            self.assertEqual(len({s["guarantee"] for s in result["steps"]}),len(steps))
+            self.assertFalse(result["can_skip_verification"])
+            self.assertFalse(result["can_authorize_merge"])
+            self.assertEqual(result["registration"],"NONE")
+            measure.assert_called_once()
+            write(self.policy_path,{})
+            output=io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(demand.main(["--policy",str(self.policy_path),
+                    "--policy-sha256",self.p.digest,"--state-dir",str(self.root),
+                    "--work-root",str(self.root),"--receipt-dir",str(self.root),
+                    "--observed-attempt",attempt,"--observed-receipt-sha256",digest(),
+                    "--step-plan"]),0)
+            self.assertEqual(json.loads(output.getvalue())["steps"][0]["action"],"RUN")
+            measure.return_value=(Snapshot(HEAD,BASE),replace(self.inputs,tree_sha="a"*40))
+            changed=demand.assess_witnessed_steps(*args,now=self.now)
+            self.assertEqual(changed["changed_inputs"],["tree_sha"])
+            self.assertTrue(all(s["action"]=="RUN" for s in changed["steps"]))
+            reg.assert_not_called()
+
+        # A second, independently pinned receipt is usable only for its
+        # exact linked failed steps. Keep the original suite failure visible.
+        retry=job.RetrySelection(attempt,digest(),tuple((s["version"],s["step"]) for s in steps if s["exit_code"]))
+        selected_spec=job.request_spec(self.p,self.policy_path,self.root,self.root,
+            expected_base=BASE,recipe_sha256=self.inputs.recipe_sha256,cwd=self.root,
+            expected_inputs=self.inputs,retry=retry)
+        selected_id=selected_spec["id"]
+        selected_path=self.root/(selected_id+".json")
+        selected=dict(value,schema="local-ci-selected-measurement.v1",retry=dataclasses.asdict(retry),
+            selected_steps_success=True,completed_at="2026-12-05T11:00:03.500+00:00",
+            measurement=dict(value["measurement"],steps=[dict(s,exit_code=0) for s in steps if s["exit_code"]]))
+        selected_state=dict(state,status="SUCCESS",exit_code=0,
+            started_at="2026-12-05T11:00:02+00:00",finished_at="2026-12-05T11:00:03+00:00")
+        states={attempt:state,selected_id:selected_state}
+        write(self.root/"jobs.json",{"schema_version":1,"jobs":[spec,selected_spec]})
+        write(self.root/"state.json",states)
+        def selected_digest():
+            return hashlib.sha256(selected_path.read_bytes()).hexdigest()
+        write(selected_path,selected)
+        def composed():
+            return demand.assess_witnessed_steps(*args,now=self.now,
+                selected_attempt=selected_id,selected_sha256=selected_digest())
+        with patch.object(demand,"current_inputs",return_value=(Snapshot(HEAD,BASE),self.inputs)) as measure,patch.object(
+                job,"register_request") as reg,patch.object(job,"parse_policy",return_value=self.p):
+            combined=composed()
+            self.assertTrue(combined["all_required_steps_have_reusable_evidence"])
+            self.assertEqual(combined["suite"]["action"],"RUN")
+            self.assertEqual(combined["selected_execution"]["outcome"],"success")
+            self.assertFalse(combined["can_skip_verification"])
+            self.assertFalse(combined["can_authorize_merge"])
+            for row in combined["steps"]:
+                self.assertEqual(row["action"],"REUSE_CANDIDATE")
+                expected=selected_digest() if row["step"]=="unit" else digest()
+                self.assertTrue(any(expected in ref for ref in row["evidence_refs"]))
+            measure.assert_called_once()
+            output=io.StringIO()
+            argv=["--policy",str(self.policy_path),"--policy-sha256",self.p.digest,
+                  "--state-dir",str(self.root),"--work-root",str(self.root),"--receipt-dir",str(self.root),
+                  "--observed-attempt",attempt,"--observed-receipt-sha256",digest(),
+                  "--selected-attempt",selected_id,"--selected-receipt-sha256",selected_digest()]
+            with redirect_stdout(output):
+                self.assertEqual(demand.main(argv+["--step-plan"]),0)
+            self.assertTrue(json.loads(output.getvalue())["all_required_steps_have_reusable_evidence"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(demand.main(argv+["--retry-missing"]),2)
+                self.assertEqual(demand.main(argv[:-2]+["--step-plan"]),2)
+            measure.return_value=(Snapshot(HEAD,BASE),replace(self.inputs,tree_sha="a"*40))
+            changed=composed()
+            self.assertFalse(changed["all_required_steps_have_reusable_evidence"])
+            self.assertTrue(all(row["action"]=="RUN" for row in changed["steps"]))
+            measure.return_value=(Snapshot(HEAD,BASE),self.inputs)
+            failed=dict(selected,selected_steps_success=False,measurement=dict(selected["measurement"],
+                steps=[dict(s,exit_code=1) for s in selected["measurement"]["steps"]]))
+            write(self.root/"state.json",dict(states,**{selected_id:dict(selected_state,status="FAILED",exit_code=1)}))
+            write(selected_path,failed)
+            combined=composed()
+            self.assertFalse(combined["all_required_steps_have_reusable_evidence"])
+            self.assertEqual(combined["steps"][0]["action"],"RUN")
+            self.assertEqual(combined["selected_execution"]["outcome"],"failure")
+            reg.assert_not_called()
+        write(self.root/"state.json",states)
+        with patch.object(demand,"current_inputs") as measure:
+            for bad in (dict(selected,retry=dict(dataclasses.asdict(retry),witness_sha256="0"*64)),
+                        dict(selected,selected_steps_success=False),
+                        dict(selected,schema="local-ci-measurement.v3"),
+                        dict(selected,measurement=dict(selected["measurement"],all_steps_success=True)),
+                        dict(selected,measurement=dict(selected["measurement"],steps=[])),
+                        dict(selected,local_execution_inputs=dataclasses.asdict(replace(self.inputs,tree_sha="a"*40)))):
+                with self.subTest(bad=bad):
+                    write(selected_path,bad)
+                    with self.assertRaises(JobError):
+                        composed()
+            write(selected_path,selected)
+            with self.assertRaisesRegex(JobError,"WITNESS_DIGEST_MISMATCH"):
+                demand.assess_witnessed_steps(*args,now=self.now,
+                    selected_attempt=selected_id,selected_sha256="0"*64)
+            write(self.root/"jobs.json",{"schema_version":1,"jobs":[spec]})
+            with self.assertRaises(JobError):
+                composed()
+            measure.assert_not_called()
+        write(self.root/"state.json",{attempt:state})
+
+        # A generic failure, timeout or incomplete matrix never grants
+        # per-step evidence, even when some entries claim success.
+        with patch.object(demand,"current_inputs") as measure:
+            for status,code in (("FAILED",2),("FAILED",124),("RUNNING",1),("SUCCESS",0)):
+                with self.subTest(status=status,code=code):
+                    write(self.root/"state.json",{attempt:dict(state,status=status,exit_code=code)})
+                    with self.assertRaises(JobError):
+                        demand.assess_witnessed_steps(*args,now=self.now)
+            write(self.root/"state.json",{attempt:state})
+            for rows in (steps[:-1],list(reversed(steps)),[dict(s,exit_code=0) for s in steps]):
+                with self.subTest(rows=rows):
+                    value["measurement"]["steps"]=rows
+                    write(path,value)
+                    with self.assertRaisesRegex(JobError,"WITNESS_STEPS_INVALID"):
+                        demand.assess_witnessed_steps(*args[:-1],digest(),now=self.now)
+            with self.assertRaisesRegex(JobError,"WITNESS_DIGEST_MISMATCH"):
+                demand.assess_witnessed_steps(*args,now=self.now)
+            measure.assert_not_called()
+
+    def test_native_candidate_observes_exact_pr_parents_and_current_branch(self):
+        from tests.test_ci_local_pr_job import pr_data, OLD
+        data=pr_data()
+        data["base"]["sha"]=BASE
+        data["merge_commit_sha"]="e"*40
+        candidate={"sha":"e"*40,"tree":{"sha":TREE},"parents":[{"sha":BASE},{"sha":HEAD}]}
+        branch={"name":"main","commit":{"sha":BASE}}
+        def read(policy,url,headers=None):
+            if url.endswith(f"/pulls/{self.p.pr}"):
+                return data
+            if url.endswith("/branches/main"):
+                return branch
+            raise AssertionError("unexpected URL")
+        with patch.object(demand.job,"_native_get",side_effect=read),patch.object(
+            demand.job,"_native_json",return_value=candidate) as git:
+            result=demand._read_candidate(self.p,Snapshot(HEAD,BASE))
+            self.assertEqual(result["tree_sha"],TREE)
+            self.assertEqual(result["kind"],"SYNTHETIC_MERGE")
+            self.assertEqual(result["sha"],candidate["sha"])
+            git.assert_called_once_with(f"repos/{self.p.repository}/git/commits/"+candidate["sha"])
+            for parents in ([{"sha":OLD},{"sha":HEAD}],[{"sha":HEAD},{"sha":BASE}]):
+                git.return_value=dict(candidate,parents=parents)
+                self.assertEqual(demand._read_candidate(self.p,Snapshot(HEAD,BASE))["status"],"UNKNOWN")
+            git.reset_mock()
+            data["base"]["sha"]=OLD
+            self.assertEqual(demand._read_candidate(self.p,Snapshot(HEAD,BASE))["status"],"STALE")
+            git.assert_not_called()
+            data["base"]["sha"]=BASE
+            data["merge_commit_sha"]=None
+            self.assertEqual(demand._read_candidate(self.p,Snapshot(HEAD,BASE))["status"],"UNKNOWN")
+            git.assert_not_called()
+            branch["commit"]["sha"]=OLD
+            with self.assertRaisesRegex(JobError,"CURRENT_CANDIDATE_CHANGED"):
+                demand._read_candidate(self.p,Snapshot(HEAD,BASE))
+
+    def test_bound_candidate_requires_full_tree_and_projection(self):
+        snap=Snapshot(HEAD,BASE)
+        with patch.object(demand,"_read_candidate") as read,patch.object(
+            demand.job,"_git") as git,patch.object(demand.job,"project_candidate_tree") as project:
+            result=demand._bind_candidate(self.p,snap,self.root,BASE,TREE)
+            self.assertEqual(result["tree_sha"],TREE)
+            self.assertEqual(result["kind"],"LOCAL_MERGE_TREE")
+            self.assertEqual(result["base_sha"],BASE)
+            git.assert_not_called()
+            projected=replace(self.p,source_roots=(".github","src","tests"))
+            git.return_value=(TREE+"\n").encode()
+            project.return_value="f"*40
+            result=demand._bind_candidate(projected,snap,self.root,BASE,"f"*40)
+            self.assertEqual(result["measured_tree"],"f"*40)
+            self.assertEqual(result["tree_sha"],TREE)
+            with self.assertRaisesRegex(JobError,"CURRENT_CANDIDATE_PROJECTION_MISMATCH"):
+                demand._bind_candidate(projected,snap,self.root,BASE,"0"*40)
+            read.assert_not_called()
+
+    def test_native_protection_requires_positive_current_unprotected_branch(self):
+        import json
+        from subprocess import CompletedProcess
+        snap=Snapshot(HEAD,BASE)
+        row={"name":"main","commit":{"sha":BASE},"protected":False}
+        branch=dict(row,protection={"enabled":False,"required_status_checks":
+                    {"enforcement_level":"off","contexts":[],"checks":[]}})
+        def response(rows,code=0):
+            return CompletedProcess([],code,json.dumps({"branches":rows}).encode(),b"")
+        with patch.object(demand.job,"_native_get",return_value=branch) as get,patch.object(
+                demand.subprocess,"run",return_value=response([row])) as run:
+            self.assertEqual(demand._native_protection(self.p,snap),"OBSERVED_NO_PROTECTION")
+            self.assertIn(f"repos/{self.p.repository}/branches?protected=false&per_page=100&page=1",
+                          run.call_args.args[0])
+            self.assertIn("GET",run.call_args.args[0])
+            for bad in (dict(branch,protected=True),dict(branch,protected=None),
+                        dict(branch,commit={"sha":HEAD}),dict(branch,protection={"enabled":True}),
+                        dict(branch,protection={"required_status_checks":{"contexts":["verify"]}}),
+                        dict(branch,protection={"required_status_checks":{"enforcement_level":"everyone"}})):
+                get.return_value=bad
+                run.reset_mock()
+                self.assertEqual(demand._native_protection(self.p,snap),"PROTECTED_OR_UNKNOWN")
+                run.assert_not_called()
+            get.return_value=branch
+            for rows,code,expected in (([],0,"UNPROTECTED_MAIN_UNPROVEN"),
+                    (None,0,"BRANCH_LIST_UNAVAILABLE"),([row],1,"BRANCH_LIST_UNAVAILABLE"),
+                    ([dict(row,protected=True)],0,"BRANCH_LIST_UNAVAILABLE"),
+                    ([dict(row,commit={"sha":HEAD})],0,"BRANCH_LIST_STALE"),
+                    ([row,row],0,"BRANCH_LIST_AMBIGUOUS"),
+                    ([dict(row,name="other")],0,"UNPROTECTED_MAIN_UNPROVEN")):
+                run.return_value=response(rows,code)
+                self.assertEqual(demand._native_protection(self.p,snap),expected)
+            full=[dict(row,name=f"branch-{i}") for i in range(100)]
+            run.reset_mock()
+            run.side_effect=[response(full),response([row])]
+            self.assertEqual(demand._native_protection(self.p,snap),"OBSERVED_NO_PROTECTION")
+            self.assertEqual(run.call_count,2)
+            self.assertIn(f"repos/{self.p.repository}/branches?protected=false&per_page=100&page=2",
+                          run.call_args.args[0])
+            run.reset_mock()
+            run.side_effect=[response(full)]*10
+            self.assertEqual(demand._native_protection(self.p,snap),"UNPROTECTED_MAIN_UNPROVEN")
+            self.assertEqual(run.call_count,10)
+
+    def test_native_history_preserves_prior_started_failures_and_rejects_incomplete_reads(self):
+        from tests.test_ci_local_pr_job import pr_data
+        repo=pr_data()["base"]["repo"]
+        run={"id":1,"run_number":1,"run_attempt":2,"head_sha":HEAD,"event":"pull_request",
+             "path":".github/workflows/verify.yml","repository":repo,"status":"completed","conclusion":"failure"}
+        packet={"total_count":1,"workflow_runs":[run]}
+        refused={"id":11,"run_id":1,"run_attempt":1,"head_sha":HEAD,"status":"completed",
+                 "conclusion":"failure","runner_id":0,"runner_name":None,"steps":[]}
+        latest=dict(refused,id=12,run_attempt=2)
+        rows={"total_count":2,"jobs":[refused,latest]}
+        def read(policy,suffix):
+            return rows if "/jobs?" in suffix else packet
+        with patch.object(demand.job,"_native_read",side_effect=read) as api,patch.object(
+                demand.job,"native_route_inactive",return_value=True) as guard:
+            self.assertEqual(demand._native_history(self.p)[0],"OBSERVED_PRE_START_REFUSAL")
+            self.assertIn("filter=all",str(api.call_args_list))
+            for bad in (dict(refused,runner_id=7),dict(refused,runner_name="runner"),
+                        dict(refused,steps=[{"status":"completed","conclusion":"failure"}]),
+                        dict(refused,steps=None)):
+                with self.subTest(bad=bad):
+                    rows["jobs"][0]=bad
+                    self.assertEqual(demand._native_history(self.p),("PRIOR_EXECUTION_UNRESOLVED",None))
+            rows["jobs"][0]=refused
+            rows["total_count"]=3
+            self.assertEqual(demand._native_history(self.p),("HISTORY_UNKNOWN",None))
+            rows["total_count"]=1
+            rows["jobs"]=[latest]
+            self.assertEqual(demand._native_history(self.p),("HISTORY_UNKNOWN",None))
+            rows.update(total_count=2,jobs=[refused,latest])
+            for malformed in (dict(packet,total_count=2),
+                              dict(packet,workflow_runs=[dict(run,run_attempt=101)]),
+                              {"total_count":2,"workflow_runs":[run,dict(run,id=2)]},
+                              {"total_count":2,"workflow_runs":[run,dict(run,run_number=2)]}):
+                with patch.object(demand.job,"_native_read",return_value=malformed):
+                    self.assertEqual(demand._native_history(self.p),("HISTORY_UNKNOWN",None))
+            for conclusion in ("success","cancelled"):
+                with patch.object(demand.job,"_native_read",return_value=dict(packet,
+                        workflow_runs=[dict(run,conclusion=conclusion)])):
+                    self.assertEqual(demand._native_history(self.p),("ACTIVE_OR_UNKNOWN",None))
+            with patch.object(demand.job,"_native_read",side_effect=[packet,rows,dict(packet,total_count=2)]):
+                self.assertEqual(demand._native_history(self.p),("HISTORY_CHANGED",None))
+            single=dict(packet,workflow_runs=[dict(run,run_attempt=1)])
+            with patch.object(demand.job,"_native_read",return_value=single) as single_read:
+                self.assertEqual(demand._native_history(self.p)[0],"OBSERVED_PRE_START_REFUSAL")
+                self.assertEqual(single_read.call_count,2)
+            guard.return_value=False
+            self.assertEqual(demand._native_history(self.p),("ACTIVE_OR_UNKNOWN",None))
+
+    def test_operational_preflight_is_read_only_and_holds_unknown_or_missing(self):
+        candidate={"kind":"LOCAL_MERGE_TREE","tree_sha":TREE}
+        native_candidate={"status":"OBSERVED","kind":"SYNTHETIC_MERGE","sha":"e"*40,"tree_sha":TREE}
+        row={"action":"REUSE_CANDIDATE"}
+        plan={"steps":[row],"candidate":candidate,"registration":"NONE","native_ci":False,
+              "can_skip_verification":False,"can_authorize_merge":False,"requires_source_revalidation":True}
+        snap=Snapshot(HEAD,BASE)
+        packet={"workflow_runs":[]}
+        def planned(*args,**kwargs):
+            self.assertTrue(kwargs["bind_candidate"])
+            return snap,self.inputs,dict(plan)
+        with patch.object(demand.job,"observe_snapshot",return_value=snap),patch.object(
+            demand,"_step_plan",side_effect=planned) as measure,patch.object(
+            demand,"_native_history",return_value=("OBSERVED_PRE_START_REFUSAL",("fixed",packet))) as native,patch.object(
+            demand.job,"_native_read",return_value=packet) as api,patch.object(
+            demand,"_native_protection",return_value="OBSERVED_NO_PROTECTION") as protection,patch.object(
+            demand,"_read_candidate",return_value=native_candidate) as read,patch.object(
+            demand.job,"register_request") as reg:
+            result=demand.operational_preflight(*self.args,now=self.now)
+            self.assertEqual(result["operational_verification"],"RECIPE_EVIDENCE_CANDIDATE")
+            self.assertFalse(result["can_authorize_merge"])
+            self.assertFalse(result["can_skip_verification"])
+            self.assertTrue(result["requires_operational_admission"])
+            self.assertTrue(result["requires_source_revalidation"])
+            with patch.object(demand.job,"observe_snapshot") as observe:
+                with self.assertRaisesRegex(JobError,"PRIVATE_FIXED_ROUTE_REQUIRED"):
+                    demand.operational_preflight(replace(self.p,private=False),*self.args[1:],now=self.now)
+                observe.assert_not_called()
+            with patch.object(demand.job,"observe_snapshot",return_value=Snapshot(HEAD,"f"*40)):
+                self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
+                                 "CURRENT_CANDIDATE_CHANGED")
+            read.return_value={"status":"STALE"}
+            result=demand.operational_preflight(*self.args,now=self.now)
+            self.assertEqual(result["operational_reason"],"NATIVE_CANDIDATE_FRESHNESS_UNPROVEN")
+            self.assertTrue(result["all_required_recipe_steps_have_reusable_evidence"])
+            self.assertEqual(result["candidate"]["tree_sha"],TREE)
+            read.return_value=dict(native_candidate,tree_sha="f"*40)
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
+                             "CURRENT_CANDIDATE_TREE_MISMATCH")
+            read.return_value=native_candidate
+            api.return_value={"workflow_runs":[{}]}
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["native_route"],"HISTORY_CHANGED")
+            api.return_value=packet
+            protection.side_effect=["OBSERVED_NO_PROTECTION","PROTECTED_OR_UNKNOWN"]
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_verification"],"HOLD")
+            protection.side_effect=None
+            protection.return_value="BRANCH_LIST_UNAVAILABLE"
+            measure.reset_mock()
+            native.reset_mock()
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_verification"],"HOLD")
+            measure.assert_not_called()
+            native.assert_not_called()
+            protection.return_value="OBSERVED_NO_PROTECTION"
+            native.return_value=("ACTIVE_OR_UNKNOWN",None)
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
+                             "NATIVE_NON_EXECUTION_UNPROVEN")
+            measure.assert_not_called()
+            native.return_value=("OBSERVED_PRE_START_REFUSAL",("fixed",packet))
+            plan["steps"]=[{"action":"RUN"}]
+            read.reset_mock()
+            self.assertEqual(demand.operational_preflight(*self.args,now=self.now)["operational_reason"],
+                             "REQUIRED_RECIPE_STEPS_UNFULFILLED")
+            read.assert_not_called()
+            reg.assert_not_called()
+
+
+    def test_operational_preflight_cli_exit_status_and_no_registration(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        argv=["--policy",str(self.policy_path),"--policy-sha256",self.p.digest,
+              "--state-dir",str(self.root),"--work-root",str(self.root),"--receipt-dir",str(self.root),
+              "--observed-attempt","a"*64,"--observed-receipt-sha256","b"*64,
+              "--operational-preflight"]
+        with patch.object(demand,"_read",return_value=b"policy"),patch.object(
+                demand.job,"parse_policy",return_value=self.p),patch.object(
+                demand,"operational_preflight") as preflight,patch.object(
+                demand.job,"register_request") as reg:
+            for status,expected in (("HOLD",2),("RECIPE_EVIDENCE_CANDIDATE",0)):
+                value={"operational_verification":status,"registration":"NONE",
+                       "native_ci":False,"can_authorize_merge":False}
+                preflight.return_value=value
+                out=StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(demand.main(argv),expected)
+                self.assertEqual(json.loads(out.getvalue()),value)
+            preflight.side_effect=JobError("fixture")
+            with redirect_stdout(StringIO()):
+                self.assertEqual(demand.main(argv),2)
+            reg.assert_not_called()
+
+    def test_retry_missing_uses_existing_registration_and_only_missing_steps(self):
+        from tools import ci_local_pr_job as job
+        result={"suite":{"action":"RUN"},"steps":[
+            {"version":"3.11.18","step":"unit","action":"RUN"},
+            {"version":"3.11.18","step":"compile","action":"REUSE_CANDIDATE"},
+            {"version":"3.11.18","step":"cli","action":"REUSE_CANDIDATE"}],
+            "changed_inputs":[],"registration":"NONE","can_authorize_merge":False}
+        with patch.object(demand,"_step_plan",return_value=(Snapshot(HEAD,BASE),self.inputs,result)) as plan,patch.object(
+            job,"native_route_inactive",return_value=True) as native,patch.object(
+            job,"register_request",return_value="REQUEST_REGISTERED") as reg,patch.object(
+            demand,"wake_registered_once",return_value="COMPLETED_SUCCESS") as wake:
+            value=demand.retry_missing_steps(*self.args,now=self.now)
+            retry=reg.call_args.kwargs["retry"]
+            self.assertEqual(retry,job.RetrySelection("a"*64,"b"*64,(("3.11.18","unit"),)))
+            self.assertEqual(reg.call_args.kwargs["expected_inputs"],self.inputs)
+            self.assertEqual(value["selected_attempt"],wake.call_args.args[1]["id"])
+            self.assertEqual(value["suite"]["action"],"RUN")
+            self.assertFalse(value["can_authorize_merge"])
+            reg.reset_mock()
+            wake.reset_mock()
+            native.return_value=False
+            self.assertEqual(demand.retry_missing_steps(*self.args,now=self.now)["registration_reason"],
+                             "NATIVE_ROUTE_ACTIVE_OR_UNKNOWN")
+            reg.assert_not_called()
+            native.return_value=True
+            plan.return_value=(Snapshot(HEAD,BASE),self.inputs,dict(result,changed_inputs=["tree_sha"]))
+            self.assertEqual(demand.retry_missing_steps(*self.args,now=self.now)["registration_reason"],
+                             "PARTIAL_EQUIVALENT_WITNESS_REQUIRED")
+            reg.assert_not_called()
+            wake.assert_not_called()
+            for actions,expected in (
+                (("REUSE_CANDIDATE",)*3,"NONE"),
+                (("RUN",)*3,"HOLD"),
+                (("RUN","WAIT","REUSE_CANDIDATE"),"HOLD"),
+            ):
+                plan.return_value=(Snapshot(HEAD,BASE),self.inputs,dict(result,changed_inputs=[],
+                    steps=[dict(row,action=action) for row,action in zip(result["steps"],actions)]))
+                self.assertEqual(demand.retry_missing_steps(*self.args,now=self.now)["registration"],expected)
+                reg.assert_not_called()
+                wake.assert_not_called()
+
     def test_native_route_recovered_started_or_incomplete_holds(self):
         from tests.test_ci_local_pr_job import OWNER
         repo={"id":self.p.repository_id,"full_name":self.p.repository,"private":True,"owner":OWNER}

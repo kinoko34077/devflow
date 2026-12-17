@@ -284,3 +284,22 @@ class LocalVerifyTests(unittest.TestCase):
         self.assertTrue(result.all_steps_success)
         self.assertEqual([s.step for s in result.steps],["unit"])
         self.assertEqual(run.call_count,2)
+
+    def test_selected_fixed_steps_do_not_report_suite_pass(self):
+        from tools.ci_local_python import LocalVerificationError
+        selection=(("3.11.18","cli"),("3.11.18","compile"))
+        with patch("tools.ci_local_python.os.geteuid",return_value=1000),patch(
+            "tools.ci_local_python._run",side_effect=[(0,b"3.11.18\n",1),(0,b"",1),(0,b"help",2)]
+        ) as run:
+            result=run_python_verify(self.repo,self.source,self.tree,self.recipe,
+                {"3.11.18":self.runtime},host_root=self.host,selected_steps=selection)
+            self.assertEqual([s.step for s in result.steps],["compile","cli"])
+            self.assertFalse(result.all_steps_success)
+            self.assertFalse(result.native_ci)
+            self.assertEqual(run.call_count,3)
+        with patch("tools.ci_local_python._run") as run:
+            for invalid in ((),(("3.11.18","unknown"),), (("3.11.18","cli"),)*2):
+                with self.assertRaisesRegex(LocalVerificationError,"INVALID_STEP_SELECTION"):
+                    run_python_verify(self.repo,self.source,self.tree,self.recipe,
+                        {"3.11.18":self.runtime},host_root=self.host,selected_steps=invalid)
+            run.assert_not_called()
