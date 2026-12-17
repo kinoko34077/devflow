@@ -22,7 +22,8 @@ import tempfile
 from urllib.parse import parse_qs, urlsplit
 
 from tools.ci_local_python import (PythonVerifyRecipe, run_python_verify,
-                                   snapshot_host_profile, host_profile_files)
+                                   snapshot_host_profile, host_profile_files,
+                                   canonical_step_selection)
 from tools.ci_local_package import FixedPackage, package_files, stage_fixed_package
 from tools.ci_github_evidence import ExecutionInputs, measure_execution_input_files, measure_input_group
 from tools.devflow_mcp_core import GitHubReader
@@ -538,9 +539,75 @@ def native_route_inactive(policy: Policy) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class RetrySelection:
+    """Protected one-shot selection from a complete prior failed suite."""
+    attempt: str
+    witness_sha256: str
+    steps: tuple[tuple[str, str], ...]
+
+
+def validated_retry(policy: Policy, retry: RetrySelection) -> RetrySelection:
+    if (type(retry) is not RetrySelection
+            or not all(_match(_SHA256, v) for v in (retry.attempt, retry.witness_sha256))):
+        raise JobError("RETRY_WITNESS_INVALID")
+    steps = canonical_step_selection(policy.recipe, retry.steps)
+    if retry.steps is None or len(steps) == len(canonical_step_selection(policy.recipe, None)):
+        raise JobError("RETRY_REQUIRES_PROPER_SUBSET")
+    return RetrySelection(retry.attempt, retry.witness_sha256, steps)
+
+
+def validate_retry_origin(policy: Policy, retry: RetrySelection, receipt_dir: Path,
+                          expected_inputs_sha256: str) -> None:
+    """Recheck the pinned immutable origin; registration checked the runner state.
+
+    AutoRunner holds its lock during child execution. Do not acquire it here.
+    This is not a new admission authority: only the protected launcher may
+    supply the independently observed witness and registered selection.
+    """
+    retry = validated_retry(policy, retry)
+    with _private_open(receipt_dir / (retry.attempt + ".json"), _MAX_JSON) as stream:
+        raw = stream.read(_MAX_JSON + 1)
+    if hashlib.sha256(raw).hexdigest() != retry.witness_sha256:
+        raise JobError("RETRY_WITNESS_DIGEST_MISMATCH")
+    origin = parse_json_object(raw.decode("utf-8"), max_bytes=_MAX_JSON)
+    if (origin.get("schema") != "local-ci-measurement.v3"
+            or origin.get("policy_sha256") != policy.digest
+            or origin.get("guarantee") != guarantee(policy)
+            or origin.get("repository") != policy.repository
+            or type(origin.get("repository_id")) is not int
+            or origin["repository_id"] != policy.repository_id
+            or type(origin.get("pr")) is not int or origin["pr"] != policy.pr
+            or origin.get("head") != policy.head
+            or any(origin.get(k) is not False for k in
+                   ("native_ci", "can_authorize_merge", "trusted_collector"))
+            or input_identity(ExecutionInputs(**origin["local_execution_inputs"]))
+               != expected_inputs_sha256):
+        raise JobError("RETRY_ORIGIN_SCOPE_MISMATCH")
+    measurement = origin["measurement"]
+    rows = measurement["steps"]
+    expected = canonical_step_selection(policy.recipe, None)
+    if (measurement.get("all_steps_success") is not False
+            or type(rows) is not list or len(rows) != len(expected)
+            or any(type(row) is not dict or (row.get("version"), row.get("step")) != pair
+                   or type(row.get("exit_code")) is not int
+                   for row, pair in zip(rows, expected))
+            or tuple(pair for row, pair in zip(rows, expected) if row["exit_code"] != 0)
+               != retry.steps):
+        raise JobError("RETRY_ORIGIN_STEPS_MISMATCH")
+
+
 def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None,
             expected_recipe_sha256: str | None = None,
-            expected_inputs_sha256: str | None = None, failure_sink=None) -> dict:
+            expected_inputs_sha256: str | None = None, failure_sink=None,
+            retry: RetrySelection | None = None, retry_receipt_dir: Path | None = None) -> dict:
+    if retry is not None:
+        retry = validated_retry(policy, retry)
+        if not policy.private or retry_receipt_dir is None or expected_inputs_sha256 is None:
+            raise JobError("RETRY_PROTECTED_INPUTS_REQUIRED")
+        validate_retry_origin(policy, retry, retry_receipt_dir, expected_inputs_sha256)
+    elif retry_receipt_dir is not None:
+        raise JobError("RETRY_ORIGIN_WITHOUT_SELECTION")
     if os.name != "posix" or os.geteuid() == 0:
         raise JobError("UNSUPPORTED_HOST")
     _private_dir(work_root)
@@ -574,7 +641,12 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
             raise JobError("NATIVE_ROUTE_ACTIVE_OR_UNKNOWN")
         measurement = run_python_verify(git_repo, source, tree, policy.recipe, runtimes,
                                         host_root=host_root, fixed_package=fixed_package,
-                                        failure_sink=failure_sink)
+                                        failure_sink=failure_sink,
+                                        **({"selected_steps": retry.steps} if retry is not None else {}))
+        if retry is not None and (
+                tuple((step.version, step.step) for step in measurement.steps) != retry.steps
+                or measurement.all_steps_success is not False):
+            raise JobError("RETRY_MEASUREMENT_MISMATCH")
         if inputs != _local_input_measurement(tree, policy, host_root, directory, fixed_package):
             raise JobError("LOCAL_EXECUTION_INPUTS_CHANGED")
         if not _owner(get("https://api.github.com/user")):
@@ -589,7 +661,9 @@ def run_job(policy: Policy, work_root: Path, *, expected_base: str | None = None
     if measurement.tree_sha != tree or measurement.workflow_blob != policy.recipe.workflow_blob:
         raise JobError("MEASUREMENT_IDENTITY_MISMATCH")
     return {
-        "schema": "local-ci-measurement.v3",
+        "schema": "local-ci-measurement.v3" if retry is None else "local-ci-selected-measurement.v1",
+        **({} if retry is None else {"retry": asdict(retry),
+            "selected_steps_success": all(step.exit_code == 0 for step in measurement.steps)}),
         "repository": policy.repository, "repository_id": policy.repository_id,
         "pr": policy.pr, "head": before.head, "base": before.base, "merge_base": ancestor,
         "policy_sha256": policy.digest,
@@ -652,8 +726,9 @@ def input_identity(inputs: ExecutionInputs) -> str:
 
 def request_spec(policy: Policy, policy_path: Path, work_root: Path, receipt_dir: Path,
                  *, expected_base: str, recipe_sha256: str, cwd: Path,
-                 expected_inputs: ExecutionInputs | None = None) -> dict:
-    """Single canonical registration contract; retain v2 for historical reads.
+                 expected_inputs: ExecutionInputs | None = None,
+                 retry: RetrySelection | None = None) -> dict:
+    """Single canonical registration contract; retain v2/v3 for historical reads.
 
     v3 is keyed by the full measured guarantee, not the base commit. The
     fixed head/scope is still in the protected policy. Equivalent trees
@@ -672,6 +747,14 @@ def request_spec(policy: Policy, policy_path: Path, work_root: Path, receipt_dir
         identity.pop("base")
         identity.update(schema="local-ci-request.v3", inputs_sha256=digest)
         extra = ["--expected-inputs-sha256", digest]
+    if retry is not None:
+        if expected_inputs is None or not policy.private:
+            raise JobError("RETRY_PROTECTED_INPUTS_REQUIRED")
+        retry = validated_retry(policy, retry)
+        identity.update(schema="local-ci-selected-request.v1", retry=asdict(retry))
+        extra += ["--retry-attempt", retry.attempt, "--retry-witness-sha256", retry.witness_sha256]
+        for version, label in retry.steps:
+            extra += ["--selected-step", version + ":" + label]
     ident = hashlib.sha256(json.dumps(identity, sort_keys=True,
                                       separators=(",", ":")).encode("ascii")).hexdigest()
     receipt = receipt_dir / (ident + ".json")
@@ -689,7 +772,8 @@ def request_spec(policy: Policy, policy_path: Path, work_root: Path, receipt_dir
 
 def register_request(policy: Policy, policy_path: Path, work_root: Path,
                      state_dir: Path, receipt_dir: Path, *, expected_base: str,
-                     expected_inputs: ExecutionInputs | None = None) -> str:
+                     expected_inputs: ExecutionInputs | None = None,
+                     retry: RetrySelection | None = None) -> str:
     """Register one already-needed, owner-selected CI request on the existing runner.
 
     The protected caller selects a missing guarantee before invoking this.
@@ -711,7 +795,8 @@ def register_request(policy: Policy, policy_path: Path, work_root: Path,
     recipe_sha256 = measure_input_group(_local_recipe_files(policy))
     job = request_spec(policy, policy_path, work_root, receipt_dir,
                        expected_base=snapshot.base, recipe_sha256=recipe_sha256,
-                       cwd=Path(__file__).resolve().parents[1], expected_inputs=expected_inputs)
+                       cwd=Path(__file__).resolve().parents[1], expected_inputs=expected_inputs,
+                       retry=retry)
     identity = job["id"]
     receipt = receipt_dir / (identity + ".json")
     # One registry and one lock. No secondary queue or reservation store.
@@ -759,6 +844,9 @@ def main(argv=None):
     p.add_argument("--expected-base")
     p.add_argument("--expected-recipe-sha256")
     p.add_argument("--expected-inputs-sha256")
+    p.add_argument("--retry-attempt")
+    p.add_argument("--retry-witness-sha256")
+    p.add_argument("--selected-step", action="append")
     args = p.parse_args(argv)
     try:
         if args.expected_base is not None and not _match(_SHA, args.expected_base):
@@ -770,6 +858,15 @@ def main(argv=None):
         with _private_open(args.policy, 8192) as f:
             raw = f.read(8193)
         policy = parse_policy(raw, args.policy_sha256)
+        retry = None
+        if any(value is not None for value in
+               (args.retry_attempt, args.retry_witness_sha256, args.selected_step)):
+            if (args.receipt is None or args.expected_inputs_sha256 is None
+                    or args.selected_step is None):
+                raise JobError("RETRY_PROTECTED_INPUTS_REQUIRED")
+            retry = validated_retry(policy, RetrySelection(
+                args.retry_attempt, args.retry_witness_sha256,
+                tuple(tuple(value.split(":")) for value in args.selected_step)))
         if args.enqueue_state_dir is not None:
             if args.expected_recipe_sha256 is not None or args.expected_inputs_sha256 is not None:
                 raise JobError("UNEXPECTED_REQUEST_RECIPE")
@@ -784,10 +881,16 @@ def main(argv=None):
         receipt = run_job(policy, args.work_root, expected_base=args.expected_base,
                           expected_recipe_sha256=args.expected_recipe_sha256,
                           expected_inputs_sha256=args.expected_inputs_sha256,
-                          failure_sink=private_failure_sink(args.receipt))
+                          failure_sink=private_failure_sink(args.receipt),
+                          **({"retry": retry, "retry_receipt_dir": args.receipt.parent}
+                             if retry is not None else {}))
         write_receipt(args.receipt, receipt)
-        good = receipt["measurement"]["all_steps_success"]
-        print("LOCAL_VERIFICATION_PASS" if good else "LOCAL_VERIFICATION_FAILED")
+        if retry is not None:
+            good = receipt["selected_steps_success"]
+            print("LOCAL_SELECTED_STEPS_PASS" if good else "LOCAL_SELECTED_STEPS_FAILED")
+        else:
+            good = receipt["measurement"]["all_steps_success"]
+            print("LOCAL_VERIFICATION_PASS" if good else "LOCAL_VERIFICATION_FAILED")
         return 0 if good else 1
     except JobError as exc:
         print("HOLD " + str(exc))

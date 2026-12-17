@@ -154,8 +154,8 @@ def witnessed_receipt(policy: job.Policy, policy_path: Path, state_dir: Path,
     return receipt
 
 
-def assess_witnessed_steps(policy, policy_path, work_root, state_dir, receipt_dir,
-                           attempt, observed_sha256, *, now=None):
+def _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
+               attempt, observed_sha256, *, now=None):
     """Read-only plan for the existing fixed sandbox matrix.
 
     Each version/step has a fresh sandbox and no output dependency on other
@@ -169,7 +169,7 @@ def assess_witnessed_steps(policy, policy_path, work_root, state_dir, receipt_di
         policy, policy_path, state_dir, work_root, receipt_dir, attempt, observed_sha256,
         now=now, allow_failed_suite=True,
     )
-    _, required = current_inputs(policy, work_root)
+    snapshot, required = current_inputs(policy, work_root)
 
     def decision(evidence):
         return assess_local_execution_verification(
@@ -184,12 +184,36 @@ def assess_witnessed_steps(policy, policy_path, work_root, state_dir, receipt_di
                            source_ref=f"{receipt.source_ref}#{version}/{label}")
         rows.append({"version": version, "step": label, "outcome": evidence.outcome,
                      "guarantee": evidence.guarantee, **decision(evidence)})
-    return {"suite": decision(receipt), "steps": rows,
+    return snapshot, required, {"suite": decision(receipt), "steps": rows,
             "changed_inputs": [k for k in vars(required)
                                if getattr(required, k) != getattr(receipt.inputs, k)],
             "registration": "NONE", "native_ci": False,
             "can_skip_verification": False, "can_authorize_merge": False,
             "requires_source_revalidation": True}
+
+
+def assess_witnessed_steps(policy, policy_path, work_root, state_dir, receipt_dir,
+                           attempt, observed_sha256, *, now=None):
+    return _step_plan(policy, policy_path, work_root, state_dir, receipt_dir,
+                      attempt, observed_sha256, now=now)[2]
+
+
+def retry_missing_steps(policy, policy_path, work_root, state_dir, receipt_dir,
+                        attempt, observed_sha256, *, now=None):
+    """Explicit protected one-shot retry, never an aggregate suite pass."""
+    snapshot, required, result = _step_plan(
+        policy, policy_path, work_root, state_dir, receipt_dir, attempt, observed_sha256, now=now)
+    rows = result["steps"]
+    missing = tuple((row["version"], row["step"]) for row in rows if row["action"] == "RUN")
+    result["immediate_execution"] = "NOT_REQUESTED"
+    if not missing and all(row["action"] == "REUSE_CANDIDATE" for row in rows):
+        return result
+    if (result["changed_inputs"] or not missing or len(missing) == len(rows)
+            or any(row["action"] not in ("RUN", "REUSE_CANDIDATE") for row in rows)):
+        return result | {"registration":"HOLD", "registration_reason":"PARTIAL_EQUIVALENT_WITNESS_REQUIRED"}
+    retry = job.RetrySelection(attempt, observed_sha256, missing)
+    return _register_and_wake(policy,policy_path,work_root,state_dir,receipt_dir,
+                              snapshot,required,result,retry=retry)
 
 
 def current_inputs(policy: job.Policy, work_root: Path):
@@ -291,6 +315,12 @@ def assess_and_register(policy,policy_path,work_root,state_dir,receipt_dir,
             "native_ci":False,"can_authorize_merge":False}
     if action!="RUN" or not enqueue:
         return result
+    return _register_and_wake(policy,policy_path,work_root,state_dir,receipt_dir,
+                              snapshot,required,result)
+
+
+def _register_and_wake(policy,policy_path,work_root,state_dir,receipt_dir,
+                       snapshot,required,result,*,retry=None):
     if not policy.private:
         return result | {"registration":"HOLD","registration_reason":"PRIVATE_FIXED_ROUTE_REQUIRED"}
     if not job.native_route_inactive(policy):
@@ -299,19 +329,22 @@ def assess_and_register(policy,policy_path,work_root,state_dir,receipt_dir,
     # comparator. The existing entry rechecks the current base and, at actual
     # execution, checks the full input identity and current native route.
     status=job.register_request(policy,policy_path,work_root,state_dir,receipt_dir,
-                                expected_base=snapshot.base,expected_inputs=required)
+                                expected_base=snapshot.base,expected_inputs=required,
+                                **({"retry": retry} if retry is not None else {}))
     if status not in ("REQUEST_REGISTERED", "ALREADY_REGISTERED"):
         return result | {"registration":status}
     expected=job.request_spec(policy,policy_path,work_root,receipt_dir,
                               expected_base=snapshot.base,recipe_sha256=required.recipe_sha256,
-                              cwd=Path(job.__file__).resolve().parents[1],expected_inputs=required)
+                              cwd=Path(job.__file__).resolve().parents[1],expected_inputs=required,
+                              **({"retry": retry} if retry is not None else {}))
     try:
         immediate=wake_registered_once(state_dir,expected)
     except (ValueError,TypeError,KeyError,OSError,RuntimeError):
         # The registration is durable even if the immediate wake fails.
         # Report it distinctly; never enqueue a fresh identity to retry.
         immediate="WAKE_UNAVAILABLE"
-    return result | {"registration":status,"immediate_execution":immediate}
+    return result | {"registration":status,"immediate_execution":immediate,
+                     **({"selected_attempt":expected["id"]} if retry is not None else {})}
 
 
 def main(argv=None):
@@ -325,12 +358,17 @@ def main(argv=None):
     mode.add_argument("--enqueue-if-needed",action="store_true")
     mode.add_argument("--step-plan",action="store_true",
                       help="Read witnessed fixed matrix step decisions without registration")
+    mode.add_argument("--retry-missing",action="store_true",
+                      help="Protected one-shot retry of missing steps from an equivalent failed suite")
     args=parser.parse_args(argv)
     try:
         policy=job.parse_policy(_read(args.policy,8192),args.policy_sha256)
         if args.step_plan:
             result=assess_witnessed_steps(policy,args.policy,args.work_root,args.state_dir,
                                           args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256)
+        elif args.retry_missing:
+            result=retry_missing_steps(policy,args.policy,args.work_root,args.state_dir,
+                                       args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256)
         else:
             result=assess_and_register(policy,args.policy,args.work_root,args.state_dir,
                                        args.receipt_dir,args.observed_attempt,args.observed_receipt_sha256,
