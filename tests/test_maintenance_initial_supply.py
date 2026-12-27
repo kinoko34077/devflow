@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import maintenance_supply as ms
 from tools.maintenance_sync_check import canonical_body_sha256, withdraw_candidate_projection
@@ -14,6 +14,13 @@ from scripts import maintenance_audit as cli
 OWNER = "kinoko34077"
 ACTOR = {"id": 79015263, "login": OWNER}
 NOW = "2026-12-27T18:00:00Z"
+PROTECTED = {
+    "GITHUB_ACTIONS":"true","GITHUB_EVENT_NAME":"workflow_dispatch",
+    "GITHUB_REPOSITORY":"kinoko34077/devflow","GITHUB_REF":"refs/heads/main",
+    "GITHUB_ACTOR_ID":"79015263","GITHUB_ACTOR":"kinoko34077",
+    "GITHUB_TRIGGERING_ACTOR":"kinoko34077",
+}
+
 
 def fixture(repo_name="frequency-warp-vst", n=392, control_number=500,
             machine_task=True):
@@ -307,13 +314,20 @@ class InitialSupplyTests(unittest.TestCase):
             cli._publish_initial_supply(args)
         with patch.dict("os.environ",protected,clear=True), patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan), self.assertRaisesRegex(ValueError,"HOLD"):
             cli._publish_initial_supply(args)
-        with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",side_effect=ValueError("stale")), self.assertRaisesRegex(ValueError,"stale"):
+        with patch.dict("os.environ",protected,clear=True), patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",side_effect=ValueError("stale")), self.assertRaisesRegex(ValueError,"stale"):
             cli._apply_initial_supply_verified(transport,args,review,receipt_sha)
+        self.assertEqual(transport.effects,[])
+        with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.dict("os.environ",protected,clear=True), patch.object(cli,"_initial_review_receipt") as reread:
+            wrong = argparse.Namespace(**{**vars(args),"control":501})
+            with self.assertRaisesRegex(ValueError,"target mismatch"):
+                cli._apply_initial_supply_verified(transport,wrong,review,receipt_sha)
+            reread.assert_not_called()
         self.assertEqual(transport.effects,[])
         with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.dict("os.environ",protected,clear=True), patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan) as collect, patch.object(cli.devflow_mcp_core,"DevflowService",Service), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli._apply_initial_supply_verified(transport,args,review,receipt_sha),0)
         self.assertEqual(collect.call_count,1)
         self.assertEqual(len(transport.effects),2)
+        self.assertEqual(transport.effects[0][-1], {"expected_control_repository":review["repository"], "allow_initial_bootstrap_control":True})
         self.assertIn("publisher-a",transport.effects[1])
         self.assertFalse(json.loads(out.getvalue())["authority_granted"])
 
@@ -331,6 +345,132 @@ class InitialSupplyTests(unittest.TestCase):
             self.assertFalse(cli._control_source_trusted(None,issue,f["review"]["repository"],number+1))
             issue["body"]+="\n## Other\nChanged"
             self.assertFalse(cli._control_source_trusted(None,issue,f["review"]["repository"],number))
+
+    def test_ordinary_control_paths_reject_bootstrap_author(self):
+        f = fixture()
+        repo = f["review"]["repository"]
+        issue = {"number":500, "title":"[REPO] frequency-warp-vst",
+                 "state":"open", "updated_at":NOW, "body":f["control_body"],
+                 "user":{"id":41898282,"login":"github-actions[bot]"}}
+        transport = object.__new__(cli._SyncCheckGitHubTransport)
+        transport.get_issue = Mock(return_value=issue)
+        transport._opener = Mock(side_effect=AssertionError("unexpected native write"))
+        with patch.object(cli, "_control_source_trusted", return_value=True) as derived:
+            with self.assertRaisesRegex(ValueError, "trusted open canonical"):
+                transport.get_control(repo, f["review"]["control_ref"])
+            with self.assertRaisesRegex(ValueError, "trusted open canonical"):
+                cli._control_supply_snapshot(transport, repo, f["review"]["control_ref"],
+                    owner_ref=f["review"]["task_ref"], observed_at=NOW, attempt_id="a")
+            self.assertFalse(transport.update_issue_body(
+                OWNER+"/devflow",500,canonical_body_sha256(issue["body"]),issue["body"],
+                expected_control_repository=repo))
+            derived.assert_not_called()
+        transport._opener.assert_not_called()
+
+    def test_derived_writer_is_opt_in_and_protected(self):
+        f = fixture()
+        repo = f["review"]["repository"]
+        body = f["control_body"]
+        issue = {"number":500, "title":"[REPO] frequency-warp-vst",
+                 "state":"open", "updated_at":NOW, "body":body,
+                 "user":{"id":41898282,"login":"github-actions[bot]"}}
+        transport = object.__new__(cli._SyncCheckGitHubTransport)
+        transport.get_issue = Mock(return_value=issue)
+        transport._opener = Mock(side_effect=AssertionError("unexpected native write"))
+        class Service:
+            trusted = True
+            number = 500
+            sections = cli.devflow_mcp_core.parse_sections(body)
+            def __init__(self,transport): pass
+            def is_repository_control_trusted(self, issue, repo): return self.trusted
+            def get_repository_control(self,repo):
+                return {"issue_number":self.number,"sections":self.sections}
+        def write(digest=None, **kw):
+            return transport.update_issue_body(OWNER+"/devflow",500,
+                digest or canonical_body_sha256(body), body,
+                expected_control_repository=repo, allow_initial_bootstrap_control=True, **kw)
+        with patch.object(cli.devflow_mcp_core,"DevflowService",Service), patch.dict("os.environ",PROTECTED,clear=True):
+            self.assertFalse(write())
+            transport.get_issue.assert_not_called()
+            with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True):
+                self.assertTrue(write())
+                self.assertFalse(write("sha256:"+"f"*64))
+                Service.trusted = False
+                self.assertFalse(write())
+                Service.trusted = True
+                Service.number = 501
+                self.assertFalse(write())
+                Service.number = 500
+                Service.sections = {}
+                self.assertFalse(write())
+                Service.sections = cli.devflow_mcp_core.parse_sections(body)
+                with patch.dict("os.environ",{"GITHUB_ACTOR_ID":"1"}):
+                    self.assertFalse(write())
+                self.assertFalse(transport.update_issue_body(OWNER+"/devflow",500,
+                    canonical_body_sha256(body),body,allow_initial_bootstrap_control=True))
+        transport._opener.assert_not_called()
+
+    def test_initial_boundary_risk_attempt_and_freshness(self):
+        for risk in ("LOW","MEDIUM","HIGH","CRITICAL"):
+            f=fixture("reverb-time-remapping",48,1192,False)
+            f["review"].update(admission_basis="LEGACY_REVIEWED",
+                owner_approval_ref="https://github.com/kinoko34077/devflow/issues/209#issuecomment-2",
+                owner_approval_body_sha256="sha256:"+"2"*64,risk=risk)
+            with self.subTest(risk=risk):
+                if risk in {"LOW","MEDIUM"}:
+                    self.assertEqual(ms.prepare_initial_owner_supply(**f)["status"],"DRAFT_NOT_PUBLISHED")
+                else:
+                    with self.assertRaises(ValueError):
+                        ms.prepare_initial_owner_supply(**f)
+        f=fixture()
+        f["review"]["reviewer_attempt_id"]=f["control_snapshot"]["publisher_execution_attempt_id"]
+        with self.assertRaises(ValueError):
+            ms.prepare_initial_owner_supply(**f)
+        for observed,allowed in (("2026-12-27T18:59:59Z",True),("2026-12-27T19:00:01Z",False)):
+            f=fixture()
+            f["control_snapshot"].update(observed_at=observed,fresh_until="2026-12-27T20:00:00Z")
+            if allowed:
+                self.assertEqual(ms.prepare_initial_owner_supply(**f)["supply"]["portfolio"]["fresh_until"],"2026-12-27T19:00:00Z")
+            else:
+                with self.assertRaises(ValueError):
+                    ms.prepare_initial_owner_supply(**f)
+        f=fixture()
+        f["control_snapshot"]["fresh_until"]="2026-12-27T18:30:00Z"
+        self.assertEqual(ms.prepare_initial_owner_supply(**f)["supply"]["portfolio"]["fresh_until"],"2026-12-27T18:30:00Z")
+        f=fixture()
+        f["owner_issue"]["body"]=f["owner_issue"]["body"].replace(
+            '"scope_ready": true','"work_order_ref": "https://github.com/kinoko34077/devflow/issues/209", "scope_ready": true')
+        f["review"]["owner_body_sha256"]=canonical_body_sha256(f["owner_issue"]["body"])
+        with self.assertRaisesRegex(ValueError, "Work Order provenance"):
+            ms.prepare_initial_owner_supply(**f)
+
+
+    def test_receipt_time_window_and_actor_are_independent_boundaries(self):
+        f=fixture()
+        payload=dict(f["review"])
+        del payload["review_ref"]
+        transport=Mock()
+        for created,allowed in (("2026-12-27T17:59:59Z",False),
+            ("2026-12-27T18:05:00Z",True),("2026-12-27T18:05:01Z",False)):
+            receipt={"id":1, "html_url":f["review"]["review_ref"],
+                "issue_url":"https://api.github.com/repos/kinoko34077/devflow/issues/209",
+                "user":ACTOR.copy(), "created_at":created, "updated_at":created,
+                "body":"<!-- devflow-initial-supply-review:v1 -->\n"+json.dumps(payload)}
+            transport.get_json.return_value=receipt
+            if allowed:
+                cli._initial_review_receipt(transport,1)
+            else:
+                with self.assertRaisesRegex(ValueError, "time mismatch"):
+                    cli._initial_review_receipt(transport,1)
+        import argparse
+        args=argparse.Namespace(apply=True)
+        for key in PROTECTED:
+            with self.subTest(key=key), patch.dict("os.environ",{**PROTECTED,key:"wrong"},clear=True), patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"_initial_review_receipt") as reread:
+                with self.assertRaisesRegex(ValueError, "protected publish workflow"):
+                    cli._publish_initial_supply(args)
+                with self.assertRaisesRegex(ValueError, "protected publish workflow"):
+                    cli._apply_initial_supply_verified(transport,args,f["review"],"sha256:"+"a"*64)
+                reread.assert_not_called()
 
     def test_source_evidence_exact_subset_sort_and_partial_denial(self):
         f=fixture()

@@ -133,7 +133,11 @@ object including the explicit `review_ref` URL:
 This produces a non-authoritative draft; no Claim or publication.
 For the existing owner-only, main-ref protected `publish` dispatch,
 `initial_review_comment` supplies the exact #209 comment ID; leave it
-empty to keep the pre-existing publisher unchanged. Initial apply remains
+empty to keep the pre-existing publisher unchanged. Ordinary sync-check,
+Control supply and Control writer preserve direct-author trust. The initial
+protected writer alone additionally accepts a unique canonically verified
+bootstrap-derived Control (existing provenance chain and matched sections),
+with the same exact live body check. Initial apply remains
 explicitly denied until the canonical consumer validates the embedded
 `initial_review_binding` at discovery and the Claim boundary. The binding
 atomically accompanies its candidate and binds exact raw review comment

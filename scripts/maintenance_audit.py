@@ -429,7 +429,7 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
         if (
             str(issue.get("state") or "").lower() != "open"
             or issue.get("title") != expected_title
-            or not _control_source_trusted(self, issue, repository, number)
+            or not is_trusted_issue_author(issue)
         ):
             raise SyncCheckContractError(
                 "Control is not the trusted open canonical Repository Control"
@@ -511,10 +511,18 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
         body: str,
         *,
         expected_control_repository: str | None = None,
+        allow_initial_bootstrap_control: bool = False,
     ) -> bool:
         # Existing authenticated native GET is the last observation before PATCH.
         # A #487 snapshot is a freshness/target *check*, never writer permission,
         # a lock, or an atomic expected-old-body condition on GitHub Issue PATCH.
+        if allow_initial_bootstrap_control is not False and (
+                allow_initial_bootstrap_control is not True
+                or expected_control_repository is None
+                or repository != DEVFLOW_REPOSITORY
+                or not INITIAL_SUPPLY_CONSUMER_ACCEPTED
+                or not _initial_apply_environment_ok()):
+            return False
         live = self.get_issue(repository, number)
         live_body = live.get("body")
         if not isinstance(live_body, str):
@@ -539,7 +547,10 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
             expected_title = (
                 "[REPO] " + expected_control_repository.rsplit("/", 1)[-1]
             )
-            trusted = _control_source_trusted(self, live, expected_control_repository, number)
+            trusted = (
+                _control_source_trusted(self, live, expected_control_repository, number)
+                if allow_initial_bootstrap_control else is_trusted_issue_author(live)
+            )
             if (
                 live.get("title") != expected_title
                 or not trusted
@@ -982,7 +993,7 @@ def _control_supply_snapshot(
         managed != repository
         or str(issue.get("state") or "").lower() != "open"
         or issue.get("title") != expected_title
-        or not _control_source_trusted(transport, issue, repository, number)
+        or not is_trusted_issue_author(issue)
     ):
         raise MaintenanceSupplyError(
             "Control is not the trusted open canonical Repository Control"
@@ -1276,22 +1287,30 @@ def _initial_review_receipt(transport, comment_id):
     return payload, canonical_body_sha256(body)
 
 
-def _publish_initial_supply(args: argparse.Namespace) -> int:
-    """Protected existing publisher call site; no Claim or consumer effects."""
-    if args.apply and any(os.environ.get(key) != value for key, value in {
+def _initial_apply_environment_ok() -> bool:
+    return all(os.environ.get(key) == value for key, value in {
         "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
         "GITHUB_REPOSITORY": DEVFLOW_REPOSITORY, "GITHUB_REF": "refs/heads/main",
         "GITHUB_ACTOR_ID": "79015263", "GITHUB_ACTOR": "kinoko34077",
         "GITHUB_TRIGGERING_ACTOR": "kinoko34077",
-    }.items()):
-        raise MaintenanceSupplyError("initial apply requires owner protected publish workflow")
-    transport = _SyncCheckGitHubTransport(_token_from_env(args.token_env))
-    review, review_body_sha256 = _initial_review_receipt(transport, args.initial_review_comment)
+    }.items())
+
+
+def _require_initial_review_target(args, review):
     if (review.get("repository") != args.repository
             or review.get("control_ref") != f"{DEVFLOW_REPOSITORY}#{args.control}"
             or review.get("task_ref") != args.owner
             or review.get("work_class") != args.work_class):
         raise MaintenanceSupplyError("initial review receipt target mismatch")
+
+
+def _publish_initial_supply(args: argparse.Namespace) -> int:
+    """Protected existing publisher call site; no Claim or consumer effects."""
+    if args.apply and not _initial_apply_environment_ok():
+        raise MaintenanceSupplyError("initial apply requires owner protected publish workflow")
+    transport = _SyncCheckGitHubTransport(_token_from_env(args.token_env))
+    review, review_body_sha256 = _initial_review_receipt(transport, args.initial_review_comment)
+    _require_initial_review_target(args, review)
     plan = _collect_initial_supply_plan(transport, review, args.attempt_id,
                                         review_body_sha256=review_body_sha256)
     if not args.apply:
@@ -1309,9 +1328,12 @@ def _apply_initial_supply_verified(transport, args, review, review_body_sha256):
     """
     if not INITIAL_SUPPLY_CONSUMER_ACCEPTED:
         raise MaintenanceSupplyError("initial apply HOLD: consumer binding not accepted")
+    if args.apply is not True or not _initial_apply_environment_ok():
+        raise MaintenanceSupplyError("initial apply requires owner protected publish workflow")
     # Re-read receipt and exact live evidence immediately before the existing
     # serialized writer. Dynamic Claim and lease are solely the consumer's
     # responsibility, as is mandatory pre-implementation Session/PR recheck.
+    _require_initial_review_target(args, review)
     if _initial_review_receipt(transport, args.initial_review_comment) != (review, review_body_sha256):
         raise MaintenanceSupplyError("initial review receipt changed")
     plan = _collect_initial_supply_plan(transport, review, args.attempt_id,
@@ -1321,7 +1343,8 @@ def _apply_initial_supply_verified(transport, args, review, review_body_sha256):
     edited = plan["proposed_control_body"]
     if not transport.update_issue_body(
             DEVFLOW_REPOSITORY, args.control, plan["expected_control_body_sha256"],
-            edited, expected_control_repository=args.repository):
+            edited, expected_control_repository=args.repository,
+            allow_initial_bootstrap_control=True):
         raise MaintenanceSupplyError("Control changed before initial publication")
     current = transport.get_issue(DEVFLOW_REPOSITORY, args.control)
     if (current.get("body") != edited or not devflow_mcp_core.DevflowService(transport)
