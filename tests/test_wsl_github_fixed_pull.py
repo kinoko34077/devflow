@@ -195,6 +195,23 @@ class GitHubWslPullTests(unittest.TestCase):
         reserve.assert_not_called()
         worker.assert_not_called()
 
+    def test_ambiguous_native_account_observation_never_reserves_or_runs(self):
+        c = comment()
+        payload = '{"login":"kinoko34077","id":79015263,"type":"User","id":79015263}'
+        with patch.object(pull, "_fetch_comment", return_value=c), \
+             patch.object(pull.subprocess, "run", return_value=
+                          subprocess.CompletedProcess([], 0, payload, "SECRET")), \
+             patch.object(pull, "_reserve") as reserve, \
+             patch.object(pull, "run_fixed_public") as worker:
+            outcome = pull.execute_comment(c["id"], execute=True)
+        self.assertEqual((outcome.status, outcome.reason),
+                         ("HOLD", "LOCAL_GITHUB_OWNER_NOT_VERIFIED"))
+        self.assertFalse(outcome.authenticated)
+        self.assertFalse(outcome.claim_authority)
+        reserve.assert_not_called()
+        worker.assert_not_called()
+        self.assertNotIn("SECRET", repr(outcome))
+
     def test_api_errors_are_redacted(self):
         cases = [
             subprocess.CompletedProcess([], 403, stdout="SECRET", stderr="OTHER_SECRET"),

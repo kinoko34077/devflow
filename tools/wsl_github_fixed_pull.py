@@ -18,6 +18,7 @@ from pathlib import Path
 
 from tools.safe_dispatch_contract import parse_json_object
 from tools.github_issue_trust import is_trusted_principal
+from tools.local_github_owner_observation import GH_GET as _GH_GET, observe_local_owner_account
 from tools.shared_execution_safety_contract import project_f3c_candidate
 from tools.wsl_fixed_public_bridge import run_once as run_fixed_public
 
@@ -25,8 +26,6 @@ _ISSUE_URL = "https://api.github.com/repos/kinoko34077/devflow/issues/610"
 _ENDPOINT = "repos/kinoko34077/devflow/issues/comments/"
 _PREFIX = "F3C-WSL-PUBLIC-ONCE-V1\n"
 _MAX_RESPONSE = 16384
-_MAX_USER_RESPONSE = 4096
-_GH_GET = ("gh", "api", "--hostname", "github.com", "--method", "GET")
 
 
 @dataclass(frozen=True)
@@ -64,32 +63,8 @@ def _fetch_comment(comment_id: int) -> dict | None:
 
 
 def _owner_session_verified() -> bool:
-    """Verify the existing *local* gh session against the fixed account.
-
-    This only checks which GitHub account the local credential currently reads
-    as. It does NOT authenticate the issuer of an Issue comment, authorize a
-    worker, or establish a trusted remote actor. No credential is exported.
-    """
-    try:
-        proc = subprocess.run(
-            [*_GH_GET, "-H", "Accept: application/vnd.github+json", "user"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            check=False, shell=False, timeout=15,
-        )
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return False
-    if proc.returncode != 0 or len(proc.stdout) > _MAX_USER_RESPONSE:
-        return False
-    try:
-        user = json.loads(proc.stdout)
-    except (ValueError, TypeError):
-        return False
-    # Reuse the single canonical numeric GitHub principal allowlist instead
-    # of maintaining a second owner-id definition inside the WSL adapter.
-    return (type(user) is dict
-            and is_trusted_principal({"user": user})
-            and user.get("login") == "kinoko34077"
-            and user.get("type") == "User")
+    """Compatibility gate for the fixed F3C Public job, not Claim authority."""
+    return observe_local_owner_account().status == "OWNER_ACCOUNT_OBSERVED"
 
 
 def _validate(comment: dict | None, comment_id: int) -> str | None:
