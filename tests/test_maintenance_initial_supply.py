@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools import maintenance_supply as ms
-from tools.maintenance_sync_check import canonical_body_sha256
+from tools.maintenance_sync_check import canonical_body_sha256, withdraw_candidate_projection
 from scripts import maintenance_audit as cli
 
 OWNER = "kinoko34077"
@@ -111,6 +111,39 @@ class InitialSupplyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"retirement"):
             ms.reconcile_control_projection_body(plan["proposed_control_body"],None,
                                                  task_ref=f["review"]["task_ref"])
+
+    def test_reciprocal_origin_survives_either_single_side_removal(self):
+        f = fixture()
+        review = f["review"]
+        plan = ms.prepare_initial_owner_supply(**f, review_body_sha256="sha256:"+"1"*64)
+        body = plan["proposed_control_body"]
+        projection_args = dict(repository=review["repository"], control_ref=review["control_ref"])
+        task = review["task_ref"]
+        portfolio, start, end = ms._parse_projection_block(
+            body, start_marker=ms.PORTFOLIO_BEGIN, end_marker=ms.PORTFOLIO_END,
+            schema_version=ms.PORTFOLIO_SCHEMA_VERSION, array_key="entries", **projection_args)
+        entry = portfolio["entries"][0]
+        self.assertEqual(entry["initial_publication_id"], plan["initial_binding"]["publication_id"])
+        self.assertEqual(plan["initial_binding"]["portfolio_sha256"], ms._canonical_hash(entry))
+        self.assertEqual(plan["supply"]["portfolio"], entry)
+        # Candidate-only or portfolio-only removal must never be accepted by
+        # ordinary republish/withdraw. Neither partial edit changes other text.
+        candidate, cstart, cend = ms._parse_projection_block(
+            body, start_marker=ms.CANDIDATE_BEGIN, end_marker=ms.CANDIDATE_END,
+            schema_version=ms.ADMISSION_SCHEMA_VERSION, array_key="candidates", **projection_args)
+        del candidate["candidates"][0]["initial_review_binding"]
+        candidate_stripped = ms._replace_projection_payload(body, start=cstart, end=cend, value=candidate)
+        del entry["initial_publication_id"]
+        portfolio_stripped = ms._replace_projection_payload(body, start=start, end=end, value=portfolio)
+        for partial in (candidate_stripped, portfolio_stripped):
+            with self.subTest(partial=partial), self.assertRaises(ValueError):
+                ms.extract_existing_admission(partial, task_ref=task, **projection_args)
+            with self.assertRaisesRegex(ValueError, "retirement"):
+                ms.reconcile_control_projection_body(partial, None, task_ref=task)
+            with self.assertRaisesRegex(ValueError, "retirement"):
+                ms.reconcile_catalog_maintenance_projection_body(partial, None, task_ref=task)
+            with self.assertRaisesRegex(ValueError, "retirement"):
+                withdraw_candidate_projection(partial, repository=review["repository"], task_ref=task)
 
     def test_rtr_legacy_is_not_promoted_even_with_review(self):
         f = fixture("reverb-time-remapping", 48, 1192, False)

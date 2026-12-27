@@ -502,6 +502,26 @@ def observe_published_admissions(
     return result
 
 
+
+def reject_initial_portfolio_origin(body: str, *, repository: str, control_ref: str) -> None:
+    """Ordinary readers/writers may not downgrade an initial-origin projection."""
+    from .marker_json import parse_json_object_block
+    try:
+        raw = parse_json_object_block(body, PORTFOLIO_BEGIN, PORTFOLIO_END,
+                                      label="Control portfolio projection")
+    except ValueError as exc:
+        raise MaintenanceSupplyError(str(exc)) from exc
+    if raw is None:
+        return
+    portfolio, _, _ = _parse_projection_block(
+        body, start_marker=PORTFOLIO_BEGIN, end_marker=PORTFOLIO_END,
+        repository=repository, control_ref=control_ref,
+        schema_version=PORTFOLIO_SCHEMA_VERSION, array_key="entries")
+    if not all(isinstance(item, dict) for item in portfolio["entries"]):
+        raise MaintenanceSupplyError("portfolio projection entries must be objects")
+    if any("initial_publication_id" in item for item in portfolio["entries"]):
+        raise MaintenanceSupplyError("initial origin requires explicit reviewed retirement")
+
 def extract_existing_admission(
     body: str,
     *,
@@ -649,6 +669,7 @@ def extract_existing_admission(
         if task == task_ref:
             matched = dict(item)
 
+    reject_initial_portfolio_origin(body, repository=repository, control_ref=control_ref)
     return matched
 
 
@@ -745,6 +766,7 @@ def reconcile_control_projection_body(
         )
     if any("initial_review_binding" in item for item in candidates):
         raise MaintenanceSupplyError("initial origin requires explicit reviewed retirement")
+    reject_initial_portfolio_origin(body, repository=repository, control_ref=control_ref)
     candidate_tasks = [
         item.get("task") for item in candidates
     ]
@@ -1117,6 +1139,19 @@ def prepare_initial_owner_supply(
     final, _ = reconcile_control_projection_body(seeded, supply, task_ref=task_ref)
     binding = None
     if review_body_sha256 is not None:
+        # The second projection retains origin if only the candidate binding is
+        # removed. The ID is derived by the existing builder before either
+        # binding hash is calculated, so there is no circular dependency.
+        bound_portfolio = {**supply["portfolio"], "initial_publication_id": supply["publication_id"]}
+        p_outer, p_start, p_end = _parse_projection_block(
+            final, start_marker=PORTFOLIO_BEGIN, end_marker=PORTFOLIO_END,
+            repository=repository, control_ref=control_ref,
+            schema_version=PORTFOLIO_SCHEMA_VERSION, array_key="entries")
+        if p_outer["entries"] != [supply["portfolio"]]:
+            raise MaintenanceSupplyError("initial binding portfolio mismatch")
+        p_outer["entries"][0] = bound_portfolio
+        final = _replace_projection_payload(final, start=p_start, end=p_end, value=p_outer)
+        supply["portfolio"] = bound_portfolio
         binding = {
             "task": task_ref, "role": "implementer", "owner_body_sha256": owner_digest,
             "review_ref": r["review_ref"], "review_body_sha256": _sha(review_body_sha256, "review body"),
@@ -1371,6 +1406,7 @@ def reconcile_catalog_maintenance_projection_body(
         )
     if any("initial_review_binding" in item for item in candidates):
         raise MaintenanceSupplyError("initial origin requires explicit reviewed retirement")
+    reject_initial_portfolio_origin(body, repository=repository, control_ref=control_ref)
     tasks = [item.get("task") for item in candidates]
     if not all(isinstance(item, str) and item for item in tasks):
         raise MaintenanceSupplyError("candidate projection task is malformed")

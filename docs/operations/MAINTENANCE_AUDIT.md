@@ -138,9 +138,12 @@ explicitly denied until the canonical consumer validates the embedded
 `initial_review_binding` at discovery and the Claim boundary. The binding
 atomically accompanies its candidate and binds exact raw review comment
 hash, task/body, branch/HEAD, fee/risk, expiry, publication ID, publisher
-attempt and canonical admission/portfolio hashes. Existing readers reject
-an unknown binding rather than treating it as an ordinary candidate.
-Ordinary republish or withdrawal cannot alter a bound initial candidate.
+attempt and canonical admission/portfolio hashes. The paired portfolio
+entry carries `initial_publication_id` equal to the binding's publication
+ID, included in the portfolio hash. Either missing side or a mismatch
+requires HOLD; old strict readers reject the unknown fields, and ordinary
+republish/withdraw refuses either surviving origin. Removing both origins
+would be a trusted Control source rewrite, not a supported retirement.
 After independent consumer acceptance the same protected
 environment/token/queue and native Control writer are used. No provider
 launch or runtime ownership is granted by publication. Dynamic Claim,
