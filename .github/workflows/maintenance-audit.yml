@@ -50,6 +50,10 @@ on:
         description: Publisher execution-attempt identifier for 3C fencing
         required: false
         type: string
+      initial_review_comment:
+        description: Exact trusted structured devflow issue 209 comment ID (initial supply only)
+        required: false
+        type: string
       run_id:
         description: Exact current maintenance run identity (completion only)
         required: false
@@ -299,6 +303,7 @@ jobs:
           SUPPLY_OWNER: ${{ inputs.owner }}
           SUPPLY_WORK_CLASS: ${{ inputs.work_class }}
           SUPPLY_ATTEMPT_ID: ${{ inputs.attempt_id }}
+          SUPPLY_INITIAL_REVIEW_COMMENT: ${{ inputs.initial_review_comment }}
         shell: bash
         run: |
           set -euo pipefail
@@ -315,7 +320,12 @@ jobs:
               exit 2
             fi
           done
+          initial_review_args=()
+          if [[ -n "$SUPPLY_INITIAL_REVIEW_COMMENT" ]]; then
+            initial_review_args=(--initial-review-comment "$SUPPLY_INITIAL_REVIEW_COMMENT")
+          fi
           python scripts/maintenance_audit.py publish-supply \
+            "${initial_review_args[@]}" \
             --repository "$SUPPLY_REPOSITORY" \
             --control "$SUPPLY_CONTROL" \
             --owner "$SUPPLY_OWNER" \

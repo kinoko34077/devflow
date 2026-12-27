@@ -447,7 +447,8 @@ def _parse_projection_block(
         raise MaintenanceSupplyError(
             "Control projection contains unsupported outer fields"
         )
-    if value.get("schema_version") != schema_version:
+    if (type(value.get("schema_version")) is not type(schema_version)
+            or value.get("schema_version") != schema_version):
         raise MaintenanceSupplyError(
             "Control projection schema version mismatch"
         )
@@ -742,6 +743,8 @@ def reconcile_control_projection_body(
         raise MaintenanceSupplyError(
             "candidate projection entries must be objects"
         )
+    if any("initial_review_binding" in item for item in candidates):
+        raise MaintenanceSupplyError("initial origin requires explicit reviewed retirement")
     candidate_tasks = [
         item.get("task") for item in candidates
     ]
@@ -845,6 +848,307 @@ def reconcile_control_projection_body(
         value=portfolio,
     )
     return final, final != body
+
+
+def control_manual_sha256(body: str, repository: str, control_ref: str) -> str:
+    """Exact nonprojection source digest; only canonical blocks may be excluded."""
+    from .marker_json import marker_bounds, parse_json_object_block
+    from .repository_projection_cache import parse_cached_projection
+    from .human_portfolio_cache import parse_cached_human_portfolio
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    spans = []
+    pairs = (
+        (CANDIDATE_BEGIN, CANDIDATE_END, ADMISSION_SCHEMA_VERSION, "candidates"),
+        (PORTFOLIO_BEGIN, PORTFOLIO_END, PORTFOLIO_SCHEMA_VERSION, "entries"),
+        ("<!-- DEVFLOW_REPOSITORY_PROJECTION_V1_BEGIN -->", "<!-- DEVFLOW_REPOSITORY_PROJECTION_V1_END -->", None, None),
+        ("<!-- DEVFLOW_HUMAN_PORTFOLIO_V1_BEGIN -->", "<!-- DEVFLOW_HUMAN_PORTFOLIO_V1_END -->", None, None),
+    )
+    for i, (begin, end, version, key) in enumerate(pairs):
+        bounds = marker_bounds(text, begin, end, label="Control generated projection")
+        if bounds is None:
+            continue
+        start, stop = bounds[0], bounds[1] + len(end)
+        if ((start and text[start-1] != "\n")
+                or text[start+len(begin):start+len(begin)+1] != "\n"
+                or text[bounds[1]-1:bounds[1]] != "\n"
+                or (stop<len(text) and text[stop]!="\n")):
+            raise MaintenanceSupplyError("Control generated marker not standalone")
+        if i < 2:
+            parse_json_object_block(text, begin, end, label="Control supply projection")
+            _parse_projection_block(text, start_marker=begin, end_marker=end,
+                repository=repository, control_ref=control_ref, schema_version=version,
+                array_key=key)
+        elif i == 2:
+            parse_cached_projection(text, repository)
+        else:
+            parse_cached_human_portfolio(text, repository)
+        spans.append((start, stop))
+    spans.sort()
+    previous = 0
+    kept = []
+    for start, stop in spans:
+        if start < previous:
+            raise MaintenanceSupplyError("overlapping Control generated projections")
+        kept.append(text[previous:start])
+        previous = stop
+    kept.append(text[previous:])
+    # Normalize only blank lines at removed-block seams; preserve interior
+    # whitespace, line indentation and manual content exactly.
+    stable = "\n\n".join(part.strip("\n") for part in kept if part.strip("\n"))
+    return _SHA_PREFIX + hashlib.sha256(stable.encode("utf-8")).hexdigest()
+
+
+def prepare_initial_owner_supply(
+    *,
+    review: object,
+    repository_snapshot: object,
+    owner_issue: object,
+    control_body: str,
+    control_snapshot: object,
+    review_body_sha256: str | None = None,
+) -> dict[str, object]:
+    """Read-only plan for an explicitly reviewed Control with absent or empty supply.
+
+    Input reviews are not authorization. Only a protected caller may use
+    the proposed text after authenticating the reviewer and re-observing
+    the complete inputs. Never relax the ordinary existing-owner publisher.
+    """
+    from .github_issue_trust import is_trusted_issue_author
+    from .maintenance_sync_check import canonical_body_sha256
+    from .repository_projection import parse_issue_metadata
+    from .chat_worker_bootstrap import _tags
+
+    r = _mapping(review, "review")
+    repo = _mapping(repository_snapshot, "repository snapshot")
+    issue = _mapping(owner_issue, "owner issue")
+    control = _mapping(control_snapshot, "control snapshot")
+    fields = {
+        "repository", "control_ref", "task_ref", "owner_body_sha256",
+        "control_body_sha256", "control_manual_sha256", "work_class", "required_capabilities",
+        "required_environment", "conflict_keys", "dependency_ready",
+        "conflict_clear", "human_gate", "reviewer_gate", "external_wait",
+        "security_gate", "reviewed_at", "review_ref", "reviewed_scope",
+        "risk", "fee_boundary", "branch", "head_sha", "reviewer_attempt_id",
+        "admission_basis", "owner_approval_ref", "owner_approval_body_sha256",
+        "scope_ready", "blocked",
+        "requires_user_confirmation", "source_evidence",
+    }
+    if set(r) != fields:
+        raise MaintenanceSupplyError("initial review fields missing or unknown")
+    repository = _string(r["repository"], "repository")
+    task_ref = _string(r["task_ref"], "task_ref")
+    control_ref = _string(r["control_ref"], "control_ref")
+    if (not re.fullmatch(r"kinoko34077/[A-Za-z0-9_.-]+", repository)
+            or not re.fullmatch(re.escape(repository) + r"#[1-9][0-9]*", task_ref)
+            or not re.fullmatch(r"kinoko34077/devflow#[1-9][0-9]*", control_ref)):
+        raise MaintenanceSupplyError("initial review identity mismatch")
+    if (not re.fullmatch(r"https://github.com/kinoko34077/devflow/issues/209#issuecomment-[1-9][0-9]*",
+                         _string(r["review_ref"], "review_ref"))
+            or not 1 <= len(_string(r["reviewed_scope"], "reviewed_scope")) <= 2000
+            or r["risk"] not in {"LOW", "MEDIUM"}
+            or r["fee_boundary"] != "NO_ADDITIONAL_COST"):
+        raise MaintenanceSupplyError("initial review scope, fee, risk or reference invalid")
+    reviewer_attempt = _string(r["reviewer_attempt_id"], "reviewer_attempt_id")
+    publisher_attempt = _string(control.get("publisher_execution_attempt_id"), "publisher_execution_attempt_id")
+    if (reviewer_attempt == publisher_attempt or
+            not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value)
+                    for value in (reviewer_attempt, publisher_attempt))):
+        raise MaintenanceSupplyError("initial review and publisher attempts must be distinct")
+    branch = _string(r["branch"], "branch")
+    if (branch != repo.get("default_branch") or control.get("branch") != branch
+            or not re.fullmatch(r"[0-9a-f]{40}", _string(r["head_sha"], "head_sha"))
+            or r["head_sha"] != control.get("head_sha")):
+        raise MaintenanceSupplyError("initial review exact branch/HEAD mismatch")
+    repo_owner = repo.get("owner")
+    if (repo.get("full_name") != repository or repo.get("private") is not False
+            or repo.get("visibility") != "public" or repo.get("archived") is not False
+            or repo.get("disabled") is not False or not isinstance(repo_owner, dict)
+            or repo_owner.get("id") != 79015263 or repo_owner.get("login") != "kinoko34077"):
+        raise MaintenanceSupplyError("initial supply requires verified public active owner repository")
+    if (control.get("repository") != repository or control.get("control_ref") != control_ref
+            or control.get("trusted") is not True or control.get("repository_state") != "ACTIVE"
+            or control.get("work_status") not in {"WORK_ORDER_READY", "READY_FOR_IMPLEMENTATION"}):
+        raise MaintenanceSupplyError("initial supply requires verified runnable Control")
+    for field in ("human_gate", "reviewer_gate", "external_wait", "security_gate"):
+        if r[field] is not False or control.get(field) is not False:
+            raise MaintenanceSupplyError("initial supply gate unknown or active")
+    if (r["scope_ready"] is not True or r["blocked"] is not False
+            or r["requires_user_confirmation"] is not False):
+        raise MaintenanceSupplyError("initial review scope or Human gate unresolved")
+    if r["dependency_ready"] is not True or r["conflict_clear"] is not True:
+        raise MaintenanceSupplyError("initial supply dependency or conflict unresolved")
+    if r["work_class"] != "implementation":
+        raise MaintenanceSupplyError("initial supply must be bounded implementation")
+    reviewed_at = _timestamp(r["reviewed_at"], "reviewed_at")
+    observation = _timestamp(control.get("observed_at"), "observed_at")
+    if not 0 <= (observation - reviewed_at).total_seconds() <= 3600:
+        raise MaintenanceSupplyError("initial supply review unavailable or stale")
+    source_evidence = _mapping(r["source_evidence"], "source_evidence")
+    if set(source_evidence) != {"observed_at", "owner_comments_sha256",
+                               "open_pull_requests_sha256", "dependencies"}:
+        raise MaintenanceSupplyError("initial review source evidence fields invalid")
+    if not 0 <= (reviewed_at - _timestamp(source_evidence["observed_at"], "source observed_at")).total_seconds() <= 300:
+        raise MaintenanceSupplyError("initial review source evidence stale")
+    for field in ("owner_comments_sha256", "open_pull_requests_sha256"):
+        _sha(source_evidence[field], field)
+    deps = source_evidence["dependencies"]
+    if not isinstance(deps, list) or len(deps) > 100:
+        raise MaintenanceSupplyError("initial review dependencies invalid")
+    keys = set()
+    for dep in deps:
+        if (not isinstance(dep, dict) or set(dep) != {"repository", "number", "body_sha256", "state"}
+                or not re.fullmatch(r"kinoko34077/[A-Za-z0-9_.-]+", _string(dep["repository"], "dependency repository"))
+                or type(dep["number"]) is not int or dep["number"] < 1
+                or dep["state"] not in {"open", "closed"}):
+            raise MaintenanceSupplyError("initial review dependency identity invalid")
+        _sha(dep["body_sha256"], "dependency body")
+        key = (dep["repository"], dep["number"])
+        if key in keys:
+            raise MaintenanceSupplyError("duplicate initial review dependency")
+        keys.add(key)
+    body = issue.get("body")
+    number = int(task_ref.rsplit("#", 1)[1])
+    entry_ref = f"https://github.com/{repository}/issues/{number}"
+    if (issue.get("number") != number or issue.get("html_url") != entry_ref
+            or issue.get("state") != "open" or "pull_request" in issue
+            or not is_trusted_issue_author(issue) or not isinstance(body, str)
+            or not body.strip()):
+        raise MaintenanceSupplyError("initial supply owner Issue not verified")
+    owner_digest = canonical_body_sha256(body)
+    if (r["owner_body_sha256"] != owner_digest
+            or r["control_body_sha256"] != canonical_body_sha256(control_body)
+            or r["control_manual_sha256"] != control_manual_sha256(control_body, repository, control_ref)):
+        raise MaintenanceSupplyError("initial review exact body digest mismatch")
+    metadata = parse_issue_metadata(body)
+    if metadata is None:
+        if (r["admission_basis"] != "LEGACY_REVIEWED"
+                or not re.fullmatch(r"https://github.com/kinoko34077/devflow/issues/209#issuecomment-[1-9][0-9]*",
+                                     _string(r["owner_approval_ref"], "owner_approval_ref"))
+                or r["owner_approval_ref"] == r["review_ref"]):
+            raise MaintenanceSupplyError("legacy owner requires explicit independent reviewed admission")
+        _sha(r["owner_approval_body_sha256"], "legacy source approval body")
+    elif (r["admission_basis"] != "MACHINE_TASK" or r["owner_approval_ref"] is not None
+            or r["owner_approval_body_sha256"] is not None
+            or not metadata.is_task
+            or metadata.work_status not in {"WORK_ORDER_READY", "READY_FOR_IMPLEMENTATION"}
+            or metadata.scope_ready is not True or metadata.requires_user_confirmation
+            or metadata.external_wait or metadata.blocked_by
+            or metadata.risk in {"HIGH", "CRITICAL"}
+            or (metadata.risk is not None and metadata.risk != r["risk"])
+            or metadata.implementation_ref is not None
+            or metadata.next_action_tag not in {None, "IMPLEMENT"}):
+        raise MaintenanceSupplyError("initial supply requires eligible trusted machine TASK")
+    # Use a repository-wide conflict key for this narrow first admission,
+    # preventing two uncoordinated initial admissions for the same repo.
+    if r["conflict_keys"] != ["repo:" + repository]:
+        raise MaintenanceSupplyError("initial supply requires repository conflict key")
+    caps = _tags(r["required_capabilities"], "required_capabilities", "REVIEW_INVALID")
+    environment = _tags(r["required_environment"], "required_environment", "REVIEW_INVALID")
+    if not caps or not environment:
+        raise MaintenanceSupplyError("initial supply requirements must be explicit")
+    from .marker_json import parse_json_object_block
+    existing_candidates = parse_json_object_block(
+        control_body, CANDIDATE_BEGIN, CANDIDATE_END, label="candidate projection")
+    existing_portfolio = parse_json_object_block(
+        control_body, PORTFOLIO_BEGIN, PORTFOLIO_END, label="portfolio projection")
+    if (existing_candidates is None) != (existing_portfolio is None):
+        raise MaintenanceSupplyError("initial supply requires both projections absent or valid empty")
+    if existing_candidates is not None:
+        # Exact schema/source/repository and actual emptiness, not missing
+        # data or merely an observed lack of currently runnable work.
+        c, _, _ = _parse_projection_block(
+            control_body, start_marker=CANDIDATE_BEGIN, end_marker=CANDIDATE_END,
+            repository=repository, control_ref=control_ref,
+            schema_version=ADMISSION_SCHEMA_VERSION, array_key="candidates")
+        p, _, _ = _parse_projection_block(
+            control_body, start_marker=PORTFOLIO_BEGIN, end_marker=PORTFOLIO_END,
+            repository=repository, control_ref=control_ref,
+            schema_version=PORTFOLIO_SCHEMA_VERSION, array_key="entries")
+        if c["candidates"] != [] or p["entries"] != []:
+            raise MaintenanceSupplyError("initial supply cannot replace existing nonempty projections")
+    owner = {
+        "task_ref": task_ref, "repository": repository, "body_sha256": owner_digest,
+        "state": "OPEN", "work_status": "READY_FOR_IMPLEMENTATION",
+        "scope_ready": True, "blocked": False, "requires_user_confirmation": False,
+        "conflict_keys": r["conflict_keys"], "trusted": True, "is_pull_request": False,
+        "entry_ref": entry_ref, "human_gate": r["human_gate"],
+        "reviewer_gate": r["reviewer_gate"], "external_wait": r["external_wait"],
+        "security_gate": r["security_gate"], "required_capabilities": caps,
+        "required_environment": environment,
+    }
+    # A Work Order requires an independent canonical provenance GET; do not infer it here.
+    if metadata is not None and metadata.work_order_ref:
+        raise MaintenanceSupplyError("initial supply Work Order provenance requires review")
+    # Freshness must not outlive either the reviewed evidence or source read.
+    from datetime import timedelta
+    review_expiry = reviewed_at + timedelta(hours=1)
+    source_expiry = _timestamp(control.get("fresh_until"), "fresh_until")
+    control["fresh_until"] = min(review_expiry, source_expiry).isoformat().replace("+00:00", "Z")
+    if min(review_expiry, source_expiry) <= observation:
+        raise MaintenanceSupplyError("initial review expired")
+    supply = build_existing_owner_candidate(
+        {"action": "PUBLISH_EXISTING_OWNER", "owner_ref": task_ref,
+         "work_class": r["work_class"]}, owner, control)
+    if supply is None:
+        raise MaintenanceSupplyError("initial supply rejected by existing candidate builder")
+    candidate = {"schema_version": ADMISSION_SCHEMA_VERSION, "source_ref": control_ref,
+                 "repository": repository, "candidates": [supply["admission"]]}
+    portfolio = {"schema_version": PORTFOLIO_SCHEMA_VERSION, "source_ref": control_ref,
+                 "repository": repository, "entries": [supply["portfolio"]]}
+    if existing_candidates is None:
+        seeded = (control_body + "\n\n" + CANDIDATE_BEGIN + "\n" + json.dumps(candidate, indent=2)
+                  + "\n" + CANDIDATE_END + "\n\n" + PORTFOLIO_BEGIN + "\n"
+                  + json.dumps(portfolio, indent=2) + "\n" + PORTFOLIO_END + "\n")
+    else:
+        _, cstart, cend = _parse_projection_block(
+            control_body, start_marker=CANDIDATE_BEGIN, end_marker=CANDIDATE_END,
+            repository=repository, control_ref=control_ref,
+            schema_version=ADMISSION_SCHEMA_VERSION, array_key="candidates")
+        seeded = _replace_projection_payload(control_body, start=cstart, end=cend, value=candidate)
+        _, pstart, pend = _parse_projection_block(
+            seeded, start_marker=PORTFOLIO_BEGIN, end_marker=PORTFOLIO_END,
+            repository=repository, control_ref=control_ref,
+            schema_version=PORTFOLIO_SCHEMA_VERSION, array_key="entries")
+        seeded = _replace_projection_payload(seeded, start=pstart, end=pend, value=portfolio)
+    # Reuse existing strict parser and existing renderer for the exact candidate.
+    if extract_existing_admission(seeded, repository=repository, control_ref=control_ref,
+                                  task_ref=task_ref) != supply["admission"]:
+        raise MaintenanceSupplyError("initial admission roundtrip mismatch")
+    final, _ = reconcile_control_projection_body(seeded, supply, task_ref=task_ref)
+    binding = None
+    if review_body_sha256 is not None:
+        binding = {
+            "task": task_ref, "role": "implementer", "owner_body_sha256": owner_digest,
+            "review_ref": r["review_ref"], "review_body_sha256": _sha(review_body_sha256, "review body"),
+            "control_manual_sha256": r["control_manual_sha256"],
+            "publisher_execution_attempt_id": publisher_attempt,
+            "publication_id": supply["publication_id"], "head_sha": r["head_sha"],
+            "branch": branch, "fee_boundary": r["fee_boundary"], "risk": r["risk"],
+            "fresh_until": supply["portfolio"]["fresh_until"],
+            "admission_sha256": _canonical_hash(supply["admission"]),
+            "portfolio_sha256": _canonical_hash(supply["portfolio"]),
+        }
+        # Embed provenance in the candidate itself. Existing parsers reject
+        # unknown candidate fields rather than accidentally consuming an
+        # initial candidate as an ordinary unbound candidate.
+        outer, start, end = _parse_projection_block(
+            final, start_marker=CANDIDATE_BEGIN, end_marker=CANDIDATE_END,
+            repository=repository, control_ref=control_ref,
+            schema_version=ADMISSION_SCHEMA_VERSION, array_key="candidates")
+        if outer["candidates"] != [supply["admission"]]:
+            raise MaintenanceSupplyError("initial binding candidate mismatch")
+        outer["candidates"][0]["initial_review_binding"] = binding
+        final = _replace_projection_payload(final, start=start, end=end, value=outer)
+    if control_manual_sha256(final, repository, control_ref) != r["control_manual_sha256"]:
+        raise MaintenanceSupplyError("initial candidate changes nonprojection Control source")
+    return {"status": "DRAFT_NOT_PUBLISHED", "applied": False,
+            "authority_granted": False, "supply": supply,
+            "review_ref": r["review_ref"], "reviewed_scope": r["reviewed_scope"],
+            "head_sha": r["head_sha"], "branch": branch, "fee_boundary": r["fee_boundary"],
+            "live_conflicts": "NOT_EVALUATED", "effect_blocked": True,
+            "initial_binding": binding, "binding_sha256": _canonical_hash(binding) if binding else None,
+            "expected_control_body_sha256": r["control_body_sha256"],
+            "proposed_control_body": final}
 
 
 def build_catalog_maintenance_candidate(
@@ -1065,6 +1369,8 @@ def reconcile_catalog_maintenance_projection_body(
         raise MaintenanceSupplyError(
             "candidate projection entries must be objects"
         )
+    if any("initial_review_binding" in item for item in candidates):
+        raise MaintenanceSupplyError("initial origin requires explicit reviewed retirement")
     tasks = [item.get("task") for item in candidates]
     if not all(isinstance(item, str) and item for item in tasks):
         raise MaintenanceSupplyError("candidate projection task is malformed")

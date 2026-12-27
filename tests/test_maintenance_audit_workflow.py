@@ -278,7 +278,8 @@ class MaintenanceAuditWorkflowScheduleTests(unittest.TestCase):
         section = self.text.split('  workflow_dispatch:\n    inputs:\n', 1)[1].split('\npermissions:', 1)[0]
         keys = [line for line in section.splitlines() if line.startswith('      ') and line.rstrip().endswith(':') and not line.startswith('        ')]
         self.assertLessEqual(len(keys), 25)
-        self.assertEqual(len(keys), 11)
+        self.assertEqual(len(keys), 12)  # one optional initial-review receipt ID
+        self.assertIn("      initial_review_comment:", keys)
         self.assertEqual(len(keys), len(set(keys)))
     @staticmethod
     def _completion_preflight_script(workflow):
