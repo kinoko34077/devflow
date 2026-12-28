@@ -559,5 +559,170 @@ class InitialSupplyTests(unittest.TestCase):
             self.assertEqual(rc,0,out.getvalue())
             self.assertEqual(json.loads(out.getvalue())["status"],"DRAFT_NOT_PUBLISHED")
 
+class InitialRetirementTests(unittest.TestCase):
+    def inputs(self, *, legacy=False):
+        f=fixture("reverb-time-remapping",48,1192,False) if legacy else fixture()
+        r=f["review"]
+        if legacy:
+            r.update(admission_basis="LEGACY_REVIEWED",
+                owner_approval_ref="https://github.com/kinoko34077/devflow/issues/209#issuecomment-2",
+                owner_approval_body_sha256="sha256:"+"2"*64)
+        digest="sha256:"+"1"*64
+        plan=ms.prepare_initial_owner_supply(**f,review_body_sha256=digest)
+        b=plan["initial_binding"]
+        transition={"task":r["task_ref"],"control_ref":r["control_ref"],"publication_id":b["publication_id"],
+            "publisher_execution_attempt_id":b["publisher_execution_attempt_id"],
+            "binding_sha256":plan["binding_sha256"],"review_ref":r["review_ref"]}
+        return dict(control_body=plan["proposed_control_body"], repository=r["repository"],
+            control_ref=r["control_ref"], task_ref=r["task_ref"], review=r, review_body_sha256=digest,
+            transition=transition, retirer_attempt_id="retire-a", observed_at="2026-12-28T12:00:00Z")
+
+    def test_expired_historical_pair_retired_without_rewriting_manual(self):
+        for legacy in (False, True):
+            g=self.inputs(legacy=legacy)
+            original=g["control_body"]+"\n## Current changed manual source\n\nHEAD advanced; issue closed.\n"
+            g["control_body"]=original
+            plan=ms.prepare_initial_owner_retirement(**g)
+            self.assertFalse(plan["authority_granted"])
+            self.assertFalse(plan["applied"])
+            self.assertTrue(plan["effect_blocked"])
+            self.assertEqual(plan["expected_control_body_sha256"],canonical_body_sha256(original))
+            edited=plan["proposed_control_body"]
+            # Non-target bytes must exactly survive, not just normalized digest.
+            def outside(body):
+                import re
+                for start,end in ((ms.CANDIDATE_BEGIN,ms.CANDIDATE_END),(ms.PORTFOLIO_BEGIN,ms.PORTFOLIO_END)):
+                    body=re.sub(re.escape(start)+r".*?"+re.escape(end),start+end,body,flags=re.S)
+                return body
+            self.assertEqual(outside(edited),outside(original))
+            self.assertEqual(ms.extract_existing_admission(edited,repository=g["repository"],
+                control_ref=g["control_ref"],task_ref=g["task_ref"]),None)
+            self.assertNotIn("initial_publication_id",edited)
+            with self.assertRaises(ValueError):
+                ms.prepare_initial_owner_retirement(**{**g,"control_body":edited})
+
+    def test_retirement_rejects_partial_tamper_attempt_and_receipt_mismatch(self):
+        for key,value in (("retirer_attempt_id","publisher-a"),("review_body_sha256","sha256:"+"3"*64),
+            ("transition",{}),("observed_at","2026-12-27T17:00:00Z")):
+            g=self.inputs()
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                ms.prepare_initial_owner_retirement(**{**g,key:value})
+        g=self.inputs()
+        original=g["control_body"]
+        for marker,end,key,field in ((ms.CANDIDATE_BEGIN,ms.CANDIDATE_END,"candidates","initial_review_binding"),
+                                   (ms.PORTFOLIO_BEGIN,ms.PORTFOLIO_END,"entries","initial_publication_id")):
+            start=original.index(marker)+len(marker); stop=original.index(end)
+            outer=json.loads(original[start:stop]);outer[key][0].pop(field)
+            partial=original[:start]+"\n"+json.dumps(outer)+"\n"+original[stop:]
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                ms.prepare_initial_owner_retirement(**{**g,"control_body":partial})
+            # Duplicate envelope entries must be rejected independently.
+            duplicate=json.loads(original[start:stop]); duplicate[key].append(duplicate[key][0])
+            with self.assertRaises(ValueError):
+                ms.prepare_initial_owner_retirement(**{**g,"control_body":original[:start]+"\n"+json.dumps(duplicate)+"\n"+original[stop:]})
+        with self.assertRaises(ValueError):
+            ms.prepare_initial_owner_retirement(**{**g,"control_body":original.replace('"scope_ready": true','"scope_ready": 1',1)})
+        with self.assertRaises(ValueError):
+            ms.reconcile_control_projection_body(original,None,task_ref=g["task_ref"])
+
+    def test_retirement_live_receipt_transition_and_changed_owner(self):
+        import argparse
+        f=fixture()
+        r=f["review"]; payload={k:v for k,v in r.items() if k!="review_ref"}
+        receipt_body="<!-- devflow-initial-supply-review:v1 -->\n"+json.dumps(payload)
+        plan=ms.prepare_initial_owner_supply(**f,review_body_sha256=canonical_body_sha256(receipt_body))
+        transition={"task":r["task_ref"],"control_ref":r["control_ref"],"publication_id":plan["supply"]["publication_id"],
+            "publisher_execution_attempt_id":"publisher-a","binding_sha256":plan["binding_sha256"],"review_ref":r["review_ref"]}
+        def comment(number,body):
+            return {"id":number,"html_url":f"https://github.com/kinoko34077/devflow/issues/209#issuecomment-{number}",
+                "issue_url":"https://api.github.com/repos/kinoko34077/devflow/issues/209","user":ACTOR.copy(),
+                "created_at":NOW,"updated_at":NOW,"body":body}
+        receipt=comment(1,receipt_body)
+        published=comment(4,"<!-- devflow-initial-supply-transition:v1 -->\n"+json.dumps(transition))
+        current_body=plan["proposed_control_body"]+"\n## Current Changed Manual\n\nOwner changed.\n"
+        current={"number":500,"html_url":"https://github.com/kinoko34077/devflow/issues/500",
+            "title":"[REPO] frequency-warp-vst","state":"open","body":current_body}
+        owner={**f["owner_issue"],"state":"closed","body":"New owner body. Different from reviewed."}
+        transport=Mock()
+        transport.get_json.side_effect=lambda path:receipt if path.endswith("/1") else published
+        transport.get_issue.side_effect=lambda repo,number:current if number==500 else owner
+        transport.get_repository.return_value=f["repository_snapshot"]
+        args=argparse.Namespace(repository=r["repository"], control=500,owner=r["task_ref"],
+            work_class="implementation",initial_review_comment=1,initial_transition_comment=4,attempt_id="retire-a")
+        with patch.object(cli.devflow_mcp_core,"DevflowService") as svc, patch.object(cli,"_initial_retirement_runtime",return_value=NOW) as runtime, patch.object(cli,"_utc_now",return_value="2026-12-28T12:00:00Z"):
+            svc.return_value.get_repository_control.return_value={"issue_number":500,
+                "sections":cli.devflow_mcp_core.parse_sections(current_body,reject_duplicates=True)}
+            svc.return_value.is_repository_control_trusted.return_value=True
+            result=cli._collect_initial_retirement_plan(transport,args)
+            self.assertIn("Owner changed.",result["proposed_control_body"])
+            self.assertFalse(result["applied"])
+            self.assertEqual(transport.get_json.call_count,2) # no current HEAD re-admission
+            for bad in ({"updated_at":"2026-12-27T18:00:01Z"},{"user":{"id":1,"login":OWNER}},{"body":"partial transition"}):
+                saved=published.copy()
+                published.update(bad)
+                with self.assertRaises(ValueError):
+                    cli._collect_initial_retirement_plan(transport,args)
+                published.clear();published.update(saved)
+            self.assertEqual(runtime.call_count,1)
+            svc.return_value.is_repository_control_trusted.return_value=False
+            with self.assertRaisesRegex(ValueError,"Control trust"):
+                cli._collect_initial_retirement_plan(transport,args)
+            transport.update_issue_body.assert_not_called()
+
+    def test_retirement_runtime_dependency_unavailable_holds(self):
+        with patch.object(cli.devflow_mcp_core,"load_coordinator_state",side_effect=ImportError):
+            with self.assertRaisesRegex(ValueError,"runtime unavailable or unknown"):
+                cli._initial_retirement_runtime("kinoko34077/frequency-warp-vst","kinoko34077/frequency-warp-vst#392")
+
+    def test_retirement_persisted_runtime_blocks_related_claim(self):
+        try:
+            from execution_coordinator.model import Claim,CoordinatorState,Role
+            from execution_coordinator.query import StateReadResult
+        except ImportError:
+            self.skipTest("optional canonical EC package unavailable")
+        from datetime import datetime,timezone,timedelta
+        repo="kinoko34077/frequency-warp-vst"; task=repo+"#392"
+        now=datetime.now(timezone.utc)
+        at=(now-timedelta(minutes=1)).isoformat().replace("+00:00","Z")
+        def state(claims):
+            return StateReadResult(CoordinatorState(claims=claims),at)
+        with patch.object(cli.devflow_mcp_core,"load_coordinator_state",return_value=state({})) as read:
+            self.assertEqual(cli._initial_retirement_runtime(repo,task),at)
+            self.assertEqual(read.call_args.args[0]._token,"")
+            self.assertEqual(read.call_args.kwargs,{"require_persisted_snapshot":True})
+            for task_ref,keys in ((task,()),(repo+"#999",()),("kinoko34077/else#2",("repo:"+repo,))):
+                read.return_value=state({"claim":Claim("claim",1,task_ref,Role.IMPLEMENTER,"worker",
+                    keys,now,now,now,now-timedelta(seconds=1))})
+                with self.subTest(task=task_ref), self.assertRaisesRegex(ValueError,"related Claim"):
+                    cli._initial_retirement_runtime(repo,task)
+
+    def test_retirement_adapter_denies_and_cas_failure_has_no_transition(self):
+        import argparse
+        g=self.inputs()
+        plan=ms.prepare_initial_owner_retirement(**g)
+        args=argparse.Namespace(apply=True,control=500,repository=g["repository"],
+                owner=g["task_ref"],attempt_id=g["retirer_attempt_id"],output=None)
+        transport=Mock()
+        with patch.dict("os.environ",PROTECTED,clear=True),patch.object(cli,"_collect_initial_retirement_plan",return_value=plan) as collect:
+            with self.assertRaisesRegex(ValueError,"HOLD"):
+                cli._apply_initial_retirement_verified(transport,args)
+            collect.assert_not_called()
+            transport.update_issue_body.assert_not_called()
+            with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True),patch.object(cli,"INITIAL_SUPPLY_RETIREMENT_ACCEPTED",True):
+                transport.update_issue_body.return_value=False
+                with self.assertRaisesRegex(ValueError,"changed before"):
+                    cli._apply_initial_retirement_verified(transport,args)
+                transport.post_supply_transition.assert_not_called()
+                transport.update_issue_body.return_value=True
+                transport.get_issue.return_value={"body":plan["proposed_control_body"]}
+                transport.post_supply_transition.return_value=False
+                with patch.object(cli.devflow_mcp_core,"DevflowService") as service, contextlib.redirect_stdout(io.StringIO()) as out:
+                    service.return_value.is_repository_control_trusted.return_value=True
+                    self.assertEqual(cli._apply_initial_retirement_verified(transport,args),2)
+                self.assertEqual(json.loads(out.getvalue())["status"],"RETIREMENT_RECONCILE_HOLD")
+                self.assertFalse(json.loads(out.getvalue())["authority_granted"])
+                self.assertEqual(transport.post_supply_transition.call_count,1)
+
+
 if __name__=="__main__":
     unittest.main()

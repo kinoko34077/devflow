@@ -920,6 +920,18 @@ def control_manual_sha256(body: str, repository: str, control_ref: str) -> str:
     return _SHA_PREFIX + hashlib.sha256(stable.encode("utf-8")).hexdigest()
 
 
+_INITIAL_REVIEW_FIELDS = {
+    "repository", "control_ref", "task_ref", "owner_body_sha256",
+    "control_body_sha256", "control_manual_sha256", "work_class", "required_capabilities",
+    "required_environment", "conflict_keys", "dependency_ready",
+    "conflict_clear", "human_gate", "reviewer_gate", "external_wait",
+    "security_gate", "reviewed_at", "review_ref", "reviewed_scope",
+    "risk", "fee_boundary", "branch", "head_sha", "reviewer_attempt_id",
+    "admission_basis", "owner_approval_ref", "owner_approval_body_sha256",
+    "scope_ready", "blocked",
+    "requires_user_confirmation", "source_evidence",
+}
+
 def prepare_initial_owner_supply(
     *,
     review: object,
@@ -944,18 +956,7 @@ def prepare_initial_owner_supply(
     repo = _mapping(repository_snapshot, "repository snapshot")
     issue = _mapping(owner_issue, "owner issue")
     control = _mapping(control_snapshot, "control snapshot")
-    fields = {
-        "repository", "control_ref", "task_ref", "owner_body_sha256",
-        "control_body_sha256", "control_manual_sha256", "work_class", "required_capabilities",
-        "required_environment", "conflict_keys", "dependency_ready",
-        "conflict_clear", "human_gate", "reviewer_gate", "external_wait",
-        "security_gate", "reviewed_at", "review_ref", "reviewed_scope",
-        "risk", "fee_boundary", "branch", "head_sha", "reviewer_attempt_id",
-        "admission_basis", "owner_approval_ref", "owner_approval_body_sha256",
-        "scope_ready", "blocked",
-        "requires_user_confirmation", "source_evidence",
-    }
-    if set(r) != fields:
+    if set(r) != _INITIAL_REVIEW_FIELDS:
         raise MaintenanceSupplyError("initial review fields missing or unknown")
     repository = _string(r["repository"], "repository")
     task_ref = _string(r["task_ref"], "task_ref")
@@ -1184,6 +1185,128 @@ def prepare_initial_owner_supply(
             "initial_binding": binding, "binding_sha256": _canonical_hash(binding) if binding else None,
             "expected_control_body_sha256": r["control_body_sha256"],
             "proposed_control_body": final}
+
+
+def prepare_initial_owner_retirement(
+    *, control_body: str, repository: str, control_ref: str, task_ref: str,
+    review: object, review_body_sha256: str, transition: object,
+    retirer_attempt_id: str, observed_at: str,
+) -> dict[str, object]:
+    """Pure historical-publication retirement plan; no execution authority.
+
+    Caller authenticates the original receipt and transition and independently
+    checks the current Control and persisted coordinator state. Unlike admission,
+    retirement does not require the historical owner body/HEAD to remain current.
+    """
+    from datetime import timedelta
+    from .maintenance_sync_check import canonical_body_sha256
+    from .marker_json import parse_json_object_block
+    from .chat_worker_bootstrap import _tags
+
+    r = _mapping(review, "review")
+    if (set(r) != _INITIAL_REVIEW_FIELDS
+            or not re.fullmatch(r"kinoko34077/[A-Za-z0-9_.-]+", repository)
+            or not re.fullmatch(re.escape(repository) + r"#[1-9][0-9]*", task_ref)
+            or not re.fullmatch(r"kinoko34077/devflow#[1-9][0-9]*", control_ref)
+            or (r["repository"], r["control_ref"], r["task_ref"]) != (repository, control_ref, task_ref)
+            or not re.fullmatch(r"https://github.com/kinoko34077/devflow/issues/209#issuecomment-[1-9][0-9]*",
+                                _string(r["review_ref"], "review ref"))
+            or r["risk"] not in ("LOW", "MEDIUM") or r["fee_boundary"] != "NO_ADDITIONAL_COST"
+            or r["work_class"] != "implementation"
+            or not re.fullmatch(r"[0-9a-f]{40}", _string(r["head_sha"], "head"))
+            or r["conflict_keys"] != ["repo:" + repository]
+            or any(r[key] is not True for key in ("scope_ready", "dependency_ready", "conflict_clear"))
+            or any(r[key] is not False for key in ("blocked", "requires_user_confirmation",
+                "human_gate", "reviewer_gate", "external_wait", "security_gate"))):
+        raise MaintenanceSupplyError("initial retirement receipt target or historical scope invalid")
+    for key in ("owner_body_sha256", "control_body_sha256", "control_manual_sha256"):
+        _sha(r[key], key)
+    _string(r["branch"], "branch")
+    # Validates standalone, disjoint, known marker payloads including duplicate
+    # JSON keys, without requiring old manual meaning to still be unchanged.
+    manual_before = control_manual_sha256(control_body, repository, control_ref)
+    parsed = []
+    for begin, end, schema, key in (
+        (CANDIDATE_BEGIN, CANDIDATE_END, ADMISSION_SCHEMA_VERSION, "candidates"),
+        (PORTFOLIO_BEGIN, PORTFOLIO_END, PORTFOLIO_SCHEMA_VERSION, "entries"),
+    ):
+        parse_json_object_block(control_body, begin, end, label="initial retirement projection")
+        outer, start, stop = _parse_projection_block(control_body, start_marker=begin, end_marker=end,
+            repository=repository, control_ref=control_ref, schema_version=schema, array_key=key)
+        if len(outer[key]) != 1 or not isinstance(outer[key][0], dict):
+            raise MaintenanceSupplyError("initial retirement requires a paired singleton publication")
+        parsed.append((outer, start, stop, key))
+    raw = parsed[0][0]["candidates"][0]
+    entry = parsed[1][0]["entries"][0]
+    binding = _mapping(raw.get("initial_review_binding"), "initial binding")
+    publisher = _string(binding.get("publisher_execution_attempt_id"), "publisher attempt")
+    if (publisher in (retirer_attempt_id, r["reviewer_attempt_id"])
+            or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", _string(x, "attempt"))
+                       for x in (publisher, retirer_attempt_id, r["reviewer_attempt_id"]))):
+        raise MaintenanceSupplyError("initial retirement attempt conflict")
+    review_time = _timestamp(r["reviewed_at"], "reviewed_at")
+    published_time = _timestamp(entry.get("observed_at"), "published_at")
+    expiry = _timestamp(entry.get("fresh_until"), "expiry")
+    now = _timestamp(observed_at, "observed_at")
+    if not review_time <= published_time < expiry <= review_time + timedelta(hours=1) or published_time > now:
+        raise MaintenanceSupplyError("initial retirement historical timestamps invalid")
+    # Reconstruct the historical publication via the same builder rather than
+    # introduce a second admission validator or infer authority from prose.
+    caps = _tags(r["required_capabilities"], "required_capabilities", "REVIEW_INVALID")
+    environment = _tags(r["required_environment"], "required_environment", "REVIEW_INVALID")
+    if not caps or not environment:
+        raise MaintenanceSupplyError("initial retirement requirements invalid")
+    owner = {
+        "task_ref": task_ref, "repository": repository, "body_sha256": r["owner_body_sha256"],
+        "state": "OPEN", "work_status": "READY_FOR_IMPLEMENTATION",
+        "scope_ready": True, "blocked": False, "requires_user_confirmation": False,
+        "conflict_keys": r["conflict_keys"], "trusted": True, "is_pull_request": False,
+        "entry_ref": "https://github.com/" + repository + "/issues/" + task_ref.rsplit("#",1)[1],
+        "required_capabilities": caps, "required_environment": environment,
+    }
+    old = build_existing_owner_candidate(
+        {"action": "PUBLISH_EXISTING_OWNER", "owner_ref": task_ref, "work_class": "implementation"},
+        owner, {"repository": repository, "control_ref": control_ref,
+                "trusted": True, "repository_state": "ACTIVE", "observed_at": entry["observed_at"],
+                "fresh_until": entry["fresh_until"], "publisher_execution_attempt_id": publisher})
+    if old is None:
+        raise MaintenanceSupplyError("initial retirement historical candidate invalid")
+    expected_entry = {**old["portfolio"], "initial_publication_id": old["publication_id"]}
+    expected_binding = {
+        "task": task_ref, "role": "implementer", "owner_body_sha256": r["owner_body_sha256"],
+        "review_ref": r["review_ref"], "review_body_sha256": _sha(review_body_sha256, "review body"),
+        "control_manual_sha256": r["control_manual_sha256"],
+        "publisher_execution_attempt_id": publisher, "publication_id": old["publication_id"],
+        "head_sha": r["head_sha"], "branch": r["branch"], "fee_boundary": r["fee_boundary"],
+        "risk": r["risk"], "fresh_until": entry["fresh_until"],
+        "admission_sha256": _canonical_hash(old["admission"]),
+        "portfolio_sha256": _canonical_hash(expected_entry),
+    }
+    expected_raw = {**old["admission"], "initial_review_binding": expected_binding}
+    # Hash equality is type-sensitive (True != 1 in the canonical bytes).
+    if (_canonical_hash(raw) != _canonical_hash(expected_raw)
+            or _canonical_hash(entry) != _canonical_hash(expected_entry)):
+        raise MaintenanceSupplyError("initial retirement pair or historical binding mismatch")
+    binding_sha = _canonical_hash(expected_binding)
+    expected_transition = {"task":task_ref, "control_ref":control_ref,
+        "publication_id":old["publication_id"], "publisher_execution_attempt_id":publisher,
+        "binding_sha256":binding_sha, "review_ref":r["review_ref"]}
+    if _canonical_hash(_mapping(transition, "publisher transition")) != _canonical_hash(expected_transition):
+        raise MaintenanceSupplyError("initial retirement publisher transition missing or mismatched")
+    edited = control_body
+    # Replace only the two marker payloads, descending by offset; preserve
+    # every byte outside them, including current nonprojection edits.
+    for outer, start, stop, key in sorted(parsed, key=lambda row: row[1], reverse=True):
+        outer[key] = []
+        edited = _replace_projection_payload(edited, start=start, end=stop, value=outer)
+    if control_manual_sha256(edited, repository, control_ref) != manual_before:
+        raise MaintenanceSupplyError("initial retirement changes nonprojection Control source")
+    return {"status":"DRAFT_NOT_RETIRED", "applied":False, "authority_granted":False,
+        "effect_blocked":True, "publication_id":old["publication_id"], "binding_sha256":binding_sha,
+        "publisher_execution_attempt_id":publisher, "retirer_execution_attempt_id":retirer_attempt_id,
+        "published_at":entry["observed_at"],
+        "expected_control_body_sha256":canonical_body_sha256(control_body),
+        "proposed_control_body":edited}
 
 
 def build_catalog_maintenance_candidate(

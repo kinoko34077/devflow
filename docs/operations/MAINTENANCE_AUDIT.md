@@ -159,6 +159,37 @@ Claim is not absence of an external/manual worker. If post-write
 transition reporting is unavailable, treat the effect as unresolved and
 reconcile rather than replaying the publication.
 
+### First-publication retirement (source-only, not enabled)
+
+A verified initial-origin singleton may be retired without re-admitting
+its owner task: expiry, current owner-body/HEAD changes and current manual
+Control edits are not reasons to retain an obsolete publication. The
+original unedited trusted receipt and exact original publisher transition
+on #209 are mandatory; missing, partial, edited or inconsistent proof is
+reconciliation HOLD, not a new publication or a re-send. Reconstruct the
+historical pair with the same existing candidate builder, match both hashes,
+publication ID and attempt identities, and remove both entries together
+as explicit empty arrays. Non-target bytes remain unchanged. Ordinary
+withdrawal/republish continues rejecting initial origin. Re-read the
+canonical Control, compare the exact expected current body, and confirm
+the complete post-write body before recording one retirement transition.
+An unavailable post-write transition is reconciliation HOLD; never replay
+on the basis of an uncertain report.
+
+The isolated adapter requires the existing typed, persisted Coordinator
+state read via anonymous native GET; no maintenance writer token is sent
+to the public runtime-state reader. Unavailable, malformed/unknown or
+related active/expired-unswept Claim blocks retirement. An observed empty
+state and the existing serialized writer's GET/body check/PATCH are not
+an atomic lock across systems. For publication-only retirement distinguish
+that limitation from future live Claim/lease/fencing acceptance; the
+initial consumer execution guard and auto exclusions remain in force.
+No workflow or CLI route is connected; the current publisher lacks the
+pinned Coordinator package/read preflight. Both source flags remain false.
+A future adoption must verify the actual protected writer principal,
+exact merged EC package/read path and any actual concurrent execution
+boundary before enabling, without new credentials or permissions.
+
 ## Standing maintenance as broad-work fallback
 
 Standing maintenance is predefined recurring supply backed by the repository Catalog and the standing `[MAINTENANCE] Audit Ledger`. It is not generated from idle state.
