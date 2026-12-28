@@ -77,6 +77,88 @@ and as the explicit `workflow_dispatch` mode `publish`. The workflow's default `
 
 A compact `devflow#209` transition comment is emitted only when the machine-readable supply set materially changes. Repeated identical publication is a no-op.
 
+### First reviewed admission for an existing owner
+
+The existing-owner publisher never infers a candidate from Issue prose,
+repository status, or a local plan. A first admission has an explicit
+independent bounded review receipt on devflow #209, tied to the existing
+owner Issue and a unique trusted canonical Repository Control. This is
+normal review of authorized work, not a new recurring Human approval gate
+for an already authorized, safe owning TASK. Both supply projections must be genuinely
+absent or valid exact identity/schema projections with empty arrays; any
+partial, malformed, or nonempty existing projection is left untouched.
+
+The receipt is an unedited trusted-owner GitHub comment whose first line
+is `<!-- devflow-initial-supply-review:v1 -->`, followed by a single JSON
+object. Fields are:
+
+- `repository`, `control_ref`, `task_ref`, `owner_body_sha256`, `control_body_sha256`,
+  `branch` and `head_sha`: exact live source identities, SHA-256 of canonical
+  LF-normalized Issue bodies, current default branch and full HEAD;
+  `control_manual_sha256` binds the nonprojection Control source, preserving
+  headings/gates/provenance while excluding only the four known generated
+  candidate, portfolio, repository-projection and human-portfolio blocks;
+- `work_class`: `implementation`; `reviewed_scope`, `risk` (LOW/MEDIUM),
+  `fee_boundary` (NO_ADDITIONAL_COST), `admission_basis` (MACHINE_TASK or
+  LEGACY_REVIEWED), `owner_approval_ref` (null for MACHINE_TASK, separate
+  trusted #209 source evidence URL for legacy), `owner_approval_body_sha256`
+  (null for MACHINE_TASK, exact unedited source body digest for legacy;
+  provenance only, not authorization inferred from prose), `reviewed_at` and
+  `reviewer_attempt_id`;
+- `scope_ready`, `dependency_ready`, `conflict_clear` must be true;
+  `blocked`, `requires_user_confirmation`, `human_gate`,
+  `reviewer_gate`, `external_wait`, `security_gate` must be false;
+- `required_capabilities`, `required_environment` must be explicit nonempty
+  validated tags; `conflict_keys` contains the canonical repository key
+  `repo:owner/repository`. The independent reviewer must check the scope,
+  current owner/PR/Session/dependencies, cost and safety boundary; an
+  unknown field is not false. `source_evidence` includes the observed UTC
+  time, canonical JSON digests of complete bounded owner comments/open PR
+  sets (comments up to five fixed pages/500; PRs up to one page/100;
+  any incomplete pagination means HOLD), plus exact public managed
+  dependency Issue identities/body digests/states. The reviewer binds this
+  evidence within five minutes and the publisher rechecks it; changes
+  require new independent review, not a new blanket Human approval.
+  Present but invalid or gated machine TASK
+  metadata cannot be reinterpreted as legacy.
+
+The protected publisher derives `review_ref` from the exact retrieved
+receipt; it is not a caller-supplied authority. The receipt expires in
+one hour and must be read again before the exact source recheck and
+serialized writer. A local read-only preview may use the same review
+object including the explicit `review_ref` URL:
+
+`python scripts/maintenance_audit.py plan-initial-supply --review reviewed.json --attempt-id <publisher>`
+
+This produces a non-authoritative draft; no Claim or publication.
+For the existing owner-only, main-ref protected `publish` dispatch,
+`initial_review_comment` supplies the exact #209 comment ID; leave it
+empty to keep the pre-existing publisher unchanged. Ordinary sync-check,
+Control supply and Control writer preserve direct-author trust. The initial
+protected writer alone additionally accepts a unique canonically verified
+bootstrap-derived Control (existing provenance chain and matched sections),
+with the same exact live body check. Initial apply remains
+explicitly denied until the canonical consumer validates the embedded
+`initial_review_binding` at discovery and the Claim boundary. The binding
+atomically accompanies its candidate and binds exact raw review comment
+hash, task/body, branch/HEAD, fee/risk, expiry, publication ID, publisher
+attempt and canonical admission/portfolio hashes. The paired portfolio
+entry carries `initial_publication_id` equal to the binding's publication
+ID, included in the portfolio hash. Either missing side or a mismatch
+requires HOLD; old strict readers reject the unknown fields, and ordinary
+republish/withdraw refuses either surviving origin. Removing both origins
+would be a trusted Control source rewrite, not a supported retirement.
+After independent consumer acceptance the same protected
+environment/token/queue and native Control writer are used. No provider
+launch or runtime ownership is granted by publication. Dynamic Claim,
+conflict-key and lease checks belong to the existing Coordinator; before
+implementation the separate consumer verifies current owner scope,
+noncentral Sessions/PR/dependencies, HEAD and current safety boundaries,
+obtains Claim+ACK and checks review freshness. Absence of an observed
+Claim is not absence of an external/manual worker. If post-write
+transition reporting is unavailable, treat the effect as unresolved and
+reconcile rather than replaying the publication.
+
 ## Standing maintenance as broad-work fallback
 
 Standing maintenance is predefined recurring supply backed by the repository Catalog and the standing `[MAINTENANCE] Audit Ledger`. It is not generated from idle state.

@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -39,6 +40,7 @@ from tools.maintenance_supply import (  # noqa: E402
     build_catalog_maintenance_candidate,
     build_existing_owner_candidate,
     extract_existing_admission,
+    prepare_initial_owner_supply,
     reconcile_catalog_maintenance_projection_body,
     reconcile_control_projection_body,
 )
@@ -70,6 +72,9 @@ from tools.maintenance_ledger import (  # noqa: E402
 
 PORTFOLIO_SCHEMA = "maintenance-audit-portfolio.v1"
 ERROR_SCHEMA = "maintenance-audit-error.v1"
+# Source-only bridge: a later reviewed integration must change this only
+# after the canonical EC consumer rejects invalid/unknown bound candidates.
+INITIAL_SUPPLY_CONSUMER_ACCEPTED = False
 
 
 def _utc_now() -> str:
@@ -398,6 +403,20 @@ def _candidate_tasks_from_body(body: str) -> list[str]:
     return tasks
 
 
+def _control_source_trusted(transport, issue, repository, number):
+    # Preserve the direct-author path; only a Control-specific call can use
+    # the already accepted derived bootstrap trust chain and unique lookup.
+    if is_trusted_issue_author(issue):
+        return True
+    service = devflow_mcp_core.DevflowService(transport)
+    if not service.is_repository_control_trusted(issue, repository):
+        return False
+    resolved = service.get_repository_control(repository)
+    return (resolved.get("issue_number") == number and
+            resolved.get("sections") == devflow_mcp_core.parse_sections(
+                str(issue.get("body") or ""), reject_duplicates=True))
+
+
 class _SyncCheckGitHubTransport(GitHubReadTransport):
     def get_control(
         self,
@@ -492,10 +511,18 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
         body: str,
         *,
         expected_control_repository: str | None = None,
+        allow_initial_bootstrap_control: bool = False,
     ) -> bool:
         # Existing authenticated native GET is the last observation before PATCH.
         # A #487 snapshot is a freshness/target *check*, never writer permission,
         # a lock, or an atomic expected-old-body condition on GitHub Issue PATCH.
+        if allow_initial_bootstrap_control is not False and (
+                allow_initial_bootstrap_control is not True
+                or expected_control_repository is None
+                or repository != DEVFLOW_REPOSITORY
+                or not INITIAL_SUPPLY_CONSUMER_ACCEPTED
+                or not _initial_apply_environment_ok()):
+            return False
         live = self.get_issue(repository, number)
         live_body = live.get("body")
         if not isinstance(live_body, str):
@@ -520,9 +547,13 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
             expected_title = (
                 "[REPO] " + expected_control_repository.rsplit("/", 1)[-1]
             )
+            trusted = (
+                _control_source_trusted(self, live, expected_control_repository, number)
+                if allow_initial_bootstrap_control else is_trusted_issue_author(live)
+            )
             if (
                 live.get("title") != expected_title
-                or not is_trusted_issue_author(live)
+                or not trusted
                 or _scalar_section(_sections(observation.body), "Repository")
                 != expected_control_repository
                 or not isinstance(body, str)
@@ -1004,7 +1035,343 @@ def _control_supply_snapshot(
     return snapshot, body, admission
 
 
+def _initial_review_json(text):
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise MaintenanceSupplyError("initial review has duplicate JSON fields")
+            value[key] = item
+        return value
+    return json.loads(text, object_pairs_hook=unique)
+
+
+def _plan_initial_supply(args: argparse.Namespace) -> int:
+    """Read-only entry point; never calls the Control mutation transport."""
+    review = _initial_review_json(Path(args.review).read_text(encoding="utf-8"))
+    transport = GitHubReadTransport(_token_from_env(args.token_env))
+    result = _collect_initial_supply_plan(transport, review, args.attempt_id)
+    _write(result, args.output)
+    return 0
+
+
+def _bounded_initial_page(transport, path, *, max_pages=1, repository_id=None):
+    from tools.maintenance_github import _next_link
+    import urllib.parse
+    rows = []
+    for page in range(1, max_pages+1):
+        request_path = path if page == 1 else path + f"&page={page}"
+        payload, headers = transport._request(request_path)
+        if not isinstance(payload, list) or len(payload) > 100:
+            raise MaintenanceSupplyError("initial review source page incomplete or oversized")
+        if not all(isinstance(item, dict) for item in payload):
+            raise MaintenanceSupplyError("initial review source object malformed")
+        rows.extend(payload)
+        link = headers.get("Link")
+        if link is not None and not isinstance(link, str):
+            raise MaintenanceSupplyError("initial review source pagination malformed")
+        next_link = _next_link(link) if link else None
+        if link and 'rel="next"' in link and next_link is None:
+            raise MaintenanceSupplyError("initial review source pagination malformed")
+        if next_link is None:
+            return rows
+        if page == max_pages or len(payload) != 100:
+            raise MaintenanceSupplyError("initial review source page incomplete or oversized")
+        parts = urllib.parse.urlsplit(next_link)
+        canonical = path.split("?", 1)[0]
+        suffix = re.fullmatch(r"/repos/kinoko34077/[A-Za-z0-9_.-]+(/.*)", canonical)
+        alternatives = {canonical}
+        if suffix and type(repository_id) is int and repository_id > 0:
+            alternatives.add(f"/repositories/{repository_id}" + suffix[1])
+        if (parts.scheme != "https" or parts.netloc != "api.github.com" or parts.fragment
+                or parts.path not in alternatives
+                or urllib.parse.parse_qs(parts.query, keep_blank_values=True) !=
+                    {"per_page":["100"], "page":[str(page+1)]}):
+            raise MaintenanceSupplyError("initial review source pagination target mismatch")
+        # Never dispatch arbitrary Link destinations: fixed exact endpoint only.
+    raise MaintenanceSupplyError("initial review source page incomplete or oversized")
+
+
+def _initial_source_evidence(transport, service, repository, owner_number, dependencies, *, repository_id=None):
+    def identity(value, field):
+        if type(value) is not int or value < 1:
+            raise MaintenanceSupplyError("invalid initial source " + field)
+        return value
+
+    def timestamp(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
+            raise MaintenanceSupplyError("invalid initial source timestamp")
+        dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+
+    def sha(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+            raise MaintenanceSupplyError("invalid initial source commit")
+        return value
+
+    def digest(rows):
+        return "sha256:" + hashlib.sha256(_canonical_json(rows).encode("utf-8")).hexdigest()
+
+    comments = []
+    for item in _bounded_initial_page(transport,
+            f"/repos/{repository}/issues/{owner_number}/comments?per_page=100", max_pages=5, repository_id=repository_id):
+        user = item.get("user")
+        if (not isinstance(user, dict) or not isinstance(item.get("body"), str)
+                or item.get("issue_url") != f"https://api.github.com/repos/{repository}/issues/{owner_number}"):
+            raise MaintenanceSupplyError("initial source comment identity mismatch")
+        comments.append({"id":identity(item.get("id"),"comment id"),
+            "user_id":identity(user.get("id"),"comment author"),
+            "created_at":timestamp(item.get("created_at")),
+            "updated_at":timestamp(item.get("updated_at")), "body":item["body"]})
+    if len({row["id"] for row in comments}) != len(comments):
+        raise MaintenanceSupplyError("duplicate initial source comment")
+    prs = []
+    for item in _bounded_initial_page(transport,
+            f"/repos/{repository}/pulls?state=open&per_page=100"):
+        user, head, base = item.get("user"), item.get("head"), item.get("base")
+        if (not all(isinstance(x, dict) for x in (user, head, base))
+                or not isinstance(base.get("repo"), dict) or base["repo"].get("full_name") != repository
+                or item.get("state") != "open" or type(item.get("draft")) is not bool
+                or not isinstance(item.get("title"),str) or not item["title"].strip()
+                or "body" not in item or (item["body"] is not None and not isinstance(item["body"],str))):
+            raise MaintenanceSupplyError("initial source PR identity mismatch")
+        prs.append({"number":identity(item.get("number"),"PR number"),
+            "user_id":identity(user.get("id"),"PR author"),
+            "created_at":timestamp(item.get("created_at")), "updated_at":timestamp(item.get("updated_at")),
+            "state":"open","draft":item["draft"],"head_sha":sha(head.get("sha")),
+            "base_sha":sha(base.get("sha")), "title":item["title"], "body":item["body"]})
+    if len({row["number"] for row in prs}) != len(prs):
+        raise MaintenanceSupplyError("duplicate initial source PR")
+    if not isinstance(dependencies,list) or len(dependencies)>100:
+        raise MaintenanceSupplyError("initial source dependency list invalid")
+    checked=[]
+    for dep in dependencies:
+        if (not isinstance(dep,dict) or set(dep)!={"repository","number","body_sha256","state"}
+                or not isinstance(dep["repository"],str)
+                or not re.fullmatch(r"kinoko34077/[A-Za-z0-9_.-]+",dep["repository"])):
+            raise MaintenanceSupplyError("initial dependency identity invalid")
+        d_repo=dep["repository"]; number=identity(dep["number"],"dependency number")
+        d_info=transport.get_repository(d_repo)
+        d_owner=d_info.get("owner")
+        if (d_info.get("full_name")!=d_repo or d_info.get("private") is not False
+                or d_info.get("visibility")!="public" or not isinstance(d_owner,dict)
+                or d_owner.get("id")!=79015263
+                or service.get_repository_control(d_repo).get("repository")!=d_repo):
+            raise MaintenanceSupplyError("initial dependency public managed source not verified")
+        d_issue=transport.get_issue(d_repo,number)
+        if not isinstance(d_issue.get("body"),str) or not is_trusted_issue_author(d_issue):
+            raise MaintenanceSupplyError("initial dependency owner unknown")
+        checked.append({"repository":d_repo,"number":number,
+                        "body_sha256":canonical_body_sha256(d_issue["body"]),"state":d_issue["state"]})
+    if len({(row["repository"],row["number"]) for row in checked})!=len(checked):
+        raise MaintenanceSupplyError("duplicate initial dependency")
+    return {"observed_at":_utc_now(), "owner_comments_sha256":digest(sorted(comments,key=lambda x:x["id"])),
+            "open_pull_requests_sha256":digest(sorted(prs,key=lambda x:x["number"])),
+            "dependencies":checked}
+
+
+def _collect_initial_supply_plan(transport, review, attempt_id, *, review_body_sha256=None):
+    if not isinstance(review, dict):
+        raise MaintenanceSupplyError("initial review must be an object")
+    repository = review.get("repository")
+    control_ref = review.get("control_ref")
+    owner_ref = review.get("task_ref")
+    if not all(isinstance(v, str) for v in (repository, control_ref, owner_ref)):
+        raise MaintenanceSupplyError("initial review identity unavailable")
+    control_repo, control_number = _split_issue_ref(control_ref)
+    owner_repo, owner_number = _split_issue_ref(owner_ref)
+    if control_repo != DEVFLOW_REPOSITORY or owner_repo != repository:
+        raise MaintenanceSupplyError("initial review identity mismatch")
+    service = devflow_mcp_core.DevflowService(transport)
+    resolved = service.get_repository_control(repository)
+    if resolved.get("issue_number") != control_number:
+        raise MaintenanceSupplyError("initial review is not unique canonical Control")
+    current = transport.get_issue(control_repo, control_number)
+    body = current.get("body")
+    if (not isinstance(body, str) or current.get("state") != "open"
+            or current.get("title") != f"[REPO] {repository.split('/', 1)[1]}"
+            or not service.is_repository_control_trusted(current, repository)):
+        raise MaintenanceSupplyError("initial review Control trust unavailable")
+    sections = devflow_mcp_core.parse_sections(body, reject_duplicates=True)
+    if (sections.get("Repository", "").strip() != repository
+            or sections != resolved.get("sections")):
+        raise MaintenanceSupplyError("initial review Control changed")
+    if review.get("admission_basis") == "LEGACY_REVIEWED":
+        approval_ref = review.get("owner_approval_ref")
+        match = re.fullmatch(
+            r"https://github.com/kinoko34077/devflow/issues/209#issuecomment-([1-9][0-9]*)",
+            approval_ref if isinstance(approval_ref, str) else "")
+        if match is None:
+            raise MaintenanceSupplyError("legacy admission requires source approval reference")
+        approval = transport.get_json(f"/repos/{DEVFLOW_REPOSITORY}/issues/comments/{match[1]}")
+        if (not isinstance(approval, dict) or approval.get("id") != int(match[1])
+                or approval.get("html_url") != approval_ref
+                or approval.get("issue_url") != f"https://api.github.com/repos/{DEVFLOW_REPOSITORY}/issues/209"
+                or not is_trusted_issue_author(approval)
+                or not isinstance(approval.get("body"), str) or not approval["body"].strip()
+                or not isinstance(approval.get("updated_at"), str)
+                or approval["updated_at"] != approval.get("created_at")
+                or approval["updated_at"] > review.get("reviewed_at", "")
+                or canonical_body_sha256(approval["body"]) != review.get("owner_approval_body_sha256")):
+            raise MaintenanceSupplyError("legacy admission approval source unavailable or changed")
+    repository_snapshot = transport.get_repository(repository)
+    branch = repository_snapshot.get("default_branch")
+    if not isinstance(branch, str) or not branch or branch != review.get("branch"):
+        raise MaintenanceSupplyError("initial review default branch unknown or changed")
+    import urllib.parse
+    head = transport.get_json(f"/repos/{repository}/git/ref/heads/{urllib.parse.quote(branch, safe='')}")
+    if not isinstance(head, dict) or head.get("ref") != f"refs/heads/{branch}" or not isinstance(head.get("object"), dict):
+        raise MaintenanceSupplyError("initial review HEAD unavailable")
+    evidence = review.get("source_evidence")
+    if not isinstance(evidence,dict):
+        raise MaintenanceSupplyError("initial source evidence missing")
+    current_evidence = _initial_source_evidence(transport, service, repository, owner_number,
+                                                evidence.get("dependencies"),
+                                                repository_id=repository_snapshot.get("id"))
+    for field in ("owner_comments_sha256", "open_pull_requests_sha256", "dependencies"):
+        if evidence.get(field) != current_evidence[field]:
+            raise MaintenanceSupplyError("initial source comments, PR or dependencies changed; re-review")
+    observed_at = _utc_now()
+    fresh_until = (dt.datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+                   + dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    next_action = sections.get("Next Action", "")
+    control = {
+        "repository": repository, "control_ref": control_ref, "trusted": True,
+        "repository_state": sections.get("Repository State"),
+        "work_status": sections.get("Work Status"),
+        "human_gate": (review.get("human_gate") is not False
+                       or "[USER_DECISION]" in next_action or "[HUMAN_GATE]" in next_action),
+        "reviewer_gate": review.get("reviewer_gate"),
+        "external_wait": review.get("external_wait"),
+        "security_gate": review.get("security_gate"),
+        "publisher_execution_attempt_id": attempt_id,
+        "observed_at": observed_at, "fresh_until": fresh_until,
+        "branch": branch, "head_sha": head["object"].get("sha"),
+    }
+    result = prepare_initial_owner_supply(
+        review=review, repository_snapshot=repository_snapshot,
+        owner_issue=transport.get_issue(repository, owner_number),
+        control_body=body, control_snapshot=control, review_body_sha256=review_body_sha256)
+    return result
+
+
+def _initial_review_receipt(transport, comment_id):
+    """Exact trusted, unedited, structured #209 review; not Issue prose."""
+    if type(comment_id) is not int or comment_id < 1:
+        raise MaintenanceSupplyError("invalid initial review comment identifier")
+    receipt = transport.get_json(f"/repos/{DEVFLOW_REPOSITORY}/issues/comments/{comment_id}")
+    url = f"https://github.com/{DEVFLOW_REPOSITORY}/issues/209#issuecomment-{comment_id}"
+    if (not isinstance(receipt, dict) or receipt.get("id") != comment_id
+            or receipt.get("html_url") != url
+            or receipt.get("issue_url") != f"https://api.github.com/repos/{DEVFLOW_REPOSITORY}/issues/209"
+            or not is_trusted_issue_author(receipt) or
+            receipt.get("created_at") != receipt.get("updated_at")):
+        raise MaintenanceSupplyError("initial review receipt identity or freshness invalid")
+    marker = "<!-- devflow-initial-supply-review:v1 -->"
+    body = receipt.get("body")
+    if not isinstance(body, str) or not body.startswith(marker + "\n"):
+        raise MaintenanceSupplyError("structured initial review receipt required")
+    payload = _initial_review_json(body[len(marker):].strip())
+    if not isinstance(payload, dict) or "review_ref" in payload:
+        raise MaintenanceSupplyError("initial review receipt payload malformed")
+    created_at = receipt.get("created_at")
+    reviewed_at = payload.get("reviewed_at")
+    if not all(isinstance(value, str) and value.endswith("Z")
+               for value in (created_at, reviewed_at)):
+        raise MaintenanceSupplyError("initial review receipt time unavailable")
+    created = dt.datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    reviewed = dt.datetime.fromisoformat(reviewed_at.replace("Z", "+00:00"))
+    if not 0 <= (created - reviewed).total_seconds() <= 300:
+        raise MaintenanceSupplyError("initial review receipt time mismatch")
+    payload["review_ref"] = url
+    return payload, canonical_body_sha256(body)
+
+
+def _initial_apply_environment_ok() -> bool:
+    return all(os.environ.get(key) == value for key, value in {
+        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REPOSITORY": DEVFLOW_REPOSITORY, "GITHUB_REF": "refs/heads/main",
+        "GITHUB_ACTOR_ID": "79015263", "GITHUB_ACTOR": "kinoko34077",
+        "GITHUB_TRIGGERING_ACTOR": "kinoko34077",
+    }.items())
+
+
+def _require_initial_review_target(args, review):
+    if (review.get("repository") != args.repository
+            or review.get("control_ref") != f"{DEVFLOW_REPOSITORY}#{args.control}"
+            or review.get("task_ref") != args.owner
+            or review.get("work_class") != args.work_class):
+        raise MaintenanceSupplyError("initial review receipt target mismatch")
+
+
+def _publish_initial_supply(args: argparse.Namespace) -> int:
+    """Protected existing publisher call site; no Claim or consumer effects."""
+    if args.apply and not _initial_apply_environment_ok():
+        raise MaintenanceSupplyError("initial apply requires owner protected publish workflow")
+    transport = _SyncCheckGitHubTransport(_token_from_env(args.token_env))
+    review, review_body_sha256 = _initial_review_receipt(transport, args.initial_review_comment)
+    _require_initial_review_target(args, review)
+    plan = _collect_initial_supply_plan(transport, review, args.attempt_id,
+                                        review_body_sha256=review_body_sha256)
+    if not args.apply:
+        _write(plan, args.output)
+        return 0
+    if not INITIAL_SUPPLY_CONSUMER_ACCEPTED:
+        raise MaintenanceSupplyError(
+            "initial apply HOLD: canonical consumer review-binding enforcement not yet accepted")
+    return _apply_initial_supply_verified(transport, args, review, review_body_sha256)
+
+
+def _apply_initial_supply_verified(transport, args, review, review_body_sha256):
+    """Source-only writer candidate; not called by the current protected entry.
+    Do not connect until the canonical consumer enforces initial binding.
+    """
+    if not INITIAL_SUPPLY_CONSUMER_ACCEPTED:
+        raise MaintenanceSupplyError("initial apply HOLD: consumer binding not accepted")
+    if args.apply is not True or not _initial_apply_environment_ok():
+        raise MaintenanceSupplyError("initial apply requires owner protected publish workflow")
+    # Re-read receipt and exact live evidence immediately before the existing
+    # serialized writer. Dynamic Claim and lease are solely the consumer's
+    # responsibility, as is mandatory pre-implementation Session/PR recheck.
+    _require_initial_review_target(args, review)
+    if _initial_review_receipt(transport, args.initial_review_comment) != (review, review_body_sha256):
+        raise MaintenanceSupplyError("initial review receipt changed")
+    plan = _collect_initial_supply_plan(transport, review, args.attempt_id,
+                                        review_body_sha256=review_body_sha256)
+    if plan["initial_binding"] is None or plan["binding_sha256"] is None:
+        raise MaintenanceSupplyError("initial binding missing before effect")
+    edited = plan["proposed_control_body"]
+    if not transport.update_issue_body(
+            DEVFLOW_REPOSITORY, args.control, plan["expected_control_body_sha256"],
+            edited, expected_control_repository=args.repository,
+            allow_initial_bootstrap_control=True):
+        raise MaintenanceSupplyError("Control changed before initial publication")
+    current = transport.get_issue(DEVFLOW_REPOSITORY, args.control)
+    if (current.get("body") != edited or not devflow_mcp_core.DevflowService(transport)
+            .is_repository_control_trusted(current, args.repository)):
+        raise MaintenanceSupplyError("post-write initial Control readback mismatch")
+    payload = {"status":"INITIAL_SUPPLY_PUBLISHED", "applied":True,
+               "authority_granted":False, "review_ref":review["review_ref"],
+               "publication_id":plan["supply"]["publication_id"],
+               "publisher_attempt_id":args.attempt_id, "live_conflicts":"NOT_EVALUATED"}
+    transition = "<!-- devflow-initial-supply-transition:v1 -->\n" + json.dumps({
+        "task": args.owner, "control_ref": review["control_ref"],
+        "publication_id": plan["supply"]["publication_id"],
+        "publisher_execution_attempt_id": args.attempt_id,
+        "binding_sha256": plan["binding_sha256"], "review_ref": review["review_ref"],
+    }, sort_keys=True, ensure_ascii=False)
+    try:
+        payload["transition_recorded"] = transport.post_supply_transition(transition)
+    except GitHubReadError:
+        payload["transition_recorded"] = False
+    _write(payload, args.output)
+    return 0 if payload["transition_recorded"] else 2
+
+
 def _publish_supply(args: argparse.Namespace) -> int:
+    if getattr(args, "initial_review_comment", None) is not None:
+        return _publish_initial_supply(args)
+
     token = _token_from_env(args.token_env)
     transport = _SyncCheckGitHubTransport(token)
     observed_at = args.observed_at or _utc_now()
@@ -2006,6 +2373,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     sync_check.set_defaults(func=_sync_check)
 
+    initial = sub.add_parser("plan-initial-supply")
+    initial.add_argument("--review", required=True)
+    initial.add_argument("--attempt-id", required=True)
+    initial.add_argument("--token-env", default="MAINTENANCE_AUDIT_TOKEN")
+    initial.add_argument("--output")
+    initial.set_defaults(func=_plan_initial_supply)
+
     publish = sub.add_parser("publish-supply")
     publish.add_argument("--repository", required=True)
     publish.add_argument(
@@ -2031,6 +2405,8 @@ def _parser() -> argparse.ArgumentParser:
         default="MAINTENANCE_SUPPLY_TOKEN",
     )
     publish.add_argument("--observed-at")
+    publish.add_argument("--initial-review-comment", type=int,
+                         help="exact trusted structured #209 initial-review comment id")
     publish.add_argument("--output")
     publish.add_argument(
         "--apply",
