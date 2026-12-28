@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import json
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -23,13 +24,22 @@ def args(value=None,**kw):
         "initial_transition_comment":None,"initial_reconcile_operation_id":None,**kw})
 
 class InitialSupplyWiringTests(unittest.TestCase):
-    def test_accepted_producer_flags_do_not_admit_ec_execution(self):
+    def test_producer_flags_accepted(self):
         for gate in FLAGS:
             self.assertIs(getattr(cli,gate),True)
+
+    def test_accepted_producer_flags_do_not_admit_ec_execution(self):
+        required=os.environ.get("DEVFLOW_REQUIRE_INITIAL_EC_PIN") == "1"
         try:
             from execution_coordinator import bootstrap_pickup
         except ImportError:
-            self.skipTest("pinned EC not present in standalone source tests")
+            if required:
+                self.fail("mandatory initial-publication EC pin unavailable")
+            self.skipTest("initial-publication EC pin not present")
+        if not hasattr(bootstrap_pickup,"INITIAL_REVIEW_EXECUTION_ACCEPTED"):
+            if required:
+                self.fail("mandatory EC pin has no initial-review execution gate")
+            self.skipTest("legacy MCP dependency predates initial-review gate")
         self.assertIs(bootstrap_pickup.INITIAL_REVIEW_EXECUTION_ACCEPTED,False)
 
     def test_exact_routes_and_exclusivity(self):
