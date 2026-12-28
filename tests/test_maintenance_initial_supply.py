@@ -288,6 +288,7 @@ class InitialSupplyTests(unittest.TestCase):
         receipt_sha="sha256:"+"1"*64
         plan=ms.prepare_initial_owner_supply(**f,review_body_sha256=receipt_sha)
         review=f["review"]
+        plan["journal_before_raw_sha256"]=cli.journal.raw_digest(f["control_body"])
         args=argparse.Namespace(apply=True, token_env="TEST", initial_review_comment=1,
               repository=review["repository"], control=500, owner=review["task_ref"],
               work_class="implementation", attempt_id="publisher-a", output=None)
@@ -314,20 +315,22 @@ class InitialSupplyTests(unittest.TestCase):
             cli._publish_initial_supply(args)
         with patch.dict("os.environ",protected,clear=True), patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan), self.assertRaisesRegex(ValueError,"HOLD"):
             cli._publish_initial_supply(args)
-        with patch.dict("os.environ",protected,clear=True), patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",side_effect=ValueError("stale")), self.assertRaisesRegex(ValueError,"stale"):
+        with patch.dict("os.environ",protected,clear=True), patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",side_effect=ValueError("stale")), self.assertRaisesRegex(ValueError,"stale"):
             cli._apply_initial_supply_verified(transport,args,review,receipt_sha)
         self.assertEqual(transport.effects,[])
-        with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.dict("os.environ",protected,clear=True), patch.object(cli,"_initial_review_receipt") as reread:
+        with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True), patch.dict("os.environ",protected,clear=True), patch.object(cli,"_initial_review_receipt") as reread:
             wrong = argparse.Namespace(**{**vars(args),"control":501})
             with self.assertRaisesRegex(ValueError,"target mismatch"):
                 cli._apply_initial_supply_verified(transport,wrong,review,receipt_sha)
             reread.assert_not_called()
         self.assertEqual(transport.effects,[])
-        with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.dict("os.environ",protected,clear=True), patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan) as collect, patch.object(cli.devflow_mcp_core,"DevflowService",Service), contextlib.redirect_stdout(io.StringIO()) as out:
+        with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True), patch.dict("os.environ",protected,clear=True), patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan) as collect, patch.object(cli.devflow_mcp_core,"DevflowService",Service), patch.object(cli,"_journal_begin"), patch.object(cli,"_journal_assert_pending"), patch.object(cli,"_journal_terminal_observed",return_value=True), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli._apply_initial_supply_verified(transport,args,review,receipt_sha),0)
-        self.assertEqual(collect.call_count,1)
+        self.assertEqual(collect.call_count,2)
         self.assertEqual(len(transport.effects),2)
-        self.assertEqual(transport.effects[0][-1], {"expected_control_repository":review["repository"], "allow_initial_bootstrap_control":True})
+        self.assertEqual(transport.effects[0][-1], {"expected_control_repository":review["repository"], "allow_initial_bootstrap_control":True, "expected_initial_raw_sha256":plan["journal_before_raw_sha256"],
+            "initial_publish_clock":{"reviewed_at":review["reviewed_at"],"observed_at":plan["supply"]["portfolio"]["observed_at"],
+                                     "fresh_until":plan["supply"]["portfolio"]["fresh_until"]}})
         self.assertIn("publisher-a",transport.effects[1])
         self.assertFalse(json.loads(out.getvalue())["authority_granted"])
 
@@ -388,11 +391,12 @@ class InitialSupplyTests(unittest.TestCase):
         def write(digest=None, **kw):
             return transport.update_issue_body(OWNER+"/devflow",500,
                 digest or canonical_body_sha256(body), body,
-                expected_control_repository=repo, allow_initial_bootstrap_control=True, **kw)
+                expected_control_repository=repo, allow_initial_bootstrap_control=True,
+                expected_initial_raw_sha256=cli.journal.raw_digest(body), **kw)
         with patch.object(cli.devflow_mcp_core,"DevflowService",Service), patch.dict("os.environ",PROTECTED,clear=True):
             self.assertFalse(write())
             transport.get_issue.assert_not_called()
-            with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True):
+            with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True):
                 self.assertTrue(write())
                 self.assertFalse(write("sha256:"+"f"*64))
                 Service.trusted = False
@@ -465,7 +469,7 @@ class InitialSupplyTests(unittest.TestCase):
         import argparse
         args=argparse.Namespace(apply=True)
         for key in PROTECTED:
-            with self.subTest(key=key), patch.dict("os.environ",{**PROTECTED,key:"wrong"},clear=True), patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"_initial_review_receipt") as reread:
+            with self.subTest(key=key), patch.dict("os.environ",{**PROTECTED,key:"wrong"},clear=True), patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True), patch.object(cli,"_initial_review_receipt") as reread:
                 with self.assertRaisesRegex(ValueError, "protected publish workflow"):
                     cli._publish_initial_supply(args)
                 with self.assertRaisesRegex(ValueError, "protected publish workflow"):
@@ -558,6 +562,13 @@ class InitialSupplyTests(unittest.TestCase):
                 rc=cli.main(["plan-initial-supply","--review",str(path),"--attempt-id","publisher-a"])
             self.assertEqual(rc,0,out.getvalue())
             self.assertEqual(json.loads(out.getvalue())["status"],"DRAFT_NOT_PUBLISHED")
+            before=json.loads(out.getvalue())
+            with patch.object(cli.devflow_mcp_core,"DevflowService",FakeService),patch.object(cli,"_utc_now",return_value="2026-12-27T18:00:01Z"):
+                after=cli._collect_initial_supply_plan(FakeTransport("fixture"),review,"publisher-a",plan_observed_at=NOW)
+                self.assertEqual(after["proposed_control_body"],before["proposed_control_body"])
+            with patch.object(cli.devflow_mcp_core,"DevflowService",FakeService),patch.object(cli,"_utc_now",return_value="2026-12-27T19:00:01Z"):
+                with self.assertRaisesRegex(ValueError,"freshness unavailable"):
+                    cli._collect_initial_supply_plan(FakeTransport("fixture"),review,"publisher-a",plan_observed_at=NOW)
 
 class InitialRetirementTests(unittest.TestCase):
     def inputs(self, *, legacy=False):
@@ -690,25 +701,99 @@ class InitialRetirementTests(unittest.TestCase):
             self.assertEqual(cli._initial_retirement_runtime(repo,task),at)
             self.assertEqual(read.call_args.args[0]._token,"")
             self.assertEqual(read.call_args.kwargs,{"require_persisted_snapshot":True})
-            for task_ref,keys in ((task,()),(repo+"#999",()),("kinoko34077/else#2",("repo:"+repo,))):
+            # An empty runtime state with future metadata cannot be admitted.
+            read.return_value=StateReadResult(CoordinatorState(),
+                (now+timedelta(minutes=5)).isoformat().replace("+00:00","Z"))
+            with self.assertRaisesRegex(ValueError,"runtime unavailable or unknown"):
+                cli._initial_retirement_runtime(repo,task)
+            # Each separate source of relatedness blocks, even for unswept leases.
+            for task_ref,keys in ((task,()),(repo+"#999",()),("kinoko34077/else#2",("repo:"+repo,)),
+                    ("kinoko34077/else#2",("component:"+repo+":ui",)),
+                    ("kinoko34077/else#2",("path-group:"+repo+":src",))):
                 read.return_value=state({"claim":Claim("claim",1,task_ref,Role.IMPLEMENTER,"worker",
                     keys,now,now,now,now-timedelta(seconds=1))})
                 with self.subTest(task=task_ref), self.assertRaisesRegex(ValueError,"related Claim"):
                     cli._initial_retirement_runtime(repo,task)
 
+    def test_retirement_each_flag_and_protected_actor_is_independently_required(self):
+        import argparse
+        args=argparse.Namespace(apply=True)
+        flags=("INITIAL_SUPPLY_RETIREMENT_ACCEPTED","INITIAL_SUPPLY_CONSUMER_ACCEPTED",
+               "INITIAL_SUPPLY_JOURNAL_ACCEPTED")
+        transport=Mock()
+        # A single False must block even when the other two gates pass.
+        for blocked in flags:
+            with self.subTest(blocked=blocked), contextlib.ExitStack() as stack:
+                for flag in flags:
+                    stack.enter_context(patch.object(cli,flag,flag!=blocked))
+                stack.enter_context(patch.dict("os.environ",PROTECTED,clear=True))
+                collect=stack.enter_context(patch.object(cli,"_collect_initial_retirement_plan",
+                    side_effect=AssertionError("incorrectly reached effect preparation")))
+                with self.assertRaisesRegex(ValueError,"HOLD"):
+                    cli._apply_initial_retirement_verified(transport,args)
+                collect.assert_not_called()
+        # Actor context is a separate condition, as is the strict bool apply.
+        with contextlib.ExitStack() as stack:
+            for flag in flags:
+                stack.enter_context(patch.object(cli,flag,True))
+            collect=stack.enter_context(patch.object(cli,"_collect_initial_retirement_plan",
+                side_effect=AssertionError("incorrectly reached effect preparation")))
+            for key in PROTECTED:
+                with self.subTest(key=key),patch.dict("os.environ",{**PROTECTED,key:"wrong"},clear=True):
+                    with self.assertRaisesRegex(ValueError,"protected publish workflow"):
+                        cli._apply_initial_retirement_verified(transport,args)
+            for value in (False,1,"true"):
+                with self.subTest(apply=value),patch.dict("os.environ",PROTECTED,clear=True):
+                    with self.assertRaisesRegex(ValueError,"protected publish workflow"):
+                        cli._apply_initial_retirement_verified(transport,argparse.Namespace(apply=value))
+            collect.assert_not_called()
+        transport.assert_not_called()
+        transport.update_issue_body.assert_not_called()
+        transport.post_supply_transition.assert_not_called()
+
+    def test_retirement_exact_opt_in_and_post_readback_are_required(self):
+        import argparse
+        g=self.inputs()
+        plan=ms.prepare_initial_owner_retirement(**g)
+        plan.update(review_ref=g["review"]["review_ref"],journal_before_raw_sha256=cli.journal.raw_digest(g["control_body"]))
+        args=argparse.Namespace(apply=True,control=500,repository=g["repository"],
+            owner=g["task_ref"],attempt_id=g["retirer_attempt_id"],output=None)
+        for body_matches, trusted in ((False,True),(True,False)):
+            with self.subTest(body_matches=body_matches,trusted=trusted),contextlib.ExitStack() as stack:
+                transport=Mock()
+                transport.update_issue_body.return_value=True
+                transport.get_issue.return_value={"body":plan["proposed_control_body"] if body_matches else "drift"}
+                stack.enter_context(patch.dict("os.environ",PROTECTED,clear=True))
+                for flag in ("INITIAL_SUPPLY_RETIREMENT_ACCEPTED","INITIAL_SUPPLY_CONSUMER_ACCEPTED","INITIAL_SUPPLY_JOURNAL_ACCEPTED"):
+                    stack.enter_context(patch.object(cli,flag,True))
+                stack.enter_context(patch.object(cli,"_collect_initial_retirement_plan",return_value=plan))
+                stack.enter_context(patch.object(cli,"_journal_begin"))
+                stack.enter_context(patch.object(cli,"_journal_assert_pending"))
+                service=stack.enter_context(patch.object(cli.devflow_mcp_core,"DevflowService"))
+                service.return_value.is_repository_control_trusted.return_value=trusted
+                with self.assertRaisesRegex(ValueError,"readback mismatch; reconcile HOLD"):
+                    cli._apply_initial_retirement_verified(transport,args)
+                transport.update_issue_body.assert_called_once_with("kinoko34077/devflow",500,
+                    plan["expected_control_body_sha256"],plan["proposed_control_body"],
+                    expected_control_repository=g["repository"],allow_initial_bootstrap_control=True,
+                    expected_initial_raw_sha256=plan["journal_before_raw_sha256"])
+                transport.post_supply_transition.assert_not_called()
+
     def test_retirement_adapter_denies_and_cas_failure_has_no_transition(self):
         import argparse
         g=self.inputs()
         plan=ms.prepare_initial_owner_retirement(**g)
+        plan["review_ref"]=g["review"]["review_ref"]
+        plan["journal_before_raw_sha256"]=cli.journal.raw_digest(g["control_body"])
         args=argparse.Namespace(apply=True,control=500,repository=g["repository"],
                 owner=g["task_ref"],attempt_id=g["retirer_attempt_id"],output=None)
         transport=Mock()
-        with patch.dict("os.environ",PROTECTED,clear=True),patch.object(cli,"_collect_initial_retirement_plan",return_value=plan) as collect:
+        with patch.dict("os.environ",PROTECTED,clear=True),patch.object(cli,"_collect_initial_retirement_plan",return_value=plan) as collect, patch.object(cli,"_journal_begin"), patch.object(cli,"_journal_assert_pending"):
             with self.assertRaisesRegex(ValueError,"HOLD"):
                 cli._apply_initial_retirement_verified(transport,args)
             collect.assert_not_called()
             transport.update_issue_body.assert_not_called()
-            with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True),patch.object(cli,"INITIAL_SUPPLY_RETIREMENT_ACCEPTED",True):
+            with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True),patch.object(cli,"INITIAL_SUPPLY_RETIREMENT_ACCEPTED",True):
                 transport.update_issue_body.return_value=False
                 with self.assertRaisesRegex(ValueError,"changed before"):
                     cli._apply_initial_retirement_verified(transport,args)
