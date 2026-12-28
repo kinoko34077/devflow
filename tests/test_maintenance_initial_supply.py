@@ -313,7 +313,7 @@ class InitialSupplyTests(unittest.TestCase):
         transport=Transport()
         with patch.dict("os.environ",{},clear=True), self.assertRaises(ValueError):
             cli._publish_initial_supply(args)
-        with patch.dict("os.environ",protected,clear=True), patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan), self.assertRaisesRegex(ValueError,"HOLD"):
+        with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",False), patch.dict("os.environ",protected,clear=True), patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan), self.assertRaisesRegex(ValueError,"HOLD"):
             cli._publish_initial_supply(args)
         with patch.dict("os.environ",protected,clear=True), patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",side_effect=ValueError("stale")), self.assertRaisesRegex(ValueError,"stale"):
             cli._apply_initial_supply_verified(transport,args,review,receipt_sha)
@@ -325,8 +325,8 @@ class InitialSupplyTests(unittest.TestCase):
             reread.assert_not_called()
         self.assertEqual(transport.effects,[])
         with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True), patch.dict("os.environ",protected,clear=True), patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport), patch.object(cli,"_initial_review_receipt",return_value=(review,receipt_sha)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan) as collect, patch.object(cli.devflow_mcp_core,"DevflowService",Service), patch.object(cli,"_journal_begin"), patch.object(cli,"_journal_assert_pending"), patch.object(cli,"_journal_terminal_observed",return_value=True), contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(cli._apply_initial_supply_verified(transport,args,review,receipt_sha),0)
-        self.assertEqual(collect.call_count,2)
+            self.assertEqual(cli._publish_supply(args),0)
+        self.assertEqual(collect.call_count,3)
         self.assertEqual(len(transport.effects),2)
         self.assertEqual(transport.effects[0][-1], {"expected_control_repository":review["repository"], "allow_initial_bootstrap_control":True, "expected_initial_raw_sha256":plan["journal_before_raw_sha256"],
             "initial_publish_clock":{"reviewed_at":review["reviewed_at"],"observed_at":plan["supply"]["portfolio"]["observed_at"],
@@ -394,7 +394,9 @@ class InitialSupplyTests(unittest.TestCase):
                 expected_control_repository=repo, allow_initial_bootstrap_control=True,
                 expected_initial_raw_sha256=cli.journal.raw_digest(body), **kw)
         with patch.object(cli.devflow_mcp_core,"DevflowService",Service), patch.dict("os.environ",PROTECTED,clear=True):
-            self.assertFalse(write())
+            for gate in ("INITIAL_SUPPLY_CONSUMER_ACCEPTED","INITIAL_SUPPLY_RETIREMENT_ACCEPTED","INITIAL_SUPPLY_JOURNAL_ACCEPTED"):
+                with patch.object(cli,gate,False):
+                    self.assertFalse(write())
             transport.get_issue.assert_not_called()
             with patch.object(cli,"INITIAL_SUPPLY_CONSUMER_ACCEPTED",True), patch.object(cli,"INITIAL_SUPPLY_JOURNAL_ACCEPTED",True):
                 self.assertTrue(write())
@@ -789,7 +791,7 @@ class InitialRetirementTests(unittest.TestCase):
                 owner=g["task_ref"],attempt_id=g["retirer_attempt_id"],output=None)
         transport=Mock()
         with patch.dict("os.environ",PROTECTED,clear=True),patch.object(cli,"_collect_initial_retirement_plan",return_value=plan) as collect, patch.object(cli,"_journal_begin"), patch.object(cli,"_journal_assert_pending"):
-            with self.assertRaisesRegex(ValueError,"HOLD"):
+            with patch.object(cli,"INITIAL_SUPPLY_RETIREMENT_ACCEPTED",False), self.assertRaisesRegex(ValueError,"HOLD"):
                 cli._apply_initial_retirement_verified(transport,args)
             collect.assert_not_called()
             transport.update_issue_body.assert_not_called()
@@ -803,7 +805,10 @@ class InitialRetirementTests(unittest.TestCase):
                 transport.post_supply_transition.return_value=False
                 with patch.object(cli.devflow_mcp_core,"DevflowService") as service, contextlib.redirect_stdout(io.StringIO()) as out:
                     service.return_value.is_repository_control_trusted.return_value=True
-                    self.assertEqual(cli._apply_initial_retirement_verified(transport,args),2)
+                    call=argparse.Namespace(**{**vars(args),"initial_review_comment":1,
+                        "initial_transition_comment":4,"token_env":"TEST"})
+                    with patch.object(cli,"_token_from_env",return_value="fixture"), patch.object(cli,"_SyncCheckGitHubTransport",return_value=transport):
+                        self.assertEqual(cli._publish_supply(call),2)
                 self.assertEqual(json.loads(out.getvalue())["status"],"RETIREMENT_RECONCILE_HOLD")
                 self.assertFalse(json.loads(out.getvalue())["authority_granted"])
                 self.assertEqual(transport.post_supply_transition.call_count,1)

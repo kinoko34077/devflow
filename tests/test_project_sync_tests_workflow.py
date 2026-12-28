@@ -64,6 +64,24 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
         self.assertIn("!cancelled() && steps.install.outcome == 'success'", verify[unit:])
         self.assertNotIn("continue-on-error:", verify)
 
+    def test_initial_publication_consumer_matches_protected_pin(self) -> None:
+        verify = WORKFLOW.read_text(encoding="utf-8").split("  verify:", 1)[1].split("  mcp-stdio-python311:", 1)[0]
+        publish = (ROOT / ".github/workflows/maintenance-audit.yml").read_text(encoding="utf-8")
+        marker = verify.index("      - name: Checkout exact public EC initial-publication consumer")
+        self.assertLess(verify.index("      - name: Unit tests"), marker)
+        checkout, checks = verify[marker:].split("      - name: Verify pinned initial-publication contract", 1)
+        pin = re.search(r"ref: ([0-9a-f]{40})", checkout).group(1)
+        protected = publish.split("      - name: Checkout public EC for initial retirement or reconciliation", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("ref: " + pin, protected)
+        self.assertIn("persist-credentials: false", checkout)
+        self.assertIn("repository: kinoko34077/execution-coordinator", checkout)
+        self.assertIn("DEVFLOW_REQUIRE_INITIAL_EC_PIN: '1'", checks)
+        self.assertIn("PYTHONPATH: ${{ github.workspace }}/consumer/src", checks)
+        self.assertIn('test "$(git -C consumer rev-parse HEAD)" = ' + repr(pin), checks)
+        self.assertIn("test_accepted_producer_flags_do_not_admit_ec_execution", checks)
+        self.assertIn('python -B tests/initial_review_contract_integration.py "$GITHUB_WORKSPACE"', checks)
+        self.assertNotIn("continue-on-error:", verify)
+
     def test_main_push_filter_covers_feature_spec_and_operations_routes(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         push = re.search(

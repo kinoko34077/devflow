@@ -1,5 +1,9 @@
 """Effect-free journal fixtures and positive/negative lifecycle boundaries."""
 import json
+import copy
+from contextlib import ExitStack
+import argparse
+import io
 import unittest
 from unittest.mock import Mock, patch
 from tools import initial_supply_journal as j
@@ -84,6 +88,88 @@ class JournalTests(unittest.TestCase):
         with patch.object(cli,"_journal_history",side_effect=[read([]),read([intent_comment(2,value)])]):
             cli._journal_begin(transport,value)
         self.assertEqual(transport.post_supply_transition.call_count,1)
+
+    def test_completed_attempt_cannot_be_reused_and_unknown_history_cannot_post(self):
+        publish=intent()
+        retire=intent("RETIRE","retirer",before="paired",after="empty")
+        completed=[intent_comment(2,publish),terminal(3,publish),intent_comment(4,retire),terminal(5,retire)]
+        reuse=intent(attempt="publisher",publisher="publisher",before="different",after="new-pair")
+        self.assertNotEqual(reuse["operation_id"],publish["operation_id"])
+        transport=Mock()
+        with patch.object(cli,"_journal_history",return_value=read(completed)):
+            with self.assertRaisesRegex(ValueError,"prior attempt"):
+                cli._journal_begin(transport,reuse)
+        for rows,reason in (
+            ([terminal(3,publish)],"unmatched or duplicate terminal"),
+            ([intent_comment(2,publish),terminal(3,publish),terminal(4,publish)],"unmatched or duplicate terminal"),
+            ([intent_comment(2,publish),{**terminal(3,publish),"updated_at":"2026-12-27T18:00:01Z"}],"identity or edit invalid"),
+            ([{**intent_comment(2,publish),"user":{"id":1,"login":"kinoko34077"}}],"identity or edit invalid"),
+            ([intent_comment(2,publish),intent_comment(3,reuse)],"duplicate or overlapping intent"),
+            ([comment(2,"<!-- devflow-initial-supply-unknown:v1 -->")],"marker unknown"),
+            ([comment(2,j.INTENT+"\n{broken")],"payload malformed"),
+        ):
+            with self.subTest(reason=reason), patch.object(cli,"_journal_history",side_effect=lambda *a: read(rows)):
+                with self.assertRaisesRegex(ValueError,reason):
+                    cli._journal_begin(transport,retire)
+        transport.post_supply_transition.assert_not_called()
+        transport.update_issue_body.assert_not_called()
+
+    def test_publish_receipt_or_intent_drift_holds_before_patch(self):
+        from tests.test_maintenance_initial_supply import fixture,PROTECTED
+        from tools import maintenance_supply as ms
+        f=fixture(); review=f["review"]; digest="sha256:"+"1"*64
+        plan=ms.prepare_initial_owner_supply(**f,review_body_sha256=digest)
+        plan["journal_before_raw_sha256"]=j.raw_digest(f["control_body"])
+        call=argparse.Namespace(apply=True,repository=review["repository"],control=500,owner=review["task_ref"],
+            work_class="implementation",initial_review_comment=1,attempt_id="publisher-a",output=None)
+        for case,reason in (("receipt","intent receipt changed"),("plan","intent live plan changed"),
+                            ("pending","intent readback unknown")):
+            with self.subTest(case=case), ExitStack() as stack:
+                transport=Mock(); rows=[]
+                def native_post(body):
+                    if case!="pending":
+                        rows.append(comment(2,body))
+                    return True
+                transport.post_supply_transition.side_effect=native_post
+                changed_plan=copy.deepcopy(plan)
+                changed_plan["journal_before_raw_sha256"]="sha256:"+"d"*64
+                stack.enter_context(patch.dict("os.environ",PROTECTED,clear=True))
+                stack.enter_context(patch.object(cli,"_initial_review_receipt",side_effect=[(review,digest),
+                    (review,"sha256:"+"f"*64) if case=="receipt" else (review,digest)]))
+                stack.enter_context(patch.object(cli,"_collect_initial_supply_plan",side_effect=[plan,changed_plan if case=="plan" else plan]))
+                stack.enter_context(patch.object(cli,"_journal_history",side_effect=lambda *a: read(rows)))
+                with self.assertRaisesRegex(ValueError,reason):
+                    cli._apply_initial_supply_verified(transport,call,review,digest)
+                self.assertEqual(1,transport.post_supply_transition.call_count)
+                self.assertTrue(transport.post_supply_transition.call_args.args[0].startswith(j.INTENT))
+                transport.update_issue_body.assert_not_called()
+
+    def test_publish_terminal_post_success_without_exact_readback_remains_hold(self):
+        from tests.test_maintenance_initial_supply import fixture,PROTECTED
+        from tools import maintenance_supply as ms
+        f=fixture(); review=f["review"]; digest="sha256:"+"1"*64
+        plan=ms.prepare_initial_owner_supply(**f,review_body_sha256=digest)
+        plan["journal_before_raw_sha256"]=j.raw_digest(f["control_body"])
+        call=argparse.Namespace(apply=True,repository=review["repository"],control=500,owner=review["task_ref"],
+            work_class="implementation",initial_review_comment=1,attempt_id="publisher-a",output=None)
+        transport=Mock(); rows=[]
+        def post_without_terminal_readback(body):
+            if body.startswith(j.INTENT):
+                rows.append(comment(2,body))
+            return True
+        transport.post_supply_transition.side_effect=post_without_terminal_readback
+        transport.update_issue_body.return_value=True
+        transport.get_issue.return_value={"body":plan["proposed_control_body"]}
+        with patch.dict("os.environ",PROTECTED,clear=True), patch.object(cli,"_initial_review_receipt",return_value=(review,digest)), patch.object(cli,"_collect_initial_supply_plan",return_value=plan), patch.object(cli,"_journal_history",side_effect=lambda *a:read(rows)), patch.object(cli.devflow_mcp_core,"DevflowService") as svc, patch.object(cli,"_write") as output:
+            svc.return_value.is_repository_control_trusted.return_value=True
+            self.assertEqual(2,cli._apply_initial_supply_verified(transport,call,review,digest))
+            self.assertEqual("PUBLICATION_RECONCILE_HOLD",output.call_args.args[0]["status"])
+            self.assertFalse(output.call_args.args[0]["transition_recorded"])
+            with self.assertRaisesRegex(ValueError,"unresolved"):
+                cli._apply_initial_supply_verified(transport,call,review,digest)
+        self.assertEqual(1,transport.update_issue_body.call_count)
+        self.assertEqual(2,transport.post_supply_transition.call_count)
+        self.assertEqual(1,len(read(rows)["pending"]))
 
     def test_existing_transition_schema_not_changed(self):
         marker,payload=j.terminal_for(intent())
@@ -199,6 +285,15 @@ class JournalTests(unittest.TestCase):
                         expected_initial_raw_sha256=j.raw_digest(body),initial_publish_clock=clock),expected)
                     self.assertEqual(transport.get_issue.call_count,1)
                     self.assertEqual(transport._opener.call_count,int(expected))
+            # Canonically equivalent newlines must still fail the last raw CAS.
+            transport._opener.reset_mock()
+            transport.get_issue.return_value={**issue,"body":body.replace("\n","\r\n")}
+            self.assertEqual(canonical_body_sha256(body),canonical_body_sha256(transport.get_issue.return_value["body"]))
+            self.assertFalse(transport.update_issue_body("kinoko34077/devflow",500,canonical_body_sha256(body),
+                delta,expected_control_repository=repo,allow_initial_bootstrap_control=True,
+                expected_initial_raw_sha256=j.raw_digest(body)))
+            transport._opener.assert_not_called()
+            transport.get_issue.return_value=issue
             # An expired historical retirement still has no publication timer.
             with patch.object(cli,"_utc_now",return_value="2026-12-28T00:00:00Z"):
                 transport._opener.reset_mock()

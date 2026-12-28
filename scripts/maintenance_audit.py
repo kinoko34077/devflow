@@ -73,12 +73,11 @@ from tools.maintenance_ledger import (  # noqa: E402
 
 PORTFOLIO_SCHEMA = "maintenance-audit-portfolio.v1"
 ERROR_SCHEMA = "maintenance-audit-error.v1"
-# Source-only bridge: a later reviewed integration must change this only
-# after the canonical EC consumer rejects invalid/unknown bound candidates.
-INITIAL_SUPPLY_CONSUMER_ACCEPTED = False
-# Source-only retirement adapter, not connected to any CLI/workflow.
-INITIAL_SUPPLY_RETIREMENT_ACCEPTED = False
-INITIAL_SUPPLY_JOURNAL_ACCEPTED = False
+# Initial publication lifecycle acceptance; the separate EC execution gate remains false.
+INITIAL_SUPPLY_CONSUMER_ACCEPTED = True
+# Protected retirement and effect-journal acceptance, required also for publication.
+INITIAL_SUPPLY_RETIREMENT_ACCEPTED = True
+INITIAL_SUPPLY_JOURNAL_ACCEPTED = True
 
 
 def _utc_now() -> str:
@@ -527,6 +526,7 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
                 or expected_control_repository is None
                 or repository != DEVFLOW_REPOSITORY
                 or not INITIAL_SUPPLY_CONSUMER_ACCEPTED
+                or not INITIAL_SUPPLY_RETIREMENT_ACCEPTED
                 or not INITIAL_SUPPLY_JOURNAL_ACCEPTED
                 or not isinstance(expected_initial_raw_sha256,str)
                 or re.fullmatch(r"sha256:[0-9a-f]{64}",expected_initial_raw_sha256) is None
@@ -1339,6 +1339,9 @@ def _publish_initial_supply(args: argparse.Namespace) -> int:
     """Protected existing publisher call site; no Claim or consumer effects."""
     if args.apply and not _initial_apply_environment_ok():
         raise MaintenanceSupplyError("initial apply requires owner protected publish workflow")
+    if args.apply and not (INITIAL_SUPPLY_CONSUMER_ACCEPTED and INITIAL_SUPPLY_RETIREMENT_ACCEPTED
+                           and INITIAL_SUPPLY_JOURNAL_ACCEPTED):
+        raise MaintenanceSupplyError("initial apply HOLD: consumer, retirement and journal not all accepted")
     transport = _SyncCheckGitHubTransport(_token_from_env(args.token_env))
     review, review_body_sha256 = _initial_review_receipt(transport, args.initial_review_comment)
     _require_initial_review_target(args, review)
@@ -1428,6 +1431,8 @@ def _apply_initial_supply_verified(transport, args, review, review_body_sha256):
         raise MaintenanceSupplyError("initial apply HOLD: consumer binding not accepted")
     if not INITIAL_SUPPLY_JOURNAL_ACCEPTED:
         raise MaintenanceSupplyError("initial journal HOLD: reconciliation not accepted")
+    if not INITIAL_SUPPLY_RETIREMENT_ACCEPTED:
+        raise MaintenanceSupplyError("initial retirement HOLD: reversible publication not accepted")
     if args.apply is not True or not _initial_apply_environment_ok():
         raise MaintenanceSupplyError("initial apply requires owner protected publish workflow")
     # Re-read receipt and exact live evidence immediately before the existing
@@ -1542,7 +1547,7 @@ def _initial_retirement_runtime(repository, task_ref):
 
 
 def _collect_initial_retirement_plan(transport, args):
-    """Unconnected source-only adapter; observed absence is not an atomic lock."""
+    """Retirement plan; observed absence is not an atomic lock."""
     control_ref = f"{DEVFLOW_REPOSITORY}#{args.control}"
     review, digest = _initial_review_receipt(transport, args.initial_review_comment)
     _require_initial_review_target(args, review)
@@ -1586,7 +1591,7 @@ def _collect_initial_retirement_plan(transport, args):
 
 
 def _apply_initial_retirement_verified(transport, args):
-    """Unconnected; both source-only gates deny production effects."""
+    """Protected retirement adapter; acceptance gates deny production effects."""
     if not INITIAL_SUPPLY_RETIREMENT_ACCEPTED or not INITIAL_SUPPLY_CONSUMER_ACCEPTED or not INITIAL_SUPPLY_JOURNAL_ACCEPTED:
         raise MaintenanceSupplyError("initial retirement HOLD: source-only adapter not accepted")
     if args.apply is not True or not _initial_apply_environment_ok():
@@ -1624,8 +1629,117 @@ def _apply_initial_retirement_verified(transport, args):
     return 0 if payload["transition_recorded"] else 2
 
 
+def _publish_initial_retirement(args: argparse.Namespace) -> int:
+    if args.apply:
+        if not _initial_apply_environment_ok():
+            raise MaintenanceSupplyError("initial retirement requires owner protected publish workflow")
+        if not (INITIAL_SUPPLY_RETIREMENT_ACCEPTED and INITIAL_SUPPLY_CONSUMER_ACCEPTED
+                and INITIAL_SUPPLY_JOURNAL_ACCEPTED):
+            raise MaintenanceSupplyError("initial retirement HOLD: source-only adapter not accepted")
+        return _apply_initial_retirement_verified(
+            _SyncCheckGitHubTransport(_token_from_env(args.token_env)), args)
+    # Planning is GET-only; it cannot accidentally call the protected writer.
+    plan = _collect_initial_retirement_plan(GitHubReadTransport(_token_from_env(args.token_env)), args)
+    _write(plan, args.output)
+    return 0
+
+
+def _initial_reconciliation_plan(transport, args):
+    """Classify one exact existing intent. No write or inferred new authority."""
+    operation_id = args.initial_reconcile_operation_id
+    if (not isinstance(operation_id, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", operation_id) is None
+            or args.work_class != "implementation"):
+        raise MaintenanceSupplyError("initial reconciliation target invalid")
+    owner_repo, _ = _split_issue_ref(args.owner)
+    if owner_repo != args.repository:
+        raise MaintenanceSupplyError("initial reconciliation owner target mismatch")
+    control_ref = f"{DEVFLOW_REPOSITORY}#{args.control}"
+    history = _journal_history(transport, control_ref)
+    intent = history["intents"].get(operation_id)
+    if (intent is None or intent["task"] != args.owner
+            or intent["operation_execution_attempt_id"] != args.attempt_id):
+        raise MaintenanceSupplyError("initial reconciliation intent unknown or target mismatch; HOLD")
+    # A terminal already verified from immutable history must never be re-POSTed.
+    if operation_id in history["terminal_ids"]:
+        return intent, "TERMINAL_ALREADY_RECORDED"
+    if history["pending"] != [operation_id]:
+        raise MaintenanceSupplyError("initial reconciliation pending intent ambiguous; HOLD")
+    service = devflow_mcp_core.DevflowService(transport)
+    resolved = service.get_repository_control(args.repository)
+    current = transport.get_issue(DEVFLOW_REPOSITORY, args.control)
+    body = current.get("body")
+    if (resolved.get("issue_number") != args.control or not isinstance(body, str)
+            or current.get("number") != args.control or current.get("state") != "open"
+            or current.get("html_url") != f"https://github.com/{DEVFLOW_REPOSITORY}/issues/{args.control}"
+            or current.get("title") != f"[REPO] {args.repository.split('/', 1)[1]}"
+            or not service.is_repository_control_trusted(current, args.repository)
+            or devflow_mcp_core.parse_sections(body, reject_duplicates=True) != resolved.get("sections")):
+        raise MaintenanceSupplyError("initial reconciliation canonical Control unknown; HOLD")
+    principal = transport.get_repository(args.repository)
+    if (not isinstance(principal, dict) or principal.get("full_name") != args.repository or principal.get("private") is not False
+            or principal.get("visibility") != "public" or not isinstance(principal.get("owner"), dict)
+            or principal["owner"].get("id") != 79015263 or principal["owner"].get("login") != "kinoko34077"):
+        raise MaintenanceSupplyError("initial reconciliation repository identity unknown; HOLD")
+    return intent, journal.reconcile_observation(intent, body, canonical_control_verified=True)
+
+
+def _reconcile_initial_supply(args: argparse.Namespace) -> int:
+    """Exact owner-requested terminal record only; never re-PATCH the Control."""
+    if args.apply:
+        if not _initial_apply_environment_ok():
+            raise MaintenanceSupplyError("initial reconciliation requires owner protected publish workflow")
+        if not (INITIAL_SUPPLY_RETIREMENT_ACCEPTED and INITIAL_SUPPLY_CONSUMER_ACCEPTED
+                and INITIAL_SUPPLY_JOURNAL_ACCEPTED):
+            raise MaintenanceSupplyError("initial reconciliation HOLD: source-only adapter not accepted")
+        transport = _SyncCheckGitHubTransport(_token_from_env(args.token_env))
+    else:
+        # Public observation only, without the owner writer credential.
+        transport = GitHubReadTransport(token="")
+    intent, observation = _initial_reconciliation_plan(transport, args)
+    payload = {"status": observation, "applied": False, "authority_granted": False,
+               "operation_id": intent["operation_id"], "transition_recorded":
+               observation == "TERMINAL_ALREADY_RECORDED"}
+    if not args.apply or observation != "AFTER_MATCH_RECONCILIATION_EVIDENCE_ONLY":
+        _write(payload, args.output)
+        return 0 if observation in ("AFTER_MATCH_RECONCILIATION_EVIDENCE_ONLY",
+                                   "TERMINAL_ALREADY_RECORDED") else 2
+    if intent["action"] == "RETIRE":
+        _initial_retirement_runtime(args.repository, args.owner)
+    # Re-read complete history, exact target and whole Control body once, under
+    # the existing protected queue. Direct writers remain outside that queue.
+    fresh_intent, fresh = _initial_reconciliation_plan(transport, args)
+    if fresh_intent != intent or fresh != observation:
+        if fresh_intent == intent and fresh == "TERMINAL_ALREADY_RECORDED":
+            payload.update(status=fresh, transition_recorded=True)
+            _write(payload, args.output)
+            return 0
+        raise MaintenanceSupplyError("initial reconciliation evidence changed; HOLD")
+    marker, terminal = journal.terminal_for(intent)
+    transition = marker + "\n" + json.dumps(terminal, sort_keys=True, ensure_ascii=False)
+    try:
+        payload["transition_recorded"] = (transport.post_supply_transition(transition)
+                                          and _journal_terminal_observed(transport, intent))
+    except Exception:
+        payload["transition_recorded"] = False
+    payload["status"] = ("INITIAL_RECONCILIATION_TERMINAL_RECORDED"
+                         if payload["transition_recorded"] else "RECONCILIATION_REPORT_HOLD")
+    _write(payload, args.output)
+    return 0 if payload["transition_recorded"] else 2
+
+
 def _publish_supply(args: argparse.Namespace) -> int:
-    if getattr(args, "initial_review_comment", None) is not None:
+    review = getattr(args, "initial_review_comment", None)
+    transition = getattr(args, "initial_transition_comment", None)
+    reconcile = getattr(args, "initial_reconcile_operation_id", None)
+    if reconcile is not None:
+        if review is not None or transition is not None:
+            raise MaintenanceSupplyError("initial reconciliation inputs are exclusive")
+        return _reconcile_initial_supply(args)
+    if transition is not None:
+        if review is None:
+            raise MaintenanceSupplyError("initial retirement requires exact review and transition")
+        return _publish_initial_retirement(args)
+    if review is not None:
         return _publish_initial_supply(args)
 
     token = _token_from_env(args.token_env)
@@ -2663,6 +2777,10 @@ def _parser() -> argparse.ArgumentParser:
     publish.add_argument("--observed-at")
     publish.add_argument("--initial-review-comment", type=int,
                          help="exact trusted structured #209 initial-review comment id")
+    publish.add_argument("--initial-transition-comment", type=int,
+                         help="exact #209 original publication transition; requires initial review")
+    publish.add_argument("--initial-reconcile-operation-id",
+                         help="exact unresolved journal operation ID; excludes review and transition")
     publish.add_argument("--output")
     publish.add_argument(
         "--apply",

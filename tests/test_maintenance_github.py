@@ -60,6 +60,19 @@ class MaintenanceGitHubTests(unittest.TestCase):
             "Bearer secret-token",
         )
 
+    def test_explicit_anonymous_transport_uses_get_and_omits_authorization(self):
+        seen = []
+        def opener(request, timeout=0):
+            seen.append(request)
+            return FakeResponse({"full_name": "kinoko34077/devflow"})
+
+        transport = mg.GitHubReadTransport(token="", opener=opener)
+        self.assertEqual("kinoko34077/devflow", transport.get_json("/repos/kinoko34077/devflow")["full_name"])
+        self.assertEqual(1, len(seen))
+        self.assertEqual("GET", seen[0].method)
+        self.assertIsNone(seen[0].data)
+        self.assertFalse(seen[0].has_header("Authorization"))
+
     def test_pagination_follows_link_next(self):
         calls = []
 
