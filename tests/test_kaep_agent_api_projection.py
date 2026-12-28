@@ -146,6 +146,81 @@ class AgentProjectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(InvalidMessage, "AGENT_API_INVALID_OWNER_REPOSITORY_OFFSET"):
                     api.project_agent_view({**s, **changes}, now=NOW)
 
+    def _source_batch(self, offset=0, total=41):
+        s = sample()
+        checked = min(api.MAX_SOURCES, total - offset)
+        original = s["source_candidates"][0]
+        s.update(source_issue_count=checked, source_batch_explicit=True,
+                 source_batch_offset=offset, source_candidate_total_count=total,
+                 source_candidates_not_checked=total - checked,
+                 source_next_offset=offset + checked if offset + checked < total else None,
+                 source_batch_snapshot_stable=False, live_rows=[], source_errors=[],
+                 source_candidates=[dict(original, issue_number=i,
+                     issue_url=f"https://github.com/{REPO}/issues/{i}",
+                     matching_recipient_roots=0,
+                     source_observation="NO_ACCEPTED_RECIPIENT_ROOT_OBSERVED")
+                     for i in range(1, checked + 1)])
+        return s
+
+    def test_explicit_source_batch_continuation_preserves_original_fields(self):
+        for offset, total in ((0, 41), (40, 41), (41, 41), (0, 0)):
+            with self.subTest(offset=offset, total=total):
+                s = self._source_batch(offset, total)
+                out = api.project_agent_view(s, now=NOW)
+                for field in ("source_batch_explicit", "source_batch_offset",
+                              "source_next_offset", "source_candidate_total_count",
+                              "source_candidates_not_checked", "source_batch_snapshot_stable"):
+                    self.assertEqual(out[field], s[field])
+                self.assertEqual(out["source_issues_checked"], s["source_issue_count"])
+                self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+                self.assertTrue(out["has_unknown_work"])
+                self.assertFalse(out["complete_source_universe"])
+                self.assertFalse(out["absence_of_work_proven"])
+                self.assertFalse(out["can_authorize_execution"])
+
+    def test_source_batch_rejects_inconsistent_or_missing_fields(self):
+        s = self._source_batch()
+        for changes in ({"source_batch_explicit": 1}, {"source_batch_offset": True},
+                        {"source_batch_offset": 42}, {"source_next_offset": None},
+                        {"source_next_offset": 41}, {"source_candidate_total_count": True},
+                        {"source_issue_count": 39}, {"source_candidates_not_checked": 2},
+                        {"source_batch_snapshot_stable": True}, {"status": "BOUNDED_UNION_READ"}):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(InvalidMessage, "AGENT_API_INVALID_SOURCE_BATCH"):
+                    api.project_agent_view({**s, **changes}, now=NOW)
+        for missing in ("source_batch_offset", "source_next_offset",
+                        "source_candidate_total_count", "source_candidates_not_checked",
+                        "source_batch_snapshot_stable", "source_issue_count"):
+            bad = dict(s)
+            del bad[missing]
+            with self.subTest(missing=missing):
+                with self.assertRaisesRegex(InvalidMessage, "AGENT_API_INVALID_SOURCE_BATCH"):
+                    api.project_agent_view(bad, now=NOW)
+
+    def test_explicit_source_batch_rejects_owner_continuation_but_default_does_not(self):
+        # The live union rejects --source-offset with owner discovery;
+        # ordinary owner batches still carry the raw default source fields.
+        owner = dict(owner_repository_offset=0, owner_repository_next_offset=2,
+                     owner_repository_batch_snapshot_stable=False)
+        with self.assertRaisesRegex(InvalidMessage, "AGENT_API_INVALID_SOURCE_BATCH"):
+            api.project_agent_view({**self._source_batch(), **owner}, now=NOW)
+        s = self._source_batch(offset=0, total=1)
+        s.update(source_batch_explicit=False, **owner)
+        out = api.project_agent_view(s, now=NOW)
+        self.assertEqual(out["owner_repository_next_offset"], 2)
+        self.assertFalse(out["owner_repository_batch_snapshot_stable"])
+        self.assertNotIn("source_next_offset", out)
+        self.assertTrue(out["has_unknown_work"])
+        self.assertFalse(out["can_authorize_execution"])
+
+    def test_nonexplicit_source_batch_keeps_legacy_projection(self):
+        s = sample()
+        before = api.project_agent_view(s, now=NOW)
+        s.update(source_batch_explicit=False, source_batch_offset=0,
+                 source_next_offset=None, source_candidate_total_count=2,
+                 source_candidates_not_checked=1, source_batch_snapshot_stable=False)
+        self.assertEqual(api.project_agent_view(s, now=NOW), before)
+
     def test_old_observation_is_stale_without_claiming_no_work(self):
         out = api.project_agent_view(sample(), now=NOW + timedelta(minutes=4))
         self.assertFalse(out["observation_within_target_age"])
