@@ -41,6 +41,7 @@ from tools.maintenance_supply import (  # noqa: E402
     build_existing_owner_candidate,
     extract_existing_admission,
     prepare_initial_owner_supply,
+    prepare_initial_owner_retirement,
     reconcile_catalog_maintenance_projection_body,
     reconcile_control_projection_body,
 )
@@ -75,6 +76,8 @@ ERROR_SCHEMA = "maintenance-audit-error.v1"
 # Source-only bridge: a later reviewed integration must change this only
 # after the canonical EC consumer rejects invalid/unknown bound candidates.
 INITIAL_SUPPLY_CONSUMER_ACCEPTED = False
+# Source-only retirement adapter, not connected to any CLI/workflow.
+INITIAL_SUPPLY_RETIREMENT_ACCEPTED = False
 
 
 def _utc_now() -> str:
@@ -1364,6 +1367,143 @@ def _apply_initial_supply_verified(transport, args, review, review_body_sha256):
         payload["transition_recorded"] = transport.post_supply_transition(transition)
     except GitHubReadError:
         payload["transition_recorded"] = False
+    _write(payload, args.output)
+    return 0 if payload["transition_recorded"] else 2
+
+
+def _initial_retirement_transition(transport, comment_id, review):
+    if type(comment_id) is not int or comment_id < 1:
+        raise MaintenanceSupplyError("initial retirement transition identity invalid")
+    comment = transport.get_json(f"/repos/{DEVFLOW_REPOSITORY}/issues/comments/{comment_id}")
+    expected_url = f"https://github.com/{DEVFLOW_REPOSITORY}/issues/209#issuecomment-{comment_id}"
+    marker = "<!-- devflow-initial-supply-transition:v1 -->\n"
+    if (not isinstance(comment, dict) or type(comment.get("id")) is not int
+            or comment["id"] != comment_id or comment.get("html_url") != expected_url
+            or comment.get("issue_url") != f"https://api.github.com/repos/{DEVFLOW_REPOSITORY}/issues/209"
+            or not is_trusted_issue_author(comment) or comment.get("user", {}).get("login") != "kinoko34077"
+            or comment.get("created_at") != comment.get("updated_at")
+            or not isinstance(comment.get("body"), str) or not comment["body"].startswith(marker)):
+        raise MaintenanceSupplyError("initial retirement original transition unavailable; reconcile HOLD")
+    try:
+        created = dt.datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))
+        reviewed = dt.datetime.fromisoformat(review["reviewed_at"].replace("Z", "+00:00"))
+        now = dt.datetime.fromisoformat(_utc_now().replace("Z", "+00:00"))
+        if not (comment["created_at"].endswith("Z") and reviewed <= created <= now):
+            raise ValueError
+        value = _initial_review_json(comment["body"][len(marker):].strip())
+        if not isinstance(value, dict):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise MaintenanceSupplyError("initial retirement transition malformed; reconcile HOLD") from None
+    return value, created
+
+
+def _initial_retirement_runtime(repository, task_ref):
+    """Existing persisted EC read, with no writer token and no fallback."""
+    try:
+        from execution_coordinator.model import Claim, CoordinatorState, ExecutionState
+        from execution_coordinator.query import StateReadResult
+
+        result = devflow_mcp_core.load_coordinator_state(
+            devflow_mcp_core.GitHubReader(token=""), require_persisted_snapshot=True)
+        if (not isinstance(result, StateReadResult) or not isinstance(result.state, CoordinatorState)
+                or type(result.state.schema_version) is not int or result.state.schema_version != 1
+                or not isinstance(result.state.claims, dict)
+                or not isinstance(result.source_updated_at, str) or not result.source_updated_at.endswith("Z")
+                or dt.datetime.fromisoformat(result.source_updated_at[:-1] + "+00:00")
+                   > dt.datetime.now(dt.timezone.utc)):
+            raise ValueError
+        for active in result.state.claims.values():
+            if (not isinstance(active, Claim) or not isinstance(active.state, ExecutionState)
+                    or not isinstance(active.task, str) or not isinstance(active.conflict_keys, tuple)
+                    or any(not isinstance(key, str) for key in active.conflict_keys)):
+                raise ValueError
+            if (active.task.casefold() == task_ref.casefold()
+                    or active.task.casefold().startswith(repository.casefold() + "#")
+                    or any(key.casefold() == "repo:" + repository.casefold()
+                           or key.casefold().startswith(("component:" + repository.casefold() + ":",
+                                                        "path-group:" + repository.casefold() + ":"))
+                           for key in active.conflict_keys)):
+                raise MaintenanceSupplyError("initial retirement active or expired-unswept related Claim; HOLD")
+        return result.source_updated_at
+    except MaintenanceSupplyError:
+        raise
+    except Exception:
+        raise MaintenanceSupplyError("initial retirement persisted runtime unavailable or unknown; HOLD") from None
+
+
+def _collect_initial_retirement_plan(transport, args):
+    """Unconnected source-only adapter; observed absence is not an atomic lock."""
+    control_ref = f"{DEVFLOW_REPOSITORY}#{args.control}"
+    review, digest = _initial_review_receipt(transport, args.initial_review_comment)
+    _require_initial_review_target(args, review)
+    if args.work_class != "implementation":
+        raise MaintenanceSupplyError("initial retirement work class invalid")
+    transition, transition_created = _initial_retirement_transition(transport, args.initial_transition_comment, review)
+    service = devflow_mcp_core.DevflowService(transport)
+    resolved = service.get_repository_control(args.repository)
+    current = transport.get_issue(DEVFLOW_REPOSITORY, args.control)
+    body = current.get("body")
+    if (resolved.get("issue_number") != args.control or not isinstance(body, str)
+            or current.get("number") != args.control or current.get("state") != "open"
+            or current.get("html_url") != f"https://github.com/{DEVFLOW_REPOSITORY}/issues/{args.control}"
+            or current.get("title") != f"[REPO] {args.repository.split('/',1)[1]}"
+            or not service.is_repository_control_trusted(current, args.repository)
+            or devflow_mcp_core.parse_sections(body, reject_duplicates=True) != resolved.get("sections")):
+        raise MaintenanceSupplyError("initial retirement canonical Control trust unavailable")
+    repo = transport.get_repository(args.repository)
+    principal = repo.get("owner")
+    if (repo.get("full_name") != args.repository or repo.get("private") is not False
+            or repo.get("visibility") != "public" or not isinstance(principal, dict)
+            or principal.get("id") != 79015263 or principal.get("login") != "kinoko34077"):
+        raise MaintenanceSupplyError("initial retirement repository not public numeric owner")
+    owner_repo, number = _split_issue_ref(args.owner)
+    if owner_repo != args.repository:
+        raise MaintenanceSupplyError("initial retirement owner target invalid")
+    owner = transport.get_issue(owner_repo, number)
+    if (owner.get("number") != number or owner.get("html_url") != f"https://github.com/{owner_repo}/issues/{number}"
+            or owner.get("state") not in {"open", "closed"} or "pull_request" in owner
+            or not is_trusted_issue_author(owner) or not isinstance(owner.get("body"), str)):
+        raise MaintenanceSupplyError("initial retirement owner identity unavailable")
+    plan = prepare_initial_owner_retirement(control_body=body, repository=args.repository,
+        control_ref=control_ref, task_ref=args.owner, review=review, review_body_sha256=digest,
+        transition=transition, retirer_attempt_id=args.attempt_id, observed_at=_utc_now())
+    if transition_created < dt.datetime.fromisoformat(plan["published_at"].replace("Z", "+00:00")):
+        raise MaintenanceSupplyError("initial retirement transition predates publication; reconcile HOLD")
+    plan["coordinator_source_updated_at"] = _initial_retirement_runtime(args.repository, args.owner)
+    return plan
+
+
+def _apply_initial_retirement_verified(transport, args):
+    """Unconnected; both source-only gates deny production effects."""
+    if not INITIAL_SUPPLY_RETIREMENT_ACCEPTED or not INITIAL_SUPPLY_CONSUMER_ACCEPTED:
+        raise MaintenanceSupplyError("initial retirement HOLD: source-only adapter not accepted")
+    if args.apply is not True or not _initial_apply_environment_ok():
+        raise MaintenanceSupplyError("initial retirement requires owner protected publish workflow")
+    plan = _collect_initial_retirement_plan(transport, args)
+    edited = plan["proposed_control_body"]
+    if not transport.update_issue_body(DEVFLOW_REPOSITORY, args.control,
+            plan["expected_control_body_sha256"], edited,
+            expected_control_repository=args.repository, allow_initial_bootstrap_control=True):
+        raise MaintenanceSupplyError("Control changed before initial retirement")
+    current = transport.get_issue(DEVFLOW_REPOSITORY, args.control)
+    if (current.get("body") != edited or not devflow_mcp_core.DevflowService(transport)
+            .is_repository_control_trusted(current, args.repository)):
+        raise MaintenanceSupplyError("post-write initial retirement readback mismatch; reconcile HOLD")
+    payload = {"status":"INITIAL_SUPPLY_RETIRED", "applied":True, "authority_granted":False,
+        "publication_id":plan["publication_id"], "retirer_execution_attempt_id":args.attempt_id}
+    transition = "<!-- devflow-initial-supply-retirement:v1 -->\n" + json.dumps({
+        "task":args.owner, "control_ref":f"{DEVFLOW_REPOSITORY}#{args.control}",
+        "publication_id":plan["publication_id"], "binding_sha256":plan["binding_sha256"],
+        "publisher_execution_attempt_id":plan["publisher_execution_attempt_id"],
+        "retirer_execution_attempt_id":args.attempt_id, "authority_granted":False,
+    }, sort_keys=True, ensure_ascii=False)
+    try:
+        payload["transition_recorded"] = transport.post_supply_transition(transition)
+    except GitHubReadError:
+        payload["transition_recorded"] = False
+    if not payload["transition_recorded"]:
+        payload["status"] = "RETIREMENT_RECONCILE_HOLD"
     _write(payload, args.output)
     return 0 if payload["transition_recorded"] else 2
 
