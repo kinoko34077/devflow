@@ -1111,19 +1111,21 @@ class GitHubREST:
         except Exception as exc:
             raise APIError(f"GitHub REST transport failed: {type(exc).__name__}") from None
 
-    def list_issues(self, state: str = "all", per_page: int = 100) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
+    def _iter_issues(self, state: str = "all", per_page: int = 100) -> Iterable[dict[str, Any]]:
         page = 1
         while True:
             query = urllib.parse.urlencode({"state": state, "per_page": per_page, "page": page, "sort": "created", "direction": "asc"})
             batch = self._request("GET", f"{self.base}/issues?{query}")
             if not batch:
                 break
-            out.extend(issue for issue in batch if "pull_request" not in issue)
+            # Retain page-local filtering and API order before yielding matches.
+            yield from [issue for issue in batch if "pull_request" not in issue]
             if len(batch) < per_page:
                 break
             page += 1
-        return out
+
+    def list_issues(self, state: str = "all", per_page: int = 100) -> list[dict[str, Any]]:
+        return list(self._iter_issues(state=state, per_page=per_page))
 
     def get_issue(self, number: int) -> dict[str, Any]:
         return self._request("GET", f"{self.base}/issues/{number}")
@@ -1172,7 +1174,7 @@ class GitHubREST:
         return sha
 
     def find_issue_by_title(self, title: str) -> dict[str, Any] | None:
-        for issue in self.list_issues(state="all"):
+        for issue in self._iter_issues(state="all"):
             if str(issue.get("title") or "").strip() == title:
                 return issue
         return None
