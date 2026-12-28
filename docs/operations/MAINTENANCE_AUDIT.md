@@ -190,6 +190,42 @@ A future adoption must verify the actual protected writer principal,
 exact merged EC package/read path and any actual concurrent execution
 boundary before enabling, without new credentials or permissions.
 
+### First-publication effect journal (source-only successor)
+
+Both initial publication and retirement require a complete bounded #209
+history (up to five pages/500 comments; partial/ambiguous history HOLD)
+and a unique immutable owner intent before any effect. The intent binds
+action, task/Control, publication/binding hashes, review reference,
+publisher/operation attempt and exact UTF-8 raw before/after body digests.
+It is posted once through the existing transition writer, read back
+uniquely, and rechecked after fresh source and (for retirement) persisted
+runtime observations. The publication draft timestamp is pinned across
+this short round trip, but real review expiry is rechecked. After the last
+native GET and exact intent/raw preflight, another current UTC check
+rejects publication at review expiry, plan expiry or the short window
+boundary, before PATCH; an expired historical retirement has no such
+publication clock. One native body update still requires the exact raw-before digest as well as the
+existing canonical digest and protected actor/Control checks.
+
+The existing publisher and retirement transition schemas are unchanged
+and matched to their unique intent; a missing, edited, duplicate or
+unmatched terminal remains HOLD even if the pair is now empty. A completed
+published intent requires its matching retirement terminal before another
+initial publication. Report/response uncertainty never causes a replay.
+For reconciliation, exact before is **not proof** of no effect; an exact
+after body plus verified Control identity and immutable intent is
+read-only evidence for the existing owner to reconcile. Raw drift or
+unknown identity is HOLD. No automated ABORT, terminal repair, or replay
+is exposed. Existing history is not an append-only log against complete
+privileged deletion or replacement of all markers, so do not claim that
+stronger guarantee. Existing trusted writers, approved owner governance
+and protection boundaries remain necessary.
+
+The additional journal acceptance flag is false; no runtime procedure or
+workflow route is enabled. Final owner reconciliation, current trusted
+writer principal, complete history admission, and protected preflight
+remain acceptance conditions. Ordinary supply remains unchanged.
+
 ## Standing maintenance as broad-work fallback
 
 Standing maintenance is predefined recurring supply backed by the repository Catalog and the standing `[MAINTENANCE] Audit Ledger`. It is not generated from idle state.

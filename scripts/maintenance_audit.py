@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import devflow_mcp_core  # noqa: E402
+from tools import devflow_mcp_core, initial_supply_journal as journal  # noqa: E402
 from tools.maintenance_audit import (  # noqa: E402
     AuditContractError,
     classify_repository,
@@ -78,6 +78,7 @@ ERROR_SCHEMA = "maintenance-audit-error.v1"
 INITIAL_SUPPLY_CONSUMER_ACCEPTED = False
 # Source-only retirement adapter, not connected to any CLI/workflow.
 INITIAL_SUPPLY_RETIREMENT_ACCEPTED = False
+INITIAL_SUPPLY_JOURNAL_ACCEPTED = False
 
 
 def _utc_now() -> str:
@@ -515,6 +516,8 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
         *,
         expected_control_repository: str | None = None,
         allow_initial_bootstrap_control: bool = False,
+        expected_initial_raw_sha256: str | None = None,
+        initial_publish_clock: dict[str, str] | None = None,
     ) -> bool:
         # Existing authenticated native GET is the last observation before PATCH.
         # A #487 snapshot is a freshness/target *check*, never writer permission,
@@ -524,6 +527,9 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
                 or expected_control_repository is None
                 or repository != DEVFLOW_REPOSITORY
                 or not INITIAL_SUPPLY_CONSUMER_ACCEPTED
+                or not INITIAL_SUPPLY_JOURNAL_ACCEPTED
+                or not isinstance(expected_initial_raw_sha256,str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}",expected_initial_raw_sha256) is None
                 or not _initial_apply_environment_ok()):
             return False
         live = self.get_issue(repository, number)
@@ -564,6 +570,10 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
                 != expected_control_repository
             ):
                 return False
+        if expected_initial_raw_sha256 is not None and (
+                allow_initial_bootstrap_control is not True or not INITIAL_SUPPLY_JOURNAL_ACCEPTED
+                or journal.raw_digest(live_body) != expected_initial_raw_sha256):
+            return False
         if canonical_body_sha256(live_body) != expected_body_sha256:
             return False
         if body == live_body:
@@ -582,6 +592,9 @@ class _SyncCheckGitHubTransport(GitHubReadTransport):
                 "User-Agent": "kinotch-devflow-maintenance-write",
             },
         )
+        if initial_publish_clock is not None and (
+                allow_initial_bootstrap_control is not True or not _initial_publication_clock_ok(initial_publish_clock)):
+            return False  # Pending intent remains reconciliation HOLD; never replay.
         try:
             with self._opener(request, timeout=self._timeout) as response:
                 raw = response.read()
@@ -1173,7 +1186,8 @@ def _initial_source_evidence(transport, service, repository, owner_number, depen
             "dependencies":checked}
 
 
-def _collect_initial_supply_plan(transport, review, attempt_id, *, review_body_sha256=None):
+def _collect_initial_supply_plan(transport, review, attempt_id, *, review_body_sha256=None,
+                                 plan_observed_at=None):
     if not isinstance(review, dict):
         raise MaintenanceSupplyError("initial review must be an object")
     repository = review.get("repository")
@@ -1234,7 +1248,20 @@ def _collect_initial_supply_plan(transport, review, attempt_id, *, review_body_s
     for field in ("owner_comments_sha256", "open_pull_requests_sha256", "dependencies"):
         if evidence.get(field) != current_evidence[field]:
             raise MaintenanceSupplyError("initial source comments, PR or dependencies changed; re-review")
-    observed_at = _utc_now()
+    current_observation = _utc_now()
+    observed_at = current_observation if plan_observed_at is None else plan_observed_at
+    if plan_observed_at is not None:
+        # Pin only planned timestamps across intent POST; still re-observe live
+        # source inputs and enforce real current review expiry.
+        try:
+            actual = dt.datetime.fromisoformat(current_observation.replace("Z", "+00:00"))
+            planned = dt.datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+            reviewed = dt.datetime.fromisoformat(review["reviewed_at"].replace("Z", "+00:00"))
+            if (not observed_at.endswith("Z") or not 0 <= (actual-planned).total_seconds() <= 300
+                    or not reviewed <= actual < reviewed + dt.timedelta(hours=1)):
+                raise ValueError
+        except (ValueError,TypeError,KeyError,AttributeError):
+            raise MaintenanceSupplyError("initial intent replan freshness unavailable; HOLD") from None
     fresh_until = (dt.datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
                    + dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
     next_action = sections.get("Next Action", "")
@@ -1255,6 +1282,7 @@ def _collect_initial_supply_plan(transport, review, attempt_id, *, review_body_s
         review=review, repository_snapshot=repository_snapshot,
         owner_issue=transport.get_issue(repository, owner_number),
         control_body=body, control_snapshot=control, review_body_sha256=review_body_sha256)
+    result["journal_before_raw_sha256"] = journal.raw_digest(body)
     return result
 
 
@@ -1325,12 +1353,81 @@ def _publish_initial_supply(args: argparse.Namespace) -> int:
     return _apply_initial_supply_verified(transport, args, review, review_body_sha256)
 
 
+def _journal_history(transport, control_ref):
+    repo = transport.get_repository(DEVFLOW_REPOSITORY)
+    repo_id = repo.get("id")
+    if type(repo_id) is not int or repo_id <= 0 or repo.get("full_name") != DEVFLOW_REPOSITORY:
+        raise MaintenanceSupplyError("initial journal repository identity unavailable")
+    rows = _bounded_initial_page(transport,
+        f"/repos/{DEVFLOW_REPOSITORY}/issues/209/comments?per_page=100",
+        max_pages=5, repository_id=repo_id)
+    return journal.parse_history(rows, control_ref=control_ref, now=_utc_now())
+
+
+def _journal_intent(args, plan, action):
+    publication_id = plan["supply"]["publication_id"] if action=="PUBLISH" else plan["publication_id"]
+    publisher = args.attempt_id if action=="PUBLISH" else plan["publisher_execution_attempt_id"]
+    return journal.intent_for(action=action, task=args.owner, control_ref=f"{DEVFLOW_REPOSITORY}#{args.control}",
+        publication_id=publication_id, binding_sha256=plan["binding_sha256"],
+        publisher_attempt=publisher, operation_attempt=args.attempt_id, review_ref=plan["review_ref"],
+        before_raw_sha256=plan["journal_before_raw_sha256"],
+        after_raw_sha256=journal.raw_digest(plan["proposed_control_body"]))
+
+
+def _journal_begin(transport, intent):
+    history = _journal_history(transport,intent["control_ref"])
+    if history["pending"] or intent["operation_id"] in history["intents"] or any(
+            old["operation_execution_attempt_id"] == intent["operation_execution_attempt_id"]
+            for old in history["intents"].values()):
+        raise MaintenanceSupplyError("initial journal prior attempt or unresolved intent; reconciliation HOLD")
+    active=history["active_publication"]
+    if (intent["action"]=="PUBLISH" and active is not None) or (
+            intent["action"]=="RETIRE" and (active is None or any(
+                intent[key]!=active[key] for key in ("task","publication_id","binding_sha256",
+                                                    "publisher_execution_attempt_id","review_ref")))):
+        raise MaintenanceSupplyError("initial journal prior publication lifecycle unresolved; reconciliation HOLD")
+    if not transport.post_supply_transition(journal.render_intent(intent)):
+        raise MaintenanceSupplyError("initial intent write unknown; reconciliation HOLD")
+    _journal_assert_pending(transport,intent)
+
+
+def _journal_assert_pending(transport,intent):
+    history = _journal_history(transport,intent["control_ref"])
+    if (history["pending"] != [intent["operation_id"]]
+            or history["intents"].get(intent["operation_id"]) != intent):
+        raise MaintenanceSupplyError("initial intent readback unknown; reconciliation HOLD")
+
+
+def _journal_terminal_observed(transport,intent):
+    history = _journal_history(transport,intent["control_ref"])
+    return (not history["pending"] and intent["operation_id"] in history["terminal_ids"]
+            and history["intents"].get(intent["operation_id"]) == intent)
+
+
+def _initial_publication_clock_ok(clock):
+    """Last local UTC check immediately before initial publication PATCH."""
+    try:
+        if (not isinstance(clock,dict) or set(clock)!={"reviewed_at","observed_at","fresh_until"}
+                or any(not isinstance(value,str) or not value.endswith("Z") for value in clock.values())):
+            return False
+        now = dt.datetime.fromisoformat(_utc_now().replace("Z","+00:00"))
+        reviewed, observed, expires = (
+            dt.datetime.fromisoformat(clock[key][:-1]+"+00:00")
+            for key in ("reviewed_at","observed_at","fresh_until"))
+        return (reviewed <= observed <= now < min(expires,reviewed+dt.timedelta(hours=1))
+                and now < observed+dt.timedelta(seconds=300))
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return False
+
+
 def _apply_initial_supply_verified(transport, args, review, review_body_sha256):
     """Source-only writer candidate; not called by the current protected entry.
     Do not connect until the canonical consumer enforces initial binding.
     """
     if not INITIAL_SUPPLY_CONSUMER_ACCEPTED:
         raise MaintenanceSupplyError("initial apply HOLD: consumer binding not accepted")
+    if not INITIAL_SUPPLY_JOURNAL_ACCEPTED:
+        raise MaintenanceSupplyError("initial journal HOLD: reconciliation not accepted")
     if args.apply is not True or not _initial_apply_environment_ok():
         raise MaintenanceSupplyError("initial apply requires owner protected publish workflow")
     # Re-read receipt and exact live evidence immediately before the existing
@@ -1343,12 +1440,25 @@ def _apply_initial_supply_verified(transport, args, review, review_body_sha256):
                                         review_body_sha256=review_body_sha256)
     if plan["initial_binding"] is None or plan["binding_sha256"] is None:
         raise MaintenanceSupplyError("initial binding missing before effect")
+    intent = _journal_intent(args,plan,"PUBLISH")
+    _journal_begin(transport,intent)
+    if _initial_review_receipt(transport,args.initial_review_comment) != (review,review_body_sha256):
+        raise MaintenanceSupplyError("initial intent receipt changed; reconciliation HOLD")
+    fresh = _collect_initial_supply_plan(transport,review,args.attempt_id,
+        review_body_sha256=review_body_sha256,plan_observed_at=plan["supply"]["portfolio"]["observed_at"])
+    if _journal_intent(args,fresh,"PUBLISH") != intent:
+        raise MaintenanceSupplyError("initial intent live plan changed; reconciliation HOLD")
+    plan = fresh
+    _journal_assert_pending(transport,intent)
     edited = plan["proposed_control_body"]
     if not transport.update_issue_body(
             DEVFLOW_REPOSITORY, args.control, plan["expected_control_body_sha256"],
             edited, expected_control_repository=args.repository,
-            allow_initial_bootstrap_control=True):
-        raise MaintenanceSupplyError("Control changed before initial publication")
+            allow_initial_bootstrap_control=True, expected_initial_raw_sha256=intent["before_raw_sha256"],
+            initial_publish_clock={"reviewed_at":review["reviewed_at"],
+                "observed_at":plan["supply"]["portfolio"]["observed_at"],
+                "fresh_until":plan["supply"]["portfolio"]["fresh_until"]}):
+        raise MaintenanceSupplyError("Control or publication freshness changed before initial publication; reconciliation HOLD")
     current = transport.get_issue(DEVFLOW_REPOSITORY, args.control)
     if (current.get("body") != edited or not devflow_mcp_core.DevflowService(transport)
             .is_repository_control_trusted(current, args.repository)):
@@ -1357,16 +1467,15 @@ def _apply_initial_supply_verified(transport, args, review, review_body_sha256):
                "authority_granted":False, "review_ref":review["review_ref"],
                "publication_id":plan["supply"]["publication_id"],
                "publisher_attempt_id":args.attempt_id, "live_conflicts":"NOT_EVALUATED"}
-    transition = "<!-- devflow-initial-supply-transition:v1 -->\n" + json.dumps({
-        "task": args.owner, "control_ref": review["control_ref"],
-        "publication_id": plan["supply"]["publication_id"],
-        "publisher_execution_attempt_id": args.attempt_id,
-        "binding_sha256": plan["binding_sha256"], "review_ref": review["review_ref"],
-    }, sort_keys=True, ensure_ascii=False)
+    marker, terminal = journal.terminal_for(intent)
+    transition = marker + "\n" + json.dumps(terminal, sort_keys=True, ensure_ascii=False)
     try:
-        payload["transition_recorded"] = transport.post_supply_transition(transition)
-    except GitHubReadError:
+        payload["transition_recorded"] = (transport.post_supply_transition(transition)
+            and _journal_terminal_observed(transport,intent))
+    except Exception:
         payload["transition_recorded"] = False
+    if not payload["transition_recorded"]:
+        payload["status"] = "PUBLICATION_RECONCILE_HOLD"
     _write(payload, args.output)
     return 0 if payload["transition_recorded"] else 2
 
@@ -1471,20 +1580,30 @@ def _collect_initial_retirement_plan(transport, args):
     if transition_created < dt.datetime.fromisoformat(plan["published_at"].replace("Z", "+00:00")):
         raise MaintenanceSupplyError("initial retirement transition predates publication; reconcile HOLD")
     plan["coordinator_source_updated_at"] = _initial_retirement_runtime(args.repository, args.owner)
+    plan["review_ref"] = review["review_ref"]
+    plan["journal_before_raw_sha256"] = journal.raw_digest(body)
     return plan
 
 
 def _apply_initial_retirement_verified(transport, args):
     """Unconnected; both source-only gates deny production effects."""
-    if not INITIAL_SUPPLY_RETIREMENT_ACCEPTED or not INITIAL_SUPPLY_CONSUMER_ACCEPTED:
+    if not INITIAL_SUPPLY_RETIREMENT_ACCEPTED or not INITIAL_SUPPLY_CONSUMER_ACCEPTED or not INITIAL_SUPPLY_JOURNAL_ACCEPTED:
         raise MaintenanceSupplyError("initial retirement HOLD: source-only adapter not accepted")
     if args.apply is not True or not _initial_apply_environment_ok():
         raise MaintenanceSupplyError("initial retirement requires owner protected publish workflow")
     plan = _collect_initial_retirement_plan(transport, args)
+    intent = _journal_intent(args,plan,"RETIRE")
+    _journal_begin(transport,intent)
+    fresh = _collect_initial_retirement_plan(transport,args)
+    if _journal_intent(args,fresh,"RETIRE") != intent:
+        raise MaintenanceSupplyError("initial retirement live plan changed; reconciliation HOLD")
+    plan = fresh
+    _journal_assert_pending(transport,intent)
     edited = plan["proposed_control_body"]
     if not transport.update_issue_body(DEVFLOW_REPOSITORY, args.control,
             plan["expected_control_body_sha256"], edited,
-            expected_control_repository=args.repository, allow_initial_bootstrap_control=True):
+            expected_control_repository=args.repository, allow_initial_bootstrap_control=True,
+            expected_initial_raw_sha256=intent["before_raw_sha256"]):
         raise MaintenanceSupplyError("Control changed before initial retirement")
     current = transport.get_issue(DEVFLOW_REPOSITORY, args.control)
     if (current.get("body") != edited or not devflow_mcp_core.DevflowService(transport)
@@ -1492,15 +1611,12 @@ def _apply_initial_retirement_verified(transport, args):
         raise MaintenanceSupplyError("post-write initial retirement readback mismatch; reconcile HOLD")
     payload = {"status":"INITIAL_SUPPLY_RETIRED", "applied":True, "authority_granted":False,
         "publication_id":plan["publication_id"], "retirer_execution_attempt_id":args.attempt_id}
-    transition = "<!-- devflow-initial-supply-retirement:v1 -->\n" + json.dumps({
-        "task":args.owner, "control_ref":f"{DEVFLOW_REPOSITORY}#{args.control}",
-        "publication_id":plan["publication_id"], "binding_sha256":plan["binding_sha256"],
-        "publisher_execution_attempt_id":plan["publisher_execution_attempt_id"],
-        "retirer_execution_attempt_id":args.attempt_id, "authority_granted":False,
-    }, sort_keys=True, ensure_ascii=False)
+    marker, terminal = journal.terminal_for(intent)
+    transition = marker + "\n" + json.dumps(terminal, sort_keys=True, ensure_ascii=False)
     try:
-        payload["transition_recorded"] = transport.post_supply_transition(transition)
-    except GitHubReadError:
+        payload["transition_recorded"] = (transport.post_supply_transition(transition)
+            and _journal_terminal_observed(transport,intent))
+    except Exception:
         payload["transition_recorded"] = False
     if not payload["transition_recorded"]:
         payload["status"] = "RETIREMENT_RECONCILE_HOLD"
