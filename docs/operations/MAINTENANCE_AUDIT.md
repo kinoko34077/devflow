@@ -159,7 +159,7 @@ Claim is not absence of an external/manual worker. If post-write
 transition reporting is unavailable, treat the effect as unresolved and
 reconcile rather than replaying the publication.
 
-### First-publication retirement (source-only, not enabled)
+### First-publication retirement
 
 A verified initial-origin singleton may be retired without re-admitting
 its owner task: expiry, current owner-body/HEAD changes and current manual
@@ -184,13 +184,12 @@ state and the existing serialized writer's GET/body check/PATCH are not
 an atomic lock across systems. For publication-only retirement distinguish
 that limitation from future live Claim/lease/fencing acceptance; the
 initial consumer execution guard and auto exclusions remain in force.
-No workflow or CLI route is connected; the current publisher lacks the
-pinned Coordinator package/read preflight. Both source flags remain false.
-A future adoption must verify the actual protected writer principal,
+The workflow/CLI route and pinned Coordinator reader are connected by the
+reviewed lifecycle routing described below. Real adoption must verify the actual protected writer principal,
 exact merged EC package/read path and any actual concurrent execution
 boundary before enabling, without new credentials or permissions.
 
-### First-publication effect journal (source-only successor)
+### First-publication effect journal
 
 Both initial publication and retirement require a complete bounded #209
 history (up to five pages/500 comments; partial/ambiguous history HOLD)
@@ -215,14 +214,14 @@ initial publication. Report/response uncertainty never causes a replay.
 For reconciliation, exact before is **not proof** of no effect; an exact
 after body plus verified Control identity and immutable intent is
 read-only evidence for the existing owner to reconcile. Raw drift or
-unknown identity is HOLD. No automated ABORT, terminal repair, or replay
-is exposed. Existing history is not an append-only log against complete
+unknown identity is HOLD. No automated ABORT or replay is exposed; explicit
+owner-selected terminal reconciliation is described below. Existing history is not an append-only log against complete
 privileged deletion or replacement of all markers, so do not claim that
 stronger guarantee. Existing trusted writers, approved owner governance
 and protection boundaries remain necessary.
 
-The additional journal acceptance flag is false; no runtime procedure or
-workflow route is enabled. Final owner reconciliation, current trusted
+The journal acceptance flag is required by the protected lifecycle route.
+Final owner reconciliation, current trusted
 writer principal, complete history admission, and protected preflight
 remain acceptance conditions. Ordinary supply remains unchanged.
 
@@ -424,3 +423,43 @@ It does not:
 - alter credentials or permissions.
 
 Any later automatic publisher or mutation path requires a separately accepted bounded contract change.
+
+### Initial publication lifecycle routing (separate producer and execution acceptance)
+
+The existing protected owner/main-only `publish` job is the sole effect route.
+No review/transition/reconcile IDs selects ordinary existing-owner supply
+unchanged. Review alone selects initial publication, review plus exact original
+publication transition selects initial retirement; transition without review is
+rejected. An exact `initial_reconcile_operation_id` is exclusive with review and
+transition; supply the original operation attempt ID and the exact target.
+The protected environment, actor checks, permissions and native writer queue
+are unchanged. The public EC runtime reader is checked out only for retirement
+or possible retirement reconciliation from exact merged SHA
+`f7b9f9786c5d3591213976019603187c49de5f90` without persisted credentials; its
+HEAD is verified before adding its src to PYTHONPATH. The existing state read
+is anonymous; no new token, dependency install or permissions are required.
+
+Without `--apply`, `publish-supply` retirement uses the GET-only plan and
+reconciliation observes the public history/Control using an anonymous read
+transport. An after-match is reconciliation evidence only. Before-match,
+raw drift, malformed/incomplete history, and unknown trust remain HOLD.
+An explicitly selected protected reconciliation operation may eventually
+write the existing terminal marker once, solely after trusted exact after-body
+and complete immutable pending intent are re-read (and related runtime Claim
+absence is checked for retirement). It never PATCHes Control. A verified
+existing terminal returns without POST; report or readback uncertainty is
+HOLD, with no automatic retry. The existing writer/owner trust and retention
+boundary remains: this is not a proof of append-only comments nor an atomic
+fence against external direct writers.
+
+All three producer acceptance flags are required at the protected entry,
+internal publication and initial writer boundary: valid initial publication
+must have a safe retirement route and journal recovery. A partial rollback
+to any False rejects new initial publication before effect. Exact EC and
+journal integration/CI/review, verified protected environment/token/actor/
+retention and serialized writer, and independent operational acceptance
+remain prerequisites for real dispatch. The separate EC initial execution
+and auto guards remain deny; no worker or Claim is authorized here.
+The reviewed activation candidate pins all three producer flags True,
+with each False case independently tested. No live dispatch is represented
+by these source changes.
