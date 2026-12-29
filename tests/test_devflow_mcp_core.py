@@ -369,9 +369,57 @@ class DevflowMCPServiceTests(unittest.TestCase):
             "body": self.control["body"] + "\n## Work Status\n\n`BLOCKED`\n",
         }
         service = devflow_mcp_core.DevflowService(FakeReader([duplicate]))
-        with self.assertRaisesRegex(devflow_mcp_core.DevflowMCPError, "Duplicate section.*Work Status"):
+        with self.assertRaisesRegex(devflow_mcp_core.DevflowMCPError, "Duplicate section.*Work Status") as err:
             service.get_repository_control("devflow")
+        self.assertEqual(err.exception.reason_code, "CONTROL_SCHEMA_INVALID")
 
+    def test_inbox_isolates_actual_malformed_control_between_healthy_reads(self):
+        from tools import kaep_agent_inbox_cli
+
+        def control(name, number):
+            return {
+                **self.control, "number": number, "title": "[REPO] " + name,
+                "html_url": f"https://github.com/kinoko34077/devflow/issues/{number}",
+                "body": self.control["body"].replace("kinoko34077/devflow", "kinoko34077/" + name),
+            }
+
+        before, broken, after = [control(name, i) for i, name in
+                                 enumerate(("before", "broken", "after"), 20)]
+        for body, reason in (
+            (broken["body"] + "\n## Work Status\n\n`BLOCKED`\n", "CONTROL_SCHEMA_INVALID"),
+            (broken["body"].replace("kinoko34077/broken", "kinoko34077/bad name"),
+             "CONTROL_SCHEMA_INVALID"),
+            (broken["body"].replace("kinoko34077/broken", "kinoko34077/other"),
+             "CONTROL_REPOSITORY_MISMATCH"),
+        ):
+            with self.subTest(reason=reason, body=body):
+                reader = FakeReader([before, {**broken, "body": body}, after],
+                                    issues_by_repository={"kinoko34077/before": [],
+                                                          "kinoko34077/after": []})
+                service = devflow_mcp_core.DevflowService(reader)
+                with self.assertRaises(devflow_mcp_core.DevflowMCPError) as err:
+                    service.get_repository_control("broken")
+                self.assertEqual(err.exception.reason_code, reason)
+                reader.calls.clear()
+
+                result = kaep_agent_inbox_cli.read_checkin(
+                    service, repositories=["before", "broken", "after"],
+                    recipient="claude-code", work_status=None,
+                    limit=20, offset=0, pending_only=True,
+                )
+                self.assertEqual([row["repository"] for row in result["repositories"]],
+                                 ["kinoko34077/before", "kinoko34077/after"])
+                self.assertEqual(result["checked_repository_count"], 2)
+                self.assertEqual(result["repository_errors"], [{
+                    "repository": "kinoko34077/broken",
+                    "reason_code": "DEVFLOW_READ_UNAVAILABLE",
+                }])
+                self.assertTrue(result["has_unknown_work"])
+                self.assertEqual(result["status"], "INCOMPLETE_OR_UNKNOWN")
+                self.assertFalse(result["can_authorize_execution"])
+                self.assertIn(("kinoko34077/after", "open"), reader.calls)
+                self.assertNotIn(("kinoko34077/broken", "open"), reader.calls)
+                self.assertNotIn("bad name", json.dumps(result))
 
     def test_repository_control_rejects_invalid_work_status_from_shared_contract(self):
         invalid = {
