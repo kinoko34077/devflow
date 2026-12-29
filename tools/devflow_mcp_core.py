@@ -1060,7 +1060,13 @@ class DevflowService:
                 reason_code="CONTROL_AMBIGUOUS",
             )
         issue = matches[0]
-        sections = parse_sections(str(issue.get("body") or ""), reject_duplicates=True)
+        try:
+            sections = parse_sections(str(issue.get("body") or ""), reject_duplicates=True)
+        except DevflowMCPError as exc:
+            # This parser operates on the already selected local Control only.
+            raise DevflowMCPError(
+                str(exc), reason_code="CONTROL_SCHEMA_INVALID",
+            ) from exc
         try:
             WORKFLOW_CONTRACT.validate_repository_control_sections(sections)
         except workflow_contract.WorkflowContractError as exc:
@@ -1068,11 +1074,18 @@ class DevflowService:
                 str(exc), reason_code="CONTROL_SCHEMA_INVALID",
             ) from exc
         recorded_repository = sections.get("Repository", "").strip()
-        if recorded_repository and normalize_repository(recorded_repository) != normalized:
-            raise DevflowMCPError(
-                f"Repository Control title resolved to {recorded_repository!r}, not {normalized!r}.",
-                reason_code="CONTROL_REPOSITORY_MISMATCH",
-            )
+        if recorded_repository:
+            try:
+                recorded_identity = normalize_repository(recorded_repository)
+            except DevflowMCPError as exc:
+                raise DevflowMCPError(
+                    str(exc), reason_code="CONTROL_SCHEMA_INVALID",
+                ) from exc
+            if recorded_identity != normalized:
+                raise DevflowMCPError(
+                    f"Repository Control title resolved to {recorded_repository!r}, not {normalized!r}.",
+                    reason_code="CONTROL_REPOSITORY_MISMATCH",
+                )
         return {
             "repository": normalized,
             "issue_number": int(issue.get("number") or 0),
