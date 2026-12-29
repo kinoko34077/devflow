@@ -6,15 +6,42 @@ Does not start/poll Claude itself, schedule timers, send KAEP, or claim work.
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import json
 import sys
 from typing import Any
 
 from tools.agent_inbox import MAX_INBOX_TASKS
-from tools.devflow_mcp_core import DevflowMCPError, default_service, normalize_repository
+from tools.devflow_mcp_core import (DEVFLOW_REPOSITORY, DevflowMCPError, DevflowService,
+                                   default_service, normalize_repository)
 from tools.devflow_read_errors import failure_reason_code
 
 MAX_REPOSITORIES = 5
+
+
+class CheckinReader:
+    """Reuse the Control listing only within one native check-in invocation."""
+
+    def __init__(self, reader: Any) -> None:
+        self._reader = reader
+        self._control_listing = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._reader, name)
+
+    def list_issues(self, repository: str, state: str = "open", **kwargs: Any) -> list:
+        if repository == DEVFLOW_REPOSITORY and state == "open" and not kwargs:
+            if self._control_listing is None:
+                self._control_listing = self._reader.list_issues(repository, state=state)
+            return deepcopy(self._control_listing)
+        return self._reader.list_issues(repository, state=state, **kwargs)
+
+
+def checkin_service() -> Any:
+    service = default_service()
+    if isinstance(service, DevflowService):
+        service.reader = CheckinReader(service.reader)
+    return service
 
 
 def read_checkin(
@@ -96,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         result = read_checkin(
-            default_service(),
+            checkin_service(),
             repositories=args.repositories or ["kinoko34077/devflow"],
             recipient=args.recipient, work_status=args.work_status,
             limit=args.limit, offset=args.offset,
