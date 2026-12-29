@@ -34,6 +34,48 @@ def view(*, unknown=False):
     }
 
 
+class CheckinReaderTests(unittest.TestCase):
+    def test_control_listing_reused_only_within_reader(self):
+        from tools.devflow_mcp_core import DEVFLOW_REPOSITORY
+
+        class Reader:
+            def __init__(self):
+                self.calls = []
+
+            def list_issues(self, repository, state="open"):
+                self.calls.append((repository, state))
+                return [{"number": len(self.calls), "nested": []}]
+
+        native = Reader()
+        reader = cli.CheckinReader(native)
+        first = reader.list_issues(DEVFLOW_REPOSITORY)
+        first[0]["nested"].append("mutation")
+        self.assertEqual(reader.list_issues(DEVFLOW_REPOSITORY), [{"number": 1, "nested": []}])
+        reader.list_issues("kinoko34077/other")
+        reader.list_issues(DEVFLOW_REPOSITORY, state="closed")
+        self.assertEqual(len(native.calls), 3)
+        self.assertEqual(cli.CheckinReader(native).list_issues(DEVFLOW_REPOSITORY)[0]["number"], 4)
+
+    def test_failed_control_read_is_not_cached(self):
+        from tools.devflow_mcp_core import DEVFLOW_REPOSITORY, DevflowMCPError
+
+        class Reader:
+            calls = 0
+
+            def list_issues(self, repository, state="open"):
+                self.calls += 1
+                if self.calls == 1:
+                    raise DevflowMCPError("unavailable")
+                return []
+
+        native = Reader()
+        reader = cli.CheckinReader(native)
+        with self.assertRaises(DevflowMCPError):
+            reader.list_issues(DEVFLOW_REPOSITORY)
+        self.assertEqual(reader.list_issues(DEVFLOW_REPOSITORY), [])
+        self.assertEqual(native.calls, 2)
+
+
 class AgentInboxCLITests(unittest.TestCase):
     def test_pending_only_keeps_pending_and_unavailable_diagnostics(self):
         service = FakeService({"kinoko34077/devflow": view()})
