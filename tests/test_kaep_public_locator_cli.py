@@ -156,7 +156,7 @@ class PublicLocatorsTests(TestCase):
                 return [comment("a", 1, n+1) for n in range(100)]
             self.fail("second repo should not be fetched over budget")
         out = scan.discover(fetch=fetch, max_repo_pages=1,
-                            max_comment_pages=3, max_api_calls=2)
+                            max_api_calls=2)
         self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
         self.assertEqual(out["api_requests_used"], 2)
         self.assertEqual([(g["scope"], g["next_page"])
@@ -179,7 +179,7 @@ class PublicLocatorsTests(TestCase):
 
     def test_invalid_bounds_rejected_before_get(self):
         for limits in [
-            {"max_repo_pages": 0}, {"max_comment_pages": 101},
+            {"max_repo_pages": 0}, {"max_comment_pages": 0}, {"max_comment_pages": True},
             {"max_api_calls": 0}, {"max_repo_pages": 3, "max_api_calls": 2},
         ]:
             with self.subTest(limits=limits):
@@ -187,32 +187,43 @@ class PublicLocatorsTests(TestCase):
                     scan.discover(fetch=lambda _: self.fail("network called"),
                                   **limits)
 
-    def test_no_repository_args_default_scans_up_to_page_40(self):
+    def test_no_repository_args_default_reaches_current_observed_page_80(self):
         seen = []
         def fetch(path):
             seen.append(path)
             if path.startswith("/users/"):
                 return [repo("devflow")]
-            if path.endswith("&page=40"):
-                return [comment("devflow", 500, 4000)]
-            return [comment("devflow", 503, p + 1000, kaep=False)
-                    for p in range(100)]
-        with (mock.patch.object(scan, "_gh_get", side_effect=fetch),
-              mock.patch("sys.stdout", new_callable=io.StringIO) as stream):
-            # Function default and CLI parser default must stay in sync.
-            with mock.patch.object(scan, "discover", wraps=scan.discover) as spy:
-                # The injected network callback is tested directly; no real GET.
-                out = scan.discover(fetch=fetch, max_api_calls=350)
-                self.assertEqual(out["comment_page_limit_per_repo"], 40)
-            self.assertEqual(out["status"], "BOUNDED_PUBLIC_MARKER_READ")
-            self.assertEqual(out["locator_count"], 1)
-            self.assertEqual(out["locators"][0]["locator"], "devflow#500@4000")
-            self.assertTrue(any(url.endswith("&page=40") for url in seen))
+            page = int(path.rsplit("&page=", 1)[1])
+            if page == 80:
+                return [comment("devflow", 500, 1)]
+            return [comment("devflow", 503, 8000 - (page - 1) * 100 - p,
+                            kaep=False) for p in range(100)]
+        out = scan.discover(fetch=fetch)
+        self.assertEqual(out["comment_page_limit_per_repo"], 350)
+        self.assertEqual(out["status"], "BOUNDED_PUBLIC_MARKER_READ")
+        self.assertEqual(out["locator_count"], 1)
+        self.assertEqual(out["locators"][0]["locator"], "devflow#500@1")
+        self.assertEqual(out["api_requests_used"], 81)
+        self.assertEqual([int(url.rsplit("&page=", 1)[1]) for url in seen[1:]],
+                         list(range(1, 81)))
         with (mock.patch.object(scan, "discover", return_value=out) as discovery,
               mock.patch("sys.stdout", new_callable=io.StringIO)):
             self.assertEqual(scan.main(["--format", "json"]), 0)
-            discovery.assert_called_once_with(max_repo_pages=3, max_comment_pages=40,
+            discovery.assert_called_once_with(max_repo_pages=3, max_comment_pages=None,
                                               max_api_calls=350)
+
+    def test_explicit_page_cap_above_legacy_ceiling_is_still_budget_bounded(self):
+        def fetch(path):
+            return [repo("a")] if path.startswith("/users/") else [
+                comment("a", 1, n + 1, kaep=False) for n in range(100)]
+        out = scan.discover(fetch=fetch, max_repo_pages=1,
+                            max_comment_pages=101, max_api_calls=2)
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+        self.assertEqual(out["api_requests_used"], 2)
+        self.assertEqual(out["comment_page_limit_per_repo"], 101)
+        self.assertEqual(out["incomplete_scopes"], [{"scope": f"{OWNER}/a",
+                         "next_page": 2, "reason_code": "API_BUDGET"}])
+        self.assertFalse(out["can_authorize_execution"])
 
     def test_text_output_shows_only_locators_and_partial_diagnostics(self):
         report = {
