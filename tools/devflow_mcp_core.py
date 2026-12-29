@@ -1009,6 +1009,9 @@ class DevflowService:
 
     def list_managed_repositories(self) -> list[str]:
         issues = self.reader.list_issues(self.devflow_repository, state="open")
+        return self._managed_repositories_from_issues(issues)
+
+    def _managed_repositories_from_issues(self, issues: list[dict[str, Any]]) -> list[str]:
         repositories: list[str] = []
         for issue in issues:
             title = str(issue.get("title") or "").strip()
@@ -2547,9 +2550,12 @@ class DevflowService:
 
     def get_portfolio_projection(self) -> dict[str, Any]:
         observed_at = self._observed_at_factory()
-        repositories = self.list_managed_repositories()
+        issues = self.reader.list_issues(self.devflow_repository, state="open")
+        repositories = self._managed_repositories_from_issues(issues)
         projections = [
-            self._read_repository_projection(
+            repository_projection.build_repository_projection(
+                repository, issues, observed_at=observed_at,
+            ) if repository == self.devflow_repository else self._read_repository_projection(
                 repository,
                 observed_at=observed_at,
             )
