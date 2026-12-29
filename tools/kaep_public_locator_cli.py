@@ -27,7 +27,7 @@ OWNER = "kinoko34077"
 REPO_NAME = REPOSITORY
 PAGE_SIZE = 100
 MAX_REPO_PAGES = 5
-MAX_COMMENT_PAGES = 100
+MAX_COMMENT_PAGES = 100  # Existing incremental scanner's explicit boundary.
 MAX_API_CALLS = 2000
 MAX_LOCATORS = 5000
 MAX_RESPONSE_BYTES = 4_000_000
@@ -126,17 +126,19 @@ def _validated_locator_candidate(
 def discover(
     *, fetch: Callable[[str], Any] = _gh_get,
     max_repo_pages: int = 3,
-    max_comment_pages: int = 40,
+    max_comment_pages: int | None = None,
     max_api_calls: int = 350,
 ) -> dict[str, Any]:
     """Enumerate public owner repos and page through their Issue comments.
 
-    All bounds are explicit. A truncated or unstable public read is never an
+    The global API budget is always explicit. A caller may additionally cap
+    pages per repository; a default full read has no separate page ceiling.
+    A truncated or unstable public read is never an
     empty authoritative inbox. The content of KAEP messages is never emitted.
     """
     if (type(max_repo_pages) is not int or not 1 <= max_repo_pages <= MAX_REPO_PAGES
-            or type(max_comment_pages) is not int
-            or not 1 <= max_comment_pages <= MAX_COMMENT_PAGES
+            or (max_comment_pages is not None
+                and (type(max_comment_pages) is not int or max_comment_pages < 1))
             or type(max_api_calls) is not int
             or not max_repo_pages <= max_api_calls <= MAX_API_CALLS):
         fail("INVALID_SCAN_BOUNDS")
@@ -173,7 +175,8 @@ def discover(
     scanned_repos = 0
     for idx, repo in enumerate(repos):
         repo_finished = False
-        for page in range(1, max_comment_pages + 1):
+        page = 1
+        while True:
             if calls >= max_api_calls:
                 incomplete.extend(
                     {"scope": name, "next_page": (page if n == idx else 1),
@@ -204,9 +207,11 @@ def discover(
             if len(comments) < PAGE_SIZE:
                 repo_finished = True
                 break
-            if page == max_comment_pages:
+            if max_comment_pages is not None and page == max_comment_pages:
                 incomplete.append({"scope": repo, "next_page": page + 1,
                                    "reason_code": "COMMENT_PAGE_CAP"})
+                break
+            page += 1
         if repo_finished:
             scanned_repos += 1
         if calls >= max_api_calls:
@@ -236,7 +241,8 @@ def discover(
         "repository_count_observed": len(repos),
         "repositories_with_all_comment_pages_read": scanned_repos,
         "api_requests_used": calls,
-        "comment_page_limit_per_repo": max_comment_pages,
+        "comment_page_limit_per_repo": (max_comment_pages if max_comment_pages is not None
+                                        else max_api_calls),
         "api_request_limit": max_api_calls,
         "locators": locators, "locator_count": len(locators),
         "incomplete_scopes": incomplete,
@@ -253,7 +259,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--format", choices=("lines", "json"), default="lines")
     p.add_argument("--max-repo-pages", type=int, default=3)
-    p.add_argument("--max-comment-pages", type=int, default=40)
+    p.add_argument("--max-comment-pages", type=int, default=None,
+                   help="optional per-repository page cap; default uses the global API budget")
     p.add_argument("--max-api-calls", type=int, default=350)
     args = p.parse_args(argv)
     try:
