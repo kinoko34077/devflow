@@ -836,14 +836,40 @@ def _default_graphql_transport(url: str, headers: dict[str, str], payload: dict[
         raise TransientAPIError("GitHub GraphQL transport failed: TimeoutError") from None
 
 
-def _default_rest_transport(method: str, url: str, headers: dict[str, str], payload: dict[str, Any] | None) -> Any:
+def _default_rest_transport(
+    method: str, url: str, headers: dict[str, str], payload: dict[str, Any] | None,
+    *, revalidation: dict[str, tuple[str, str]] | None = None,
+) -> Any:
+    # A caller may retain one exact GET representation within its own
+    # authenticated client. Revalidate it with GitHub on every use.
+    previous = None
+    if revalidation is not None:
+        if method != "GET" or payload is not None:
+            raise APIError("GitHub REST revalidation requires a GET")
+        previous = revalidation.get(url)
+        revalidation.clear()
+        headers = {**headers, "Cache-Control": "no-cache"}
+        if previous is not None:
+            headers["If-None-Match"] = previous[0]
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(_validated_api_url(url), data=data, headers=headers, method=method)
     try:
         with open_no_redirect(req, timeout=30) as resp:
             raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+            value = json.loads(raw) if raw else {}
+            if revalidation is not None and isinstance(value, list) and resp.status == 200:
+                etag = resp.headers.get("ETag")
+                if isinstance(etag, str) and re.fullmatch(r'(?:W/)?"[!#-~]*"', etag):
+                    revalidation[url] = (etag, raw)
+            return value
     except urllib.error.HTTPError as exc:
+        if exc.code == 304 and revalidation is not None and previous is not None:
+            returned = exc.headers.get("ETag") if exc.headers is not None else None
+            exc.close()
+            if returned is not None and returned != previous[0]:
+                raise APIError("GitHub REST HTTP 304: inconsistent ETag") from None
+            revalidation[url] = previous
+            return json.loads(previous[1])
         if 300 <= exc.code < 400:
             exc.close()
             raise APIError(f"GitHub REST HTTP {exc.code}: redirect rejected") from None
@@ -1095,8 +1121,12 @@ class GitHubREST:
         self.repository = repository
         self._transport = transport or _default_rest_transport
         self.base = f"https://api.github.com/repos/{repository}"
+        self._health_first_page: dict[str, tuple[str, str]] = {}
 
-    def _request(self, method: str, url: str, payload: dict[str, Any] | None = None) -> Any:
+    def _request(
+        self, method: str, url: str, payload: dict[str, Any] | None = None,
+        *, revalidate_health_page: bool = False,
+    ) -> Any:
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/vnd.github+json",
@@ -1105,17 +1135,25 @@ class GitHubREST:
             "User-Agent": "devflow-project-sync",
         }
         try:
+            if revalidate_health_page and self._transport is _default_rest_transport:
+                return self._transport(method, url, headers, payload, revalidation=self._health_first_page)
             return self._transport(method, url, headers, payload)
         except APIError:
             raise
         except Exception as exc:
             raise APIError(f"GitHub REST transport failed: {type(exc).__name__}") from None
 
-    def _iter_issues(self, state: str = "all", per_page: int = 100) -> Iterable[dict[str, Any]]:
+    def _iter_issues(
+        self, state: str = "all", per_page: int = 100,
+        *, revalidate_health_page: bool = False,
+    ) -> Iterable[dict[str, Any]]:
         page = 1
         while True:
             query = urllib.parse.urlencode({"state": state, "per_page": per_page, "page": page, "sort": "created", "direction": "asc"})
-            batch = self._request("GET", f"{self.base}/issues?{query}")
+            batch = self._request(
+                "GET", f"{self.base}/issues?{query}",
+                revalidate_health_page=revalidate_health_page and page == 1,
+            )
             if not batch:
                 break
             # Retain page-local filtering and API order before yielding matches.
@@ -1174,7 +1212,9 @@ class GitHubREST:
         return sha
 
     def find_issue_by_title(self, title: str) -> dict[str, Any] | None:
-        for issue in self._iter_issues(state="all"):
+        for issue in self._iter_issues(
+            state="all", revalidate_health_page=title == HEALTH_TITLE,
+        ):
             if str(issue.get("title") or "").strip() == title:
                 return issue
         return None
