@@ -620,7 +620,7 @@ Use a read-capable token only. Do not commit tokens to this repository, `.mcp.js
 
 ### Shared management acquisition and recipient delivery
 
-For a known overlap in read demand across AI consumers, prefer **one existing authenticated management-side read**, not one anonymous read per worker. This applies only where the existing management actor is already authorized to read the requested sources and share the resulting public evidence. The registered MCP or existing authenticated GitHub access is preferred; do not change credentials or silently switch accounts. The token lookup order and no-redirect/identity checks of the existing MCP/CLI reader remain unchanged.
+For a known overlap in read demand across AI consumers, prefer **one existing authenticated management-side read**, not one anonymous read per worker. This applies only where the existing management actor is already authorized to read the requested sources and share the resulting public evidence. The registered MCP or existing authenticated GitHub access is preferred; do not change credentials or silently switch accounts. The existing MCP/CLI `GitHubReader` token lookup order and no-redirect/identity checks remain unchanged. The separate gh-based KAEP search path below supplies bounded read-only observations and does not establish that `GitHubReader` transport or a fresh execution-admission proof.
 
 - For a public KAEP source cohort already selected by the manager, reuse `tools.kaep_issue_search_view.build_search_list(..., recipient="all")` with deduplicated known locators and the existing `fetch_issue` / `fetch_gh_pages` readers. For bounded search discovery on an existing authenticated management checkout, the existing CLI is:
 
