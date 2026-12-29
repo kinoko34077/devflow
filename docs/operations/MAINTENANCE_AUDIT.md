@@ -77,6 +77,154 @@ and as the explicit `workflow_dispatch` mode `publish`. The workflow's default `
 
 A compact `devflow#209` transition comment is emitted only when the machine-readable supply set materially changes. Repeated identical publication is a no-op.
 
+### First reviewed admission for an existing owner
+
+The existing-owner publisher never infers a candidate from Issue prose,
+repository status, or a local plan. A first admission has an explicit
+independent bounded review receipt on devflow #209, tied to the existing
+owner Issue and a unique trusted canonical Repository Control. This is
+normal review of authorized work, not a new recurring Human approval gate
+for an already authorized, safe owning TASK. Both supply projections must be genuinely
+absent or valid exact identity/schema projections with empty arrays; any
+partial, malformed, or nonempty existing projection is left untouched.
+
+The receipt is an unedited trusted-owner GitHub comment whose first line
+is `<!-- devflow-initial-supply-review:v1 -->`, followed by a single JSON
+object. Fields are:
+
+- `repository`, `control_ref`, `task_ref`, `owner_body_sha256`, `control_body_sha256`,
+  `branch` and `head_sha`: exact live source identities, SHA-256 of canonical
+  LF-normalized Issue bodies, current default branch and full HEAD;
+  `control_manual_sha256` binds the nonprojection Control source, preserving
+  headings/gates/provenance while excluding only the four known generated
+  candidate, portfolio, repository-projection and human-portfolio blocks;
+- `work_class`: `implementation`; `reviewed_scope`, `risk` (LOW/MEDIUM),
+  `fee_boundary` (NO_ADDITIONAL_COST), `admission_basis` (MACHINE_TASK or
+  LEGACY_REVIEWED), `owner_approval_ref` (null for MACHINE_TASK, separate
+  trusted #209 source evidence URL for legacy), `owner_approval_body_sha256`
+  (null for MACHINE_TASK, exact unedited source body digest for legacy;
+  provenance only, not authorization inferred from prose), `reviewed_at` and
+  `reviewer_attempt_id`;
+- `scope_ready`, `dependency_ready`, `conflict_clear` must be true;
+  `blocked`, `requires_user_confirmation`, `human_gate`,
+  `reviewer_gate`, `external_wait`, `security_gate` must be false;
+- `required_capabilities`, `required_environment` must be explicit nonempty
+  validated tags; `conflict_keys` contains the canonical repository key
+  `repo:owner/repository`. The independent reviewer must check the scope,
+  current owner/PR/Session/dependencies, cost and safety boundary; an
+  unknown field is not false. `source_evidence` includes the observed UTC
+  time, canonical JSON digests of complete bounded owner comments/open PR
+  sets (comments up to five fixed pages/500; PRs up to one page/100;
+  any incomplete pagination means HOLD), plus exact public managed
+  dependency Issue identities/body digests/states. The reviewer binds this
+  evidence within five minutes and the publisher rechecks it; changes
+  require new independent review, not a new blanket Human approval.
+  Present but invalid or gated machine TASK
+  metadata cannot be reinterpreted as legacy.
+
+The protected publisher derives `review_ref` from the exact retrieved
+receipt; it is not a caller-supplied authority. The receipt expires in
+one hour and must be read again before the exact source recheck and
+serialized writer. A local read-only preview may use the same review
+object including the explicit `review_ref` URL:
+
+`python scripts/maintenance_audit.py plan-initial-supply --review reviewed.json --attempt-id <publisher>`
+
+This produces a non-authoritative draft; no Claim or publication.
+For the existing owner-only, main-ref protected `publish` dispatch,
+`initial_review_comment` supplies the exact #209 comment ID; leave it
+empty to keep the pre-existing publisher unchanged. Ordinary sync-check,
+Control supply and Control writer preserve direct-author trust. The initial
+protected writer alone additionally accepts a unique canonically verified
+bootstrap-derived Control (existing provenance chain and matched sections),
+with the same exact live body check. Initial apply remains
+explicitly denied until the canonical consumer validates the embedded
+`initial_review_binding` at discovery and the Claim boundary. The binding
+atomically accompanies its candidate and binds exact raw review comment
+hash, task/body, branch/HEAD, fee/risk, expiry, publication ID, publisher
+attempt and canonical admission/portfolio hashes. The paired portfolio
+entry carries `initial_publication_id` equal to the binding's publication
+ID, included in the portfolio hash. Either missing side or a mismatch
+requires HOLD; old strict readers reject the unknown fields, and ordinary
+republish/withdraw refuses either surviving origin. Removing both origins
+would be a trusted Control source rewrite, not a supported retirement.
+After independent consumer acceptance the same protected
+environment/token/queue and native Control writer are used. No provider
+launch or runtime ownership is granted by publication. Dynamic Claim,
+conflict-key and lease checks belong to the existing Coordinator; before
+implementation the separate consumer verifies current owner scope,
+noncentral Sessions/PR/dependencies, HEAD and current safety boundaries,
+obtains Claim+ACK and checks review freshness. Absence of an observed
+Claim is not absence of an external/manual worker. If post-write
+transition reporting is unavailable, treat the effect as unresolved and
+reconcile rather than replaying the publication.
+
+### First-publication retirement
+
+A verified initial-origin singleton may be retired without re-admitting
+its owner task: expiry, current owner-body/HEAD changes and current manual
+Control edits are not reasons to retain an obsolete publication. The
+original unedited trusted receipt and exact original publisher transition
+on #209 are mandatory; missing, partial, edited or inconsistent proof is
+reconciliation HOLD, not a new publication or a re-send. Reconstruct the
+historical pair with the same existing candidate builder, match both hashes,
+publication ID and attempt identities, and remove both entries together
+as explicit empty arrays. Non-target bytes remain unchanged. Ordinary
+withdrawal/republish continues rejecting initial origin. Re-read the
+canonical Control, compare the exact expected current body, and confirm
+the complete post-write body before recording one retirement transition.
+An unavailable post-write transition is reconciliation HOLD; never replay
+on the basis of an uncertain report.
+
+The isolated adapter requires the existing typed, persisted Coordinator
+state read via anonymous native GET; no maintenance writer token is sent
+to the public runtime-state reader. Unavailable, malformed/unknown or
+related active/expired-unswept Claim blocks retirement. An observed empty
+state and the existing serialized writer's GET/body check/PATCH are not
+an atomic lock across systems. For publication-only retirement distinguish
+that limitation from future live Claim/lease/fencing acceptance; the
+initial consumer execution guard and auto exclusions remain in force.
+The workflow/CLI route and pinned Coordinator reader are connected by the
+reviewed lifecycle routing described below. Real adoption must verify the actual protected writer principal,
+exact merged EC package/read path and any actual concurrent execution
+boundary before enabling, without new credentials or permissions.
+
+### First-publication effect journal
+
+Both initial publication and retirement require a complete bounded #209
+history (up to five pages/500 comments; partial/ambiguous history HOLD)
+and a unique immutable owner intent before any effect. The intent binds
+action, task/Control, publication/binding hashes, review reference,
+publisher/operation attempt and exact UTF-8 raw before/after body digests.
+It is posted once through the existing transition writer, read back
+uniquely, and rechecked after fresh source and (for retirement) persisted
+runtime observations. The publication draft timestamp is pinned across
+this short round trip, but real review expiry is rechecked. After the last
+native GET and exact intent/raw preflight, another current UTC check
+rejects publication at review expiry, plan expiry or the short window
+boundary, before PATCH; an expired historical retirement has no such
+publication clock. One native body update still requires the exact raw-before digest as well as the
+existing canonical digest and protected actor/Control checks.
+
+The existing publisher and retirement transition schemas are unchanged
+and matched to their unique intent; a missing, edited, duplicate or
+unmatched terminal remains HOLD even if the pair is now empty. A completed
+published intent requires its matching retirement terminal before another
+initial publication. Report/response uncertainty never causes a replay.
+For reconciliation, exact before is **not proof** of no effect; an exact
+after body plus verified Control identity and immutable intent is
+read-only evidence for the existing owner to reconcile. Raw drift or
+unknown identity is HOLD. No automated ABORT or replay is exposed; explicit
+owner-selected terminal reconciliation is described below. Existing history is not an append-only log against complete
+privileged deletion or replacement of all markers, so do not claim that
+stronger guarantee. Existing trusted writers, approved owner governance
+and protection boundaries remain necessary.
+
+The journal acceptance flag is required by the protected lifecycle route.
+Final owner reconciliation, current trusted
+writer principal, complete history admission, and protected preflight
+remain acceptance conditions. Ordinary supply remains unchanged.
+
 ## Standing maintenance as broad-work fallback
 
 Standing maintenance is predefined recurring supply backed by the repository Catalog and the standing `[MAINTENANCE] Audit Ledger`. It is not generated from idle state.
@@ -275,3 +423,43 @@ It does not:
 - alter credentials or permissions.
 
 Any later automatic publisher or mutation path requires a separately accepted bounded contract change.
+
+### Initial publication lifecycle routing (separate producer and execution acceptance)
+
+The existing protected owner/main-only `publish` job is the sole effect route.
+No review/transition/reconcile IDs selects ordinary existing-owner supply
+unchanged. Review alone selects initial publication, review plus exact original
+publication transition selects initial retirement; transition without review is
+rejected. An exact `initial_reconcile_operation_id` is exclusive with review and
+transition; supply the original operation attempt ID and the exact target.
+The protected environment, actor checks, permissions and native writer queue
+are unchanged. The public EC runtime reader is checked out only for retirement
+or possible retirement reconciliation from exact merged SHA
+`f7b9f9786c5d3591213976019603187c49de5f90` without persisted credentials; its
+HEAD is verified before adding its src to PYTHONPATH. The existing state read
+is anonymous; no new token, dependency install or permissions are required.
+
+Without `--apply`, `publish-supply` retirement uses the GET-only plan and
+reconciliation observes the public history/Control using an anonymous read
+transport. An after-match is reconciliation evidence only. Before-match,
+raw drift, malformed/incomplete history, and unknown trust remain HOLD.
+An explicitly selected protected reconciliation operation may eventually
+write the existing terminal marker once, solely after trusted exact after-body
+and complete immutable pending intent are re-read (and related runtime Claim
+absence is checked for retirement). It never PATCHes Control. A verified
+existing terminal returns without POST; report or readback uncertainty is
+HOLD, with no automatic retry. The existing writer/owner trust and retention
+boundary remains: this is not a proof of append-only comments nor an atomic
+fence against external direct writers.
+
+All three producer acceptance flags are required at the protected entry,
+internal publication and initial writer boundary: valid initial publication
+must have a safe retirement route and journal recovery. A partial rollback
+to any False rejects new initial publication before effect. Exact EC and
+journal integration/CI/review, verified protected environment/token/actor/
+retention and serialized writer, and independent operational acceptance
+remain prerequisites for real dispatch. The separate EC initial execution
+and auto guards remain deny; no worker or Claim is authorized here.
+The reviewed activation candidate pins all three producer flags True,
+with each False case independently tested. No live dispatch is represented
+by these source changes.

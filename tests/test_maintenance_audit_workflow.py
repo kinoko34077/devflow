@@ -278,8 +278,30 @@ class MaintenanceAuditWorkflowScheduleTests(unittest.TestCase):
         section = self.text.split('  workflow_dispatch:\n    inputs:\n', 1)[1].split('\npermissions:', 1)[0]
         keys = [line for line in section.splitlines() if line.startswith('      ') and line.rstrip().endswith(':') and not line.startswith('        ')]
         self.assertLessEqual(len(keys), 25)
-        self.assertEqual(len(keys), 11)
+        self.assertEqual(len(keys), 14)  # exact initial review, transition and reconcile IDs
+        self.assertIn("      initial_review_comment:", keys)
+        self.assertIn("      initial_transition_comment:", keys)
+        self.assertIn("      initial_reconcile_operation_id:", keys)
         self.assertEqual(len(keys), len(set(keys)))
+    def test_initial_runtime_read_checkout_is_conditional_pinned_and_credential_free(self):
+        job=self.publish
+        self.assertEqual(job.count("repository: kinoko34077/execution-coordinator"),1)
+        checkout=job.split("      - name: Checkout public EC",1)[1].split("      - name: Publish",1)[0]
+        self.assertIn("inputs.initial_transition_comment != ''",checkout)
+        self.assertIn("inputs.initial_review_comment != ''",checkout)
+        self.assertIn("inputs.initial_reconcile_operation_id != ''",checkout)
+        self.assertIn("ref: f7b9f9786c5d3591213976019603187c49de5f90",checkout)
+        self.assertIn("persist-credentials: false",checkout)
+        self.assertNotIn("secrets.",checkout)
+        self.assertNotIn("pip install",job)
+        self.assertIn('git -C consumer rev-parse HEAD',job)
+        self.assertIn('export PYTHONPATH="$GITHUB_WORKSPACE/consumer/src"',job)
+        self.assertIn("initial reconciliation inputs are exclusive",job)
+        self.assertIn("initial retirement requires exact review and transition",job)
+        self.assertIn('--initial-transition-comment "$SUPPLY_INITIAL_TRANSITION_COMMENT"',job)
+        self.assertIn('--initial-reconcile-operation-id "$SUPPLY_INITIAL_RECONCILE_OPERATION_ID"',job)
+        self.assertEqual(job.count("--apply"),1)
+
     @staticmethod
     def _completion_preflight_script(workflow):
         section = workflow.split('\n  catalog-maintenance-complete:\n', 1)[1].split(

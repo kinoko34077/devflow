@@ -155,15 +155,19 @@ class GitHubReadTransport:
         *,
         allow_404: bool = False,
     ) -> tuple[Any, Any]:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "kinotch-devflow-maintenance-audit",
+        }
+        # An explicitly anonymous GET must not send an invalid empty Bearer.
+        # Authenticated callers still send precisely the supplied credential.
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
         request = urllib.request.Request(
             self._url(path_or_url),
             method="GET",
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {self._token}",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "kinotch-devflow-maintenance-audit",
-            },
+            headers=headers,
         )
         try:
             with self._opener(request, timeout=self._timeout) as response:

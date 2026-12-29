@@ -88,7 +88,34 @@ jobs:
         run: python -m pip install -r requirements-mcp.txt
       - name: Unit tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python -W error -m unittest discover -v
+        shell: bash
+        run: |
+          if [[ "${RUNNER_DEBUG:-}" == '1' ]]; then
+            python -W error -m unittest discover -v
+          else
+            # Keep stdout and skip/failure details; omit only routine success lines.
+            { python -W error -m unittest discover -v 2>&1 1>&3 |
+              sed -u -E '/^={70}$/,$b; /^test_[[:alnum:]_]+ \([[:alnum:]_.]+\) \.\.\. ok$/d' >&2; } 3>&1
+          fi
+      - name: Checkout exact public EC initial-publication consumer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: kinoko34077/execution-coordinator
+          ref: f7b9f9786c5d3591213976019603187c49de5f90
+          path: consumer
+          persist-credentials: false
+      - name: Verify pinned initial-publication contract
+        env:
+          DEVFLOW_REQUIRE_INITIAL_EC_PIN: '1'
+          PYTHONPATH: ${{ github.workspace }}/consumer/src
+        run: |
+          test "$(git -C consumer rev-parse HEAD)" = 'f7b9f9786c5d3591213976019603187c49de5f90'
+          python -W error -m unittest tests.test_initial_supply_wiring.InitialSupplyWiringTests.test_accepted_producer_flags_do_not_admit_ec_execution -v
+      - name: Verify actual EC and producer cross-repository contract
+        working-directory: consumer
+        env:
+          PYTHONPATH: src:.
+        run: python -B tests/initial_review_contract_integration.py "$GITHUB_WORKSPACE"
 
   mcp-stdio-python311:
     runs-on: ubuntu-latest

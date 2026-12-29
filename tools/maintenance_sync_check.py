@@ -147,6 +147,8 @@ def _projection_object(payload: str, repository: str) -> dict[str, Any]:
     for candidate in candidates:
         if not isinstance(candidate, dict):
             raise SyncCheckContractError("candidate projection entry must be an object")
+        if "initial_review_binding" in candidate:
+            raise SyncCheckContractError("initial origin requires explicit reviewed retirement")
         task = candidate.get("task")
         if not isinstance(task, str) or not task:
             raise SyncCheckContractError("candidate projection task is malformed")
@@ -217,6 +219,13 @@ def withdraw_candidate_projection(
 ) -> str:
     prefix, payload, suffix = _marker_payload(body)
     projection = _projection_object(payload, repository)
+    # A portfolio-side origin must survive accidental candidate-only edits.
+    from .maintenance_supply import reject_initial_portfolio_origin
+    try:
+        reject_initial_portfolio_origin(body, repository=repository,
+                                        control_ref=projection["source_ref"])
+    except ValueError as exc:
+        raise SyncCheckContractError(str(exc)) from exc
     candidates = projection["candidates"]
     matches = [
         index

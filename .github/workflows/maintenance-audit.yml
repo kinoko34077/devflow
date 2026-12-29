@@ -50,6 +50,18 @@ on:
         description: Publisher execution-attempt identifier for 3C fencing
         required: false
         type: string
+      initial_review_comment:
+        description: Exact trusted structured devflow issue 209 comment ID (initial supply only)
+        required: false
+        type: string
+      initial_transition_comment:
+        description: Original devflow issue 209 publication transition ID (initial retirement only)
+        required: false
+        type: string
+      initial_reconcile_operation_id:
+        description: Exact journal operation ID (terminal reconciliation only; exclusive)
+        required: false
+        type: string
       run_id:
         description: Exact current maintenance run identity (completion only)
         required: false
@@ -291,6 +303,14 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.x'
+      - name: Checkout public EC for initial retirement or reconciliation
+        if: ${{ (inputs.initial_transition_comment != '' && inputs.initial_review_comment != '' && inputs.initial_reconcile_operation_id == '') || (inputs.initial_reconcile_operation_id != '' && inputs.initial_review_comment == '' && inputs.initial_transition_comment == '') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: kinoko34077/execution-coordinator
+          ref: f7b9f9786c5d3591213976019603187c49de5f90
+          path: consumer
+          persist-credentials: false
       - name: Publish or withdraw bounded existing-owner supply
         env:
           MAINTENANCE_SUPPLY_TOKEN: ${{ secrets.MAINTENANCE_SUPPLY_TOKEN }}
@@ -299,6 +319,9 @@ jobs:
           SUPPLY_OWNER: ${{ inputs.owner }}
           SUPPLY_WORK_CLASS: ${{ inputs.work_class }}
           SUPPLY_ATTEMPT_ID: ${{ inputs.attempt_id }}
+          SUPPLY_INITIAL_REVIEW_COMMENT: ${{ inputs.initial_review_comment }}
+          SUPPLY_INITIAL_TRANSITION_COMMENT: ${{ inputs.initial_transition_comment }}
+          SUPPLY_INITIAL_RECONCILE_OPERATION_ID: ${{ inputs.initial_reconcile_operation_id }}
         shell: bash
         run: |
           set -euo pipefail
@@ -315,7 +338,32 @@ jobs:
               exit 2
             fi
           done
+          initial_review_args=()
+          if [[ -n "$SUPPLY_INITIAL_REVIEW_COMMENT" ]]; then
+            initial_review_args=(--initial-review-comment "$SUPPLY_INITIAL_REVIEW_COMMENT")
+          fi
+          if [[ -n "$SUPPLY_INITIAL_RECONCILE_OPERATION_ID" ]]; then
+            if [[ -n "$SUPPLY_INITIAL_REVIEW_COMMENT" || -n "$SUPPLY_INITIAL_TRANSITION_COMMENT" ]]; then
+              echo "initial reconciliation inputs are exclusive" >&2
+              exit 2
+            fi
+            initial_review_args=(--initial-reconcile-operation-id "$SUPPLY_INITIAL_RECONCILE_OPERATION_ID")
+          elif [[ -n "$SUPPLY_INITIAL_TRANSITION_COMMENT" ]]; then
+            if [[ -z "$SUPPLY_INITIAL_REVIEW_COMMENT" ]]; then
+              echo "initial retirement requires exact review and transition" >&2
+              exit 2
+            fi
+            initial_review_args+=(--initial-transition-comment "$SUPPLY_INITIAL_TRANSITION_COMMENT")
+          fi
+          if [[ -n "$SUPPLY_INITIAL_TRANSITION_COMMENT" || -n "$SUPPLY_INITIAL_RECONCILE_OPERATION_ID" ]]; then
+            if [[ "$(git -C consumer rev-parse HEAD)" != 'f7b9f9786c5d3591213976019603187c49de5f90' ]]; then
+              echo "initial runtime reader exact pin mismatch" >&2
+              exit 2
+            fi
+            export PYTHONPATH="$GITHUB_WORKSPACE/consumer/src"
+          fi
           python scripts/maintenance_audit.py publish-supply \
+            "${initial_review_args[@]}" \
             --repository "$SUPPLY_REPOSITORY" \
             --control "$SUPPLY_CONTROL" \
             --owner "$SUPPLY_OWNER" \
