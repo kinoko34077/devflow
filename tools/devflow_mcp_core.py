@@ -2415,12 +2415,8 @@ class DevflowService:
         """Return one live read-only Human Portfolio queue for a managed repository."""
 
         normalized = normalize_repository(repository)
-        control = self.get_repository_control(normalized)
-        observed_at = self._observed_at_factory()
-        projection = self._read_repository_projection(
-            normalized,
-            observed_at=observed_at,
-        )
+        control, projection, _ = self._read_control_and_projection(normalized)
+        observed_at = projection.observed_at
 
         control_issue = self.reader.get_issue(
             self.devflow_repository,
