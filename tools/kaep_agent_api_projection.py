@@ -202,6 +202,33 @@ def project_agent_view(union: dict[str, Any], *, now: datetime | None = None,
                     or next_offset <= offset))):
             fail("AGENT_API_INVALID_OWNER_REPOSITORY_OFFSET")
         continuation = dict(zip(continuation_fields, (offset, next_offset, stable)))
+    # The CLI permits explicit source-offset batches with this projection.
+    # Preserve only the existing numeric continuation contract, not authority.
+    explicit_batch = union.get("source_batch_explicit", False)
+    if type(explicit_batch) is not bool:
+        fail("AGENT_API_INVALID_SOURCE_BATCH")
+    if explicit_batch:
+        fields = ("source_batch_explicit", "source_batch_offset",
+                  "source_next_offset", "source_candidate_total_count",
+                  "source_candidates_not_checked", "source_batch_snapshot_stable")
+        offset = union.get("source_batch_offset")
+        total = union.get("source_candidate_total_count")
+        checked = union.get("source_issue_count")
+        remaining = union.get("source_candidates_not_checked")
+        next_offset = union.get("source_next_offset")
+        if (not all(key in union for key in fields)
+                or any(key in union for key in continuation_fields)
+                or source_status != "PARTIAL_UNKNOWN"
+                or any(type(value) is not int for value in (offset, total, checked, remaining))
+                or not 0 <= offset <= total
+                or checked != len(filtered_candidates)
+                or checked != min(MAX_SOURCES, total - offset)
+                or remaining != total - checked
+                or union.get("source_batch_snapshot_stable") is not False
+                or (next_offset is not None and type(next_offset) is not int)
+                or next_offset != (offset + checked if offset + checked < total else None)):
+            fail("AGENT_API_INVALID_SOURCE_BATCH")
+        continuation.update({key: union[key] for key in fields})
     return {
         **continuation,
         **({"owner_base_repositories_skipped": list(skipped)} if skipped else {}),
