@@ -30,10 +30,29 @@ def read_checkin(
     if len(normalized) != len(set(normalized)):
         raise ValueError("DUPLICATE_REPOSITORY")
     results: list[dict[str, Any]] = []
-    for repository in repositories:
-        result = service.get_agent_inbox(
-            repository, recipient, work_status=work_status,
-            limit=limit, offset=offset)
+    repository_errors: list[dict[str, str]] = []
+    first_local_error: DevflowMCPError | None = None
+    for repository, identity in zip(repositories, normalized):
+        try:
+            result = service.get_agent_inbox(
+                repository, recipient, work_status=work_status,
+                limit=limit, offset=offset)
+        except DevflowMCPError as exc:
+            # Only isolate explicitly repository-local Control failures.
+            # Authentication, rate limits, transport and unknown errors retain
+            # the existing whole-call failure behavior.
+            if failure_reason_code(exc) not in {
+                "CONTROL_NOT_FOUND_OR_UNTRUSTED", "CONTROL_AMBIGUOUS",
+                "CONTROL_SCHEMA_INVALID", "CONTROL_REPOSITORY_MISMATCH",
+            }:
+                raise
+            if first_local_error is None:
+                first_local_error = exc
+            repository_errors.append({
+                "repository": identity,
+                "reason_code": "DEVFLOW_READ_UNAVAILABLE",
+            })
+            continue
         if pending_only:
             # Diagnostic failures MUST remain visible even under a pending-only filter.
             result["issues"] = [
@@ -44,12 +63,15 @@ def read_checkin(
                        for req in item["requests"])
             ]
         results.append(result)
-    degraded = any(x["has_unknown_work"] for x in results)
+    if not results and first_local_error is not None:
+        raise first_local_error
+    degraded = bool(repository_errors) or any(x["has_unknown_work"] for x in results)
     return {
         "schema_version": "kaep.agent-inbox.checkin.v0.1",
         "status": "INCOMPLETE_OR_UNKNOWN" if degraded else "READ_ONLY",
         "recipient": recipient, "repositories": results,
         "checked_repository_count": len(results),
+        "repository_errors": repository_errors,
         "can_authorize_execution": False,
         "can_modify_checkin_schedule": False,
         "has_unknown_work": degraded,
