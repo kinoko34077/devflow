@@ -1646,19 +1646,21 @@ def run_sync(
             return 2
 
         gql = gql or GitHubGraphQL(cfg.project_token)
-        # Audit Freshness labels belong to Repository Controls only. Normal
-        # Issue event-sync must not enumerate/create all repo labels as a
-        # side-effect of unrelated Project field synchronization.
+        if mode == "reconcile":
+            ensure_audit_project_fields(gql, cfg.owner, cfg.project_number)
+        snapshot = discover_project(gql, cfg.owner, cfg.project_number)
+        _validate_project_options(snapshot)
+
+        # Audit Freshness label definitions are needed only when Project
+        # discovery succeeds. Keep 401/other discovery failures observable,
+        # without listing or creating repository labels for a failed sync.
+        # Ordinary Issue event-sync still never enumerates these labels.
         if rest is not None and (
             mode == "reconcile"
             or (mode == "event-sync" and isinstance(event_issue, dict)
                 and _is_repository_control(event_issue))
         ):
             ensure_audit_freshness_labels(rest)
-        if mode == "reconcile":
-            ensure_audit_project_fields(gql, cfg.owner, cfg.project_number)
-        snapshot = discover_project(gql, cfg.owner, cfg.project_number)
-        _validate_project_options(snapshot)
 
         health_issue = previous_health_issue
         health_item_status = ensure_health_not_project_item(health_issue, snapshot, gql, mode=mode)
