@@ -199,6 +199,71 @@ class ClientAndSyncTests(unittest.TestCase):
         self.assertEqual([i["number"] for i in issues], [1, 3])
         self.assertEqual(len(calls), 2)
 
+    def test_rest_find_issue_by_title_stops_after_first_matching_page(self):
+        title = project_sync.HEALTH_TITLE
+        first = {"number": 41, "title": title}
+        rows = [{"number": 1, "title": title, "pull_request": {}}, first,
+                {"number": 42, "title": title}]
+        rows.extend({"number": n, "title": "other"} for n in range(43, 140))
+        calls = []
+
+        def transport(method, url, headers, payload):
+            calls.append(url)
+            self.assertEqual(method, "GET")
+            if len(calls) > 1:
+                self.fail("a later page must not be requested after the first match")
+            return rows
+
+        rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow", transport=transport)
+        self.assertEqual(rest.find_issue_by_title(title), first)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("state=all&per_page=100&page=1&sort=created&direction=asc", calls[0])
+
+    def test_rest_find_issue_by_title_preserves_page_order_and_missing_search(self):
+        title = project_sync.HEALTH_TITLE
+        pages = [[{"number": n, "title": "other"} for n in range(1, 101)],
+                 [{"number": 101, "title": title, "pull_request": {}},
+                  {"number": 102, "title": "  " + title + "  "},
+                  {"number": 103, "title": title}]]
+        calls = []
+
+        def transport(method, url, headers, payload):
+            calls.append(url)
+            return pages[len(calls) - 1]
+
+        rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow", transport=transport)
+        self.assertEqual(rest.find_issue_by_title(title)["number"], 102)
+        self.assertEqual(len(calls), 2)
+        calls.clear()
+        self.assertIsNone(rest.find_issue_by_title("absent"))
+        self.assertEqual(len(calls), 2)
+        calls.clear()
+        self.assertEqual([item["number"] for item in rest.list_issues()],
+                         list(range(1, 101)) + [102, 103])
+        self.assertEqual(len(calls), 2)
+
+    def test_rest_find_issue_by_title_does_not_hide_required_page_failure(self):
+        calls = []
+        def transport(method, url, headers, payload):
+            calls.append(url)
+            if len(calls) == 1:
+                return [{"number": n, "title": "other"} for n in range(1, 101)]
+            raise project_sync.APIError("required second page unavailable")
+        rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow", transport=transport)
+        with self.assertRaisesRegex(project_sync.APIError, "required second page unavailable"):
+            rest.find_issue_by_title(project_sync.HEALTH_TITLE)
+        self.assertEqual(len(calls), 2)
+
+    def test_rest_find_issue_by_title_full_pages_end_with_empty_page(self):
+        calls = []
+        def transport(method, url, headers, payload):
+            calls.append(url)
+            return ([{"number": n, "title": "other"} for n in range(1, 101)]
+                    if len(calls) == 1 else [])
+        rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow", transport=transport)
+        self.assertIsNone(rest.find_issue_by_title(project_sync.HEALTH_TITLE))
+        self.assertEqual(len(calls), 2)
+
     def test_discover_project_resolves_fields_items_and_options(self):
         class FakeGraphQL:
             def get_project_identity(self, owner, number):
