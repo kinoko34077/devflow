@@ -1374,6 +1374,63 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
         self.assertEqual(projection["machine_task_count"], 1)
         self.assertEqual(projection["unclassified_count"], 8)
 
+    def test_human_portfolio_reuses_own_listing_but_reads_current_control(self):
+        repo = devflow_mcp_core.DEVFLOW_REPOSITORY
+        own = {
+            **self._control("devflow", 16),
+            "repository_url": f"https://api.github.com/repos/{repo}",
+            "created_at": "2026-10-04T01:00:00Z",
+            "updated_at": "2026-10-04T02:00:00Z",
+        }
+        reader = FakeReader([own])
+        service = devflow_mcp_core.DevflowService(
+            reader, observed_at_factory=lambda: "2026-10-04T05:49:00Z"
+        )
+        portfolio = service.get_human_portfolio("devflow")
+        self.assertEqual(reader.calls, [(repo, "open"), (repo, 16)])
+        self.assertEqual(portfolio["observed_at"], "2026-10-04T05:49:00Z")
+        self.assertEqual(portfolio["repository_source"]["status"], "AVAILABLE")
+        self.assertEqual(portfolio["reconciliation_source"]["control_issue_number"], 16)
+
+        class ChangedControlReader(FakeReader):
+            def get_issue(inner_self, repository, issue_number):
+                value = super().get_issue(repository, issue_number)
+                return {**value, "title": "changed Control identity"}
+
+        changed = ChangedControlReader([own])
+        with self.assertRaisesRegex(devflow_mcp_core.DevflowMCPError, "identity/trust changed"):
+            devflow_mcp_core.DevflowService(changed).get_human_portfolio("devflow")
+        self.assertEqual(changed.calls, [(repo, "open"), (repo, 16)])
+
+        class FailedControlReader(FakeReader):
+            def list_issues(inner_self, repository, state="open"):
+                inner_self.calls.append((repository, state))
+                raise devflow_mcp_core.DevflowMCPError("Control unavailable")
+
+        failed = FailedControlReader([own])
+        with self.assertRaisesRegex(devflow_mcp_core.DevflowMCPError, "Control unavailable"):
+            devflow_mcp_core.DevflowService(failed).get_human_portfolio("devflow")
+        self.assertEqual(failed.calls, [(repo, "open")])
+
+    def test_human_portfolio_keeps_other_repository_unavailable_source(self):
+        repo = devflow_mcp_core.DEVFLOW_REPOSITORY
+        other = "kinoko34077/demo"
+
+        class UnavailableReader(FakeReader):
+            def list_issues(inner_self, repository, state="open"):
+                if repository == other:
+                    inner_self.calls.append((repository, state))
+                    raise devflow_mcp_core.DevflowMCPError("source unavailable")
+                return super().list_issues(repository, state)
+
+        reader = UnavailableReader([], issues_by_repository={
+            repo: [self._control("demo", 70)]
+        })
+        result = devflow_mcp_core.DevflowService(reader).get_human_portfolio(other)
+        self.assertEqual(reader.calls, [(repo, "open"), (other, "open"), (repo, 70)])
+        self.assertEqual(result["repository_source"]["status"], "UNAVAILABLE")
+        self.assertFalse(result["complete"])
+
     def test_role_discovery_keeps_duplicate_issue_identity_unresolved(self):
         repo = devflow_mcp_core.DEVFLOW_REPOSITORY
         own = {
