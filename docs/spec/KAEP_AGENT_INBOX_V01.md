@@ -210,3 +210,6 @@ python -m tools.kaep_b5_b6_parity_cli --shadow-report ./shadow.json --union-repo
 出力 `kaep.b5-b6-source-parity.v0.1` の `BOUNDED_SHARED_SOURCE_MATCH` はあくまで**入力された限定共有原典のroot集合一致**であり、同時スナップショット、Source universe完全性、最新HEAD、実際の未処理依頼、モデルによる受信、実行権限、fallback退役のいずれも証明しない。 `OBSERVED_DISAGREEMENT` は観測された非一致であり、異時点更新とDecoder不整合を識別しない。
 
 **実運用上の未達（2026-11-14再検証）:** 2026-10-20時点のB5 Shadowはlegacy [kinotch-repo-monitor #81](https://github.com/kinoko34077/kinotch-repo-monitor/issues/81)の末尾自由文による `INVALID_WRAPPER` で停止していた。これは歴史的観測であり、[PR #1026](https://github.com/kinoko34077/devflow/pull/1026)統合後のmain `40ecfc8664091dc859a479de40ee585489d0967e` で[全9コメントの実GitHub取得とcanonical Inbox Reader実行](https://github.com/kinoko34077/devflow/issues/531#issuecomment-6870244510)が **RC0**、問題の原典 #81@6244325853 が有効な `REQUEST` と判定されたため、**その特定のwrapper障害は解消済み**。ただしB5全原典の信頼できる集合・Consumer parity・HEAD・実Agent受信は未受入で、#531 rev17 HOLDを維持する。比較器は `BLOCKED`/`PARTIAL_UNKNOWN` な原典を見かけの一致として受け入れず、#503/manual Controlを退役させない。Cloudflare D1実接続は既存の保留条件、F10 #681の無人GPT起動は独立の受入条件とする。
+
+
+Native multi-repository check-in reuses the devflow open Control listing within a single CLI invocation. Other repository listings and direct Issue reads remain live. Failures are not cached and a new invocation reads a new snapshot. The snapshot is observational and grants no execution authority.
