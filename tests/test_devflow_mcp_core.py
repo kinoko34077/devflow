@@ -1656,6 +1656,39 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
         self.assertNotIn("records", result["repositories"][0])
 
 
+    def test_portfolio_reuses_devflow_discovery_listing_for_own_projection(self):
+        calls = []
+        controls = [self._control("devflow", 70), self._control("beta", 71)]
+        for control in controls:
+            control["created_at"] = "2026-10-04T01:00:00Z"
+            control["updated_at"] = "2026-10-04T02:00:00Z"
+
+        class CountingReader(FakeReader):
+            def list_issues(self, repository, state="open"):
+                calls.append((repository, state))
+                if repository == "kinoko34077/beta":
+                    raise devflow_mcp_core.DevflowMCPError("beta unavailable")
+                return super().list_issues(repository, state=state)
+
+        reader = CountingReader(
+            [], issues_by_repository={devflow_mcp_core.DEVFLOW_REPOSITORY: controls},
+        )
+        service = devflow_mcp_core.DevflowService(
+            reader, observed_at_factory=lambda: "2026-10-04T04:00:00Z",
+        )
+        result = service.get_portfolio_projection()
+        self.assertEqual(calls, [
+            (devflow_mcp_core.DEVFLOW_REPOSITORY, "open"),
+            ("kinoko34077/beta", "open"),
+        ])
+        self.assertEqual(result["repository_count"], 2)
+        self.assertEqual(result["source_unavailable_count"], 1)
+        self.assertEqual(result["inventory_coverage_status"], "SOURCE_UNAVAILABLE")
+        own = next(item for item in result["repositories"]
+                   if item["repository"] == devflow_mcp_core.DEVFLOW_REPOSITORY)
+        self.assertEqual(own["source_status"], "AVAILABLE")
+        self.assertEqual(own["open_issue_count"], 2)
+
     def test_portfolio_task_inventory_coverage_is_scoped_to_known_verified_sources(self):
         controls = [self._control("alpha", 70), self._control("beta", 71)]
         alpha_issue = {
