@@ -84,6 +84,24 @@ def prepare_target(
             f"failed to resolve canonical Repository Control: {exc}"
         ) from exc
 
+    return _prepare_resolved_target(
+        service, repository, control_issue_number, control,
+        generated_at=generated_at,
+    )
+
+
+def _prepare_resolved_target(
+    service: Any,
+    repository: str,
+    control_issue_number: int,
+    control: dict[str, Any],
+    *,
+    generated_at: str,
+) -> CacheWritePlan:
+    """Use this target's just-resolved canonical Control only for preparation.
+
+    The later effect-time canonical lookup in apply_plan is independent.
+    """
     canonical_number = control.get("issue_number")
     if canonical_number != control_issue_number:
         raise RepositoryProjectionCacheProducerError(
@@ -422,10 +440,11 @@ def run_fleet(
             control_number = _require_control_issue_number(
                 control.get("issue_number")
             )
-            plan = prepare_target(
+            plan = _prepare_resolved_target(
                 service,
                 repository,
                 control_number,
+                control,
                 generated_at=generated_at,
             )
             if apply:

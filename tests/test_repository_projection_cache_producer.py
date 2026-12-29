@@ -413,6 +413,7 @@ class FakeFleetService:
 
     def __init__(self):
         self.repositories = ["kinoko34077/demo", "kinoko34077/broken"]
+        self.control_reads = []
         self.reader = self
         self.issues = {
             7: {
@@ -437,6 +438,7 @@ class FakeFleetService:
         return list(self.repositories)
 
     def get_repository_control(self, repository):
+        self.control_reads.append(repository)
         return {
             "repository": repository,
             "issue_number": 7 if repository.endswith("/demo") else 8,
@@ -511,6 +513,9 @@ class ProjectionCacheFleetProducerTests(unittest.TestCase):
         self.assertIn("source read failure", result["results"][1]["error"])
         self.assertEqual([call[1] for call in writer.update_calls], [7])
         self.assertEqual(writer.bodies[8], service.issues[8]["body"])
+        # One preparation resolution per target; successful apply independently
+        # resolves the canonical Control at effect time.
+        self.assertEqual(service.control_reads, [REPOSITORY, REPOSITORY, "kinoko34077/broken"])
 
     def test_fleet_preview_performs_no_writes(self):
         service = FakeFleetService()
@@ -528,6 +533,22 @@ class ProjectionCacheFleetProducerTests(unittest.TestCase):
         self.assertEqual(result["failure_count"], 0)
         self.assertEqual(result["results"][0]["status"], "PREVIEW")
         self.assertEqual(writer.update_calls, [])
+        self.assertEqual(service.control_reads, [REPOSITORY])
+        targeted = producer.prepare_target(
+            service, REPOSITORY, CONTROL_NUMBER, generated_at=GENERATED_AT,
+        )
+        self.assertEqual(result["results"][0], {
+            "status": "PREVIEW",
+            "repository": targeted.repository,
+            "control_issue_number": targeted.control_issue_number,
+            "generation_id": targeted.generation_id,
+            "human_portfolio_generation_id": targeted.human_portfolio_generation_id,
+            "human_portfolio_complete": targeted.human_portfolio_complete,
+            "source_status": targeted.source_status,
+            "coverage_status": targeted.coverage_status,
+            "changed": targeted.changed,
+            "expected_body_sha256": targeted.expected_body_sha256,
+        })
 
 
 class ProjectionCacheScriptTests(unittest.TestCase):
