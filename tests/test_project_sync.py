@@ -641,9 +641,19 @@ class EventSyncCanonicalSelectionTests(unittest.TestCase):
             repository="kinoko34077/devflow", project_token="project-token",
             github_token="repo-token",
         )
+        calls = []
+
+        def discover(*args):
+            calls.append("discover")
+            return snapshot()
+
+        def ensure(*args):
+            calls.append("ensure")
+            return 0
+
         with (
-            mock.patch.object(project_sync, "ensure_audit_freshness_labels", return_value=0) as ensure_labels,
-            mock.patch.object(project_sync, "discover_project", side_effect=lambda *args: snapshot()),
+            mock.patch.object(project_sync, "ensure_audit_freshness_labels", side_effect=ensure) as ensure_labels,
+            mock.patch.object(project_sync, "discover_project", side_effect=discover),
             mock.patch.object(project_sync, "_validate_project_options"),
             mock.patch.object(project_sync, "upsert_health_issue"),
         ):
@@ -652,6 +662,7 @@ class EventSyncCanonicalSelectionTests(unittest.TestCase):
             )
             if project_sync._is_repository_control(event_issue):
                 ensure_labels.assert_called_once_with(rest)
+                self.assertEqual(calls[:2], ["discover", "ensure"])
             else:
                 ensure_labels.assert_not_called()
         return result, rest, gql
@@ -678,6 +689,51 @@ class EventSyncCanonicalSelectionTests(unittest.TestCase):
         with mock.patch.object(project_sync, "derive_audit_freshness", return_value=None):
             result, _, _ = self._run_event(issue, issue)
         self.assertEqual(result, 0)
+
+    def test_project_discovery_failure_does_not_prepare_repository_labels(self):
+        issue = self._trusted_issue("open", number=59)
+        issue["title"] = "[REPO] demo"
+        issue["body"] = "## Repository\n\n`kinoko34077/demo`"
+        cfg = project_sync.RuntimeConfig(
+            repository="kinoko34077/devflow", project_token="project-token",
+            github_token="repo-token",
+        )
+        previous = {
+            "42": {"mode": "event-sync", "run_url": "older-run", "message": "earlier failure"}
+        }
+        previous_body = "\n".join(project_sync._health_failure_lines(previous))
+        error = "GitHub GraphQL HTTP 401: Bad credentials"
+        for mode in ("event-sync", "reconcile", "verify"):
+            with self.subTest(mode=mode):
+                rest = mock.Mock()
+                rest.find_issue_by_title.return_value = {"body": previous_body}
+                rest.list_labels.return_value = [
+                    {"name": name} for name in project_sync.AUDIT_FRESHNESS_LABEL_SPECS
+                ]
+                transport = mock.Mock(side_effect=project_sync.APIError(error))
+                gql = project_sync.GitHubGraphQL("project-token", transport=transport)
+                with mock.patch.object(project_sync, "upsert_health_issue") as upsert:
+                    result = project_sync.run_sync(
+                        mode, cfg, rest=rest, gql=gql,
+                        event_issue=issue if mode == "event-sync" else None,
+                        run_url="current-run",
+                    )
+                self.assertEqual(result, 1)
+                transport.assert_called_once()
+                rest.list_labels.assert_not_called()
+                rest.create_label.assert_not_called()
+                rest.add_issue_labels.assert_not_called()
+                rest.remove_issue_label.assert_not_called()
+                upsert.assert_called_once()
+                report = upsert.call_args.args[1]
+                failures = project_sync.parse_health_failure_state(report)
+                self.assertIn("## Result\nFAIL", report)
+                self.assertIn("- Canonical issues checked: 0", report)
+                self.assertEqual(failures["42"], previous["42"])
+                key = "59" if mode == "event-sync" else "global"
+                self.assertEqual(failures[key], {
+                    "mode": mode, "run_url": "current-run", "message": error,
+                })
 
     def test_closed_untracked_event_does_not_add_project_item(self):
         issue = self._trusted_issue("closed")
