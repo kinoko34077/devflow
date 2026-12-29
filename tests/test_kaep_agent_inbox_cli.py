@@ -96,6 +96,52 @@ class AgentInboxCLITests(unittest.TestCase):
                         service, repositories=invalid, recipient="claude-code",
                         work_status=None, limit=20, offset=0, pending_only=False)
 
+    def test_repository_local_control_failure_does_not_erase_other_reads(self):
+        from tools.devflow_mcp_core import DevflowMCPError
+
+        class PartlyUnavailable(FakeService):
+            def get_agent_inbox(self, repository, recipient, **kwargs):
+                if repository == "kinoko34077/missing":
+                    self.calls.append((repository, recipient))
+                    raise DevflowMCPError("private response", reason_code="CONTROL_NOT_FOUND_OR_UNTRUSTED")
+                return super().get_agent_inbox(repository, recipient, **kwargs)
+
+        for order in (["before", "missing", "after"], ["missing", "before", "after"]):
+            with self.subTest(order=order):
+                repos = ["kinoko34077/" + name for name in order]
+                service = PartlyUnavailable({repo: view() for repo in repos})
+                result = cli.read_checkin(
+                    service, repositories=repos, recipient="claude-code",
+                    work_status=None, limit=20, offset=0, pending_only=True)
+                self.assertEqual(result["checked_repository_count"], 2)
+                self.assertEqual(len(service.calls), 3)
+                self.assertEqual(result["repository_errors"], [{
+                    "repository": "kinoko34077/missing",
+                    "reason_code": "DEVFLOW_READ_UNAVAILABLE",
+                }])
+                self.assertEqual(result["status"], "INCOMPLETE_OR_UNKNOWN")
+                self.assertTrue(result["has_unknown_work"])
+                self.assertFalse(result["can_authorize_execution"])
+                self.assertNotIn("private response", json.dumps(result))
+                self.assertEqual([i["issue_number"] for i in result["repositories"][1]["issues"]],
+                                 [537, 999])
+
+    def test_global_or_all_local_failures_remain_blocked(self):
+        from tools.devflow_mcp_core import DevflowMCPError
+
+        for reason in ("CONTROL_AMBIGUOUS", "GITHUB_HTTP_401", "GITHUB_HTTP_429",
+                       "GITHUB_HTTP_403_RATE_LIMIT", "DEVFLOW_READ_UNAVAILABLE"):
+            class BrokenService:
+                def get_agent_inbox(self, *_args, **_kwargs):
+                    raise DevflowMCPError("private response", reason_code=reason)
+            with self.subTest(reason=reason):
+                with patch("tools.kaep_agent_inbox_cli.default_service", return_value=BrokenService()):
+                    with patch("builtins.print") as out:
+                        self.assertEqual(cli.main([]), 2)
+                self.assertEqual(json.loads(out.call_args.args[0]), {
+                    "status": "BLOCKED", "reason_code": "DEVFLOW_READ_UNAVAILABLE",
+                })
+
     def test_cli_safe_json_and_no_background_work(self):
         service = FakeService({"kinoko34077/devflow":view(unknown=True)})
         with patch("tools.kaep_agent_inbox_cli.default_service",return_value=service):
