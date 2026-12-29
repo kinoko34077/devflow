@@ -1,6 +1,8 @@
 import io
 import json
+import urllib.error
 import urllib.request
+import urllib.response
 import tempfile
 import unittest
 from pathlib import Path
@@ -263,6 +265,124 @@ class ClientAndSyncTests(unittest.TestCase):
         rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow", transport=transport)
         self.assertIsNone(rest.find_issue_by_title(project_sync.HEALTH_TITLE))
         self.assertEqual(len(calls), 2)
+
+    @staticmethod
+    def _rest_page(value, etag=None):
+        headers = {} if etag is None else {"ETag": etag}
+        return urllib.response.addinfourl(
+            io.BytesIO(json.dumps(value).encode()), headers,
+            "https://api.github.com/fixture", 200,
+        )
+
+    @staticmethod
+    def _rest_status(status, etag=None):
+        headers = {} if etag is None else {"ETag": etag}
+        return urllib.error.HTTPError(
+            "https://api.github.com/fixture", status, "fixture", headers,
+            io.BytesIO(b""),
+        )
+
+    def test_health_title_lookup_revalidates_first_page_and_reselects_on_change(self):
+        title = project_sync.HEALTH_TITLE
+        original = [{"number": 1, "title": title, "pull_request": {}},
+                    {"number": 41, "title": title}, {"number": 42, "title": title}]
+        changed = [{"number": 2, "title": title}, *original]
+        etag = 'W/"old"'
+        rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow")
+        with mock.patch.object(project_sync, "open_no_redirect", side_effect=[
+            self._rest_page(original, etag), self._rest_status(304, etag),
+            self._rest_page(changed, '"new"'),
+        ]) as send:
+            first = rest.find_issue_by_title(title)
+            self.assertEqual(first["number"], 41)
+            first["number"] = 999  # Caller cannot mutate cached representation.
+            self.assertEqual(rest.find_issue_by_title(title)["number"], 41)
+            self.assertEqual(rest.find_issue_by_title(title)["number"], 2)
+        requests = [call.args[0] for call in send.call_args_list]
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(len({req.full_url for req in requests}), 1)
+        self.assertEqual([req.get_header("If-none-match") for req in requests],
+                         [None, etag, etag])
+        self.assertTrue(all(req.get_header("Cache-control") == "no-cache" for req in requests))
+
+    def test_health_revalidation_keeps_later_pages_and_other_reads_fresh(self):
+        title = project_sync.HEALTH_TITLE
+        full = [{"number": n, "title": "other"} for n in range(1, 101)]
+        rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow")
+        with mock.patch.object(project_sync, "open_no_redirect", side_effect=[
+            self._rest_page(full, '"page1"'), self._rest_page([{"number": 101, "title": title}]),
+            self._rest_status(304, '"page1"'), self._rest_status(401),
+            self._rest_page([], '"ordinary"'),
+            self._rest_page([], '"ordinary"'),
+        ]) as send:
+            self.assertEqual(rest.find_issue_by_title(title)["number"], 101)
+            with self.assertRaisesRegex(project_sync.APIError, "HTTP 401"):
+                rest.find_issue_by_title(title)
+            self.assertIsNone(rest.find_issue_by_title("other title"))
+            self.assertEqual(rest.list_issues(), [])
+        requests = [call.args[0] for call in send.call_args_list]
+        self.assertEqual([req.get_header("If-none-match") for req in requests],
+                         [None, None, '"page1"', None, None, None])
+        self.assertIn("page=2", requests[1].full_url)
+        self.assertIn("page=2", requests[3].full_url)
+
+    def test_health_revalidation_rejects_unexpected_or_inconsistent_304(self):
+        title = project_sync.HEALTH_TITLE
+        rows = [{"number": 41, "title": title}]
+        rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow")
+        with mock.patch.object(project_sync, "open_no_redirect", side_effect=[
+            self._rest_page(rows), self._rest_status(304),
+            self._rest_page(rows, '"valid"'), self._rest_status(304, '"different"'),
+            self._rest_page(rows, 'malformed'), self._rest_page(rows, '"last"'),
+            self._rest_status(401), self._rest_page(rows, '"retained"'),
+        ]) as send:
+            self.assertEqual(rest.find_issue_by_title(title)["number"], 41)
+            with self.assertRaisesRegex(project_sync.APIError, "HTTP 304"):
+                rest.find_issue_by_title(title)
+            self.assertEqual(rest.find_issue_by_title(title)["number"], 41)
+            with self.assertRaisesRegex(project_sync.APIError, "inconsistent ETag"):
+                rest.find_issue_by_title(title)
+            self.assertEqual(rest.find_issue_by_title(title)["number"], 41)
+            self.assertEqual(rest.find_issue_by_title(title)["number"], 41)
+            with self.assertRaisesRegex(project_sync.APIError, "HTTP 401"):
+                rest.find_issue_by_title(title)
+            self.assertEqual(rest.find_issue_by_title(title)["number"], 41)
+            self.assertEqual([call.args[0].get_header("If-none-match")
+                              for call in send.call_args_list],
+                             [None, None, None, '"valid"', None, None, '"last"', None])
+
+        # The new client's authentication/representation cannot reuse the first.
+        other = project_sync.GitHubREST("different-token", "kinoko34077/devflow")
+        with mock.patch.object(project_sync, "open_no_redirect", side_effect=self._rest_status(304)) as send:
+            with self.assertRaisesRegex(project_sync.APIError, "HTTP 304"):
+                other.find_issue_by_title(title)
+            self.assertIsNone(send.call_args.args[0].get_header("If-none-match"))
+
+    def test_health_revalidation_retains_direct_revision_and_postwrite_checks(self):
+        title = project_sync.HEALTH_TITLE
+        old = {"number": 41, "title": title, "state": "closed",
+               "body": "old", "updated_at": "2026-12-29T06:00:00Z"}
+        desired = {**old, "body": "new", "updated_at": "2026-12-29T06:01:00Z"}
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                rest = project_sync.GitHubREST("repo-token", "kinoko34077/devflow")
+                responses = [self._rest_page([old], '"page"'), self._rest_status(304, '"page"'),
+                             self._rest_page(desired if changed else old)]
+                if not changed:
+                    responses += [self._rest_page(desired), self._rest_page(desired)]
+                with mock.patch.object(project_sync, "open_no_redirect", side_effect=responses) as send:
+                    rest.find_issue_by_title(title)
+                    if changed:
+                        with self.assertRaisesRegex(project_sync.APIError, "changed after discovery"):
+                            project_sync.upsert_health_issue(rest, "new")
+                    else:
+                        self.assertEqual(project_sync.upsert_health_issue(rest, "new"), desired)
+                requests = [call.args[0] for call in send.call_args_list]
+                self.assertEqual([req.get_method() for req in requests],
+                                 ["GET", "GET", "GET"] if changed else ["GET", "GET", "GET", "PATCH", "GET"])
+                self.assertTrue(requests[2].full_url.endswith("/issues/41"))
+                self.assertEqual([req.get_header("If-none-match") for req in requests],
+                                 [None, '"page"', None] + ([] if changed else [None, None]))
 
     def test_discover_project_resolves_fields_items_and_options(self):
         class FakeGraphQL:
