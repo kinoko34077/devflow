@@ -130,6 +130,33 @@ the absence of historical/unclassified KAEP work.
 
 This list follows the **currently exported** functions in `tools/devflow_mcp.py`. All remain read-only. `get_agent_workspace` reuses `get_repository_work_view`, the bounded `get_agent_inbox` reader and one coordinator snapshot read. Opt in to `include_recent_kaep=True` for B6 latest-comment original-source candidates and `include_published_supply=True` for the validated Control publication snapshot. Both default to `False` and the extra reads are conditional. `known_tasks`, recipient messages, published candidates and coordinator Claims are distinct observations; none grants assignment, Claim/Lease, permission to execute, historical source completeness or successful agent delivery. The default Workspace reader projects only requested-repository coordinator Claims, across all workers because no mapping connects the `recipient` parameter to coordinator `worker_id`: unexpired `CLAIMED`/`RUNNING` claims appear in `ongoing`; `WAITING` or expired-lease claims appear in a partial `waiting_recovery` section. Recovery eligibility remains `NOT_EVALUATED`. `offers` remains `NOT_INTEGRATED`: the Controller's current Offer is held in per-run runner context, while Issue #3 stores Claims only. Published candidates are not current Offers. Missing or invalid coordinator evidence affects only the dependent sections and returns `UNKNOWN/entries=null`. Existing focused readers and manual Control/#503 fallback remain supported. Native check-in CLI usage is documented in [Agent Inbox](../spec/KAEP_AGENT_INBOX_V01.md).
 
+### Explicit management-side native owner Work View (public devflow only)
+
+On the existing owner's local management computer, when the strict MCP/CLI
+environment has no configured token but the existing authenticated GitHub CLI
+is available, use:
+
+```sh
+python -m tools.devflow_read_cli native-owner-work-view --repository kinoko34077/devflow
+```
+
+This separate opt-in observation reuses the exact existing Work View core and
+fixed owner-account check, reading only immutable public devflow repository ID
+1385584542, its open Issue/PR listing, and canonical Control #16. Fixed local
+GETs validate numeric owner/repository identity, public visibility, native page
+completion/count and row identity; failures are HOLD rather than an empty work
+inventory. It does not follow pagination URLs supplied by the response, change
+credentials, obtain a token, send it to workers or authorize execution.
+
+The output is deliberately wrapped as `MANAGEMENT_ONLY_NATIVE_OWNER_WORK_VIEW`.
+It is not the strict `GitHubReader` transport: official gh may follow HTTP
+redirects, and this observation does not attest a no-redirect chain. It is not
+an atomic inventory snapshot, worker identity, task authority, registered MCP
+connection or a replacement for manual Active Work. Existing MCP/default CLI
+token lookup, no-redirect and identity guarantees are unchanged. Keep this
+output management-side; share only separately authorized public evidence
+through the existing source-sharing paths.
+
 The Devflow MCP reader exposes only GET operations. The Workspace coordinator adapter invokes the packaged `get_state_result` read path only; no MCP/CLI operation calls `GitHubStateStore.save_body` or exposes coordinator mutation, Claim, Provider, credential, release or deployment capability.
 
 ## Codex Cloud fallback when MCP tools are not registered
