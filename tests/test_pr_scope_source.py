@@ -238,6 +238,27 @@ class ScopeSourceTests(unittest.TestCase):
         data[f"{API}{OWNER}/issues/{ISSUE}"]["comments"]+=1
         self.assertEqual(self.run_fixture(pr,data)["status"],"NEEDS_EVIDENCE")
 
+    def test_selected_original_reuses_comment_read_but_rebinds_current_mailbox(self):
+        pr, _, data = self.fixture()
+        locator = f"{API}{OWNER}/issues/comments/7"
+        selected = copy.deepcopy(data[locator])
+        calls = []
+
+        def getter(url):
+            calls.append(url)
+            return copy.deepcopy(data[url])
+
+        output = self.run_fixture(pr, data, get_json=getter, selected_comment=selected)
+        self.assertEqual(output["status"], "OBSERVED")
+        self.assertNotIn(locator, calls)
+        self.assertIn(f"{API}{OWNER}/issues/{ISSUE}/comments?per_page=100&page=1", calls)
+
+        # Reusing the earlier exact original never authorizes a changed mailbox.
+        data[locator]["body"] += " changed"
+        output = self.run_fixture(pr, data, get_json=getter, selected_comment=selected)
+        self.assertEqual(output["status"], "NEEDS_EVIDENCE")
+        self.assertEqual(output["reason"], "SCOPE_DECISION_CHANGED_DURING_READ")
+
     def test_final_owner_body_reobservation(self):
         pr,source,data=self.fixture()
         issue_url=f"{API}{OWNER}/issues/{ISSUE}"

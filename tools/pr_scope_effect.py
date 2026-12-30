@@ -302,7 +302,7 @@ class Transport:
         return True
 
 
-def fresh_candidate(number, head, base, comment, *, readers):
+def fresh_candidate(number, head, base, comment, *, readers, selected_comment=None):
     get_json, get_graphql = readers
     tree = candidate_tree(get_json, number, head, base)
     packet, _, _ = _github_review_packet_with_reader(REPO, number, readers=readers)
@@ -315,7 +315,8 @@ def fresh_candidate(number, head, base, comment, *, readers):
     obs = collect_scope_candidate(repository=REPO, pr_number=number, comment_id=comment,
                                   pr=pr, readiness=ready, formal_required=formal,
                                   different_required=different, get_json=get_json, get_graphql=get_graphql,
-                                  native_reviews=reviews, now=datetime.now(timezone.utc))
+                                  native_reviews=reviews, now=datetime.now(timezone.utc),
+                                  selected_comment=selected_comment)
     decision = obs.get('decision') or {}
     require(obs.get('status') == 'OBSERVED' and obs.get('read_only') is True
             and obs.get('can_authorize_execution') is False and obs.get('canonical_pr_ref') == f'{REPO}#{number}'
@@ -340,14 +341,15 @@ def observe_marker(locator, digest, *, readers, root):
     """Existing manager intake observation only; no writer or scheduler here."""
     get_json, get_graphql = readers
     manager_context(get_json, root, digest)
-    number, comment, head = locate_manager_scope_marker(locator, get_json)
+    number, comment, head, selected_comment = locate_manager_scope_marker(locator, get_json)
     prior = get_json(f'{API}/pulls/{number}')
     base = (prior.get('base') or {}).get('sha')
     require(isinstance(base, str) and SHA.fullmatch(base), 'PR_BASE_STALE')
     verify_native_pr(prior, number, head, base)
     require(prior.get('merged') is False and prior.get('state') == 'open', 'PR_SCOPE_ALREADY_TERMINAL')
     require(not os.path.lexists(intent_path(number, head)), 'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY')
-    tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers)
+    tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers,
+                                          selected_comment=selected_comment)
     require(obs.get("scope_source") == locator, "MANAGER_SCOPE_SOURCE_LOCATOR_CHANGED")
     native_no_closures(get_graphql, number, head)
     verify_effect_branch(get_json, base)

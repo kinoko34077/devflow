@@ -65,17 +65,19 @@ class EffectTests(unittest.TestCase):
     def observe(self, locator=LOCATOR):
         with patch.object(effect,'current_release'), patch.object(effect,'candidate_tree',return_value=TREE), \
              patch.object(effect,'_github_review_packet_with_reader',return_value=((self.pr,[],[],set()),self.get,self.graph)), \
-             patch.object(effect,'evaluate'), patch.object(effect,'collect_scope_candidate',return_value=self.observation), \
+             patch.object(effect,'evaluate'), patch.object(effect,'collect_scope_candidate',return_value=self.observation) as collector, \
              patch.object(effect,'execute_merge') as writer, patch.object(effect,'reserve_intent') as reserve:
             try:
                 return effect.observe_marker(locator,DIGEST,readers=(self.get,lambda *_:self.graph),root=Path('.'))
             finally:
+                self.observed_collector=collector
                 writer.assert_not_called(); reserve.assert_not_called()
                 self.sender.assert_not_called()
 
     def test_marker_intake_genuine_original_to_read_only_effect_inputs(self):
-        self.marker_source()
+        source=self.marker_source()
         result=self.observe()
+        self.assertIs(self.observed_collector.call_args.kwargs.get('selected_comment'),source)
         self.assertEqual(result['status'],'OBSERVED_MANAGER_INPUT')
         self.assertEqual(result['manager_inputs'],{'pr_number':N,'expected_head':HEAD,'expected_base':BASE,
                                                  'scope_acceptance_comment':COMMENT,'current_policy_body_sha256':DIGEST})
