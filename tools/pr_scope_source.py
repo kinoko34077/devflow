@@ -1,0 +1,409 @@
+"""Bounded authenticated read-only source observation for the existing PR reconciler."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime, timezone
+import hashlib
+import re
+import subprocess
+from typing import Any, Callable
+from urllib.parse import quote
+
+from devflow_mapped_read.github_pages import iter_list_pages
+
+from tools import github_issue_trust
+from tools.control_semantic_postmerge_event import validate_pr_owner_metadata_event
+from tools.devflow_mcp_core import DevflowMCPError, verify_observed_issue_identity
+from tools.development_reconciler import evaluate_pr
+from tools.marker_json import parse_json_object_block
+
+_API = "https://api.github.com/repos/"
+_WEB = "https://github.com/"
+_REPO = re.compile(r"kinoko34077/[A-Za-z0-9_.-]+\Z")
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_BODY_SHA = re.compile(r"[0-9a-f]{64}\Z")
+_PR_REF = re.compile(r"kinoko34077/[A-Za-z0-9_.-]+#[1-9][0-9]*\Z")
+_SOURCE_FIELDS = {
+    "task_ref", "issue_body_sha256", "acceptance_scope", "status",
+    "evidence_refs", "excluded_scopes", "pr_ref", "pr_head_sha",
+    "reconciliation_facts", "evidence_ref_sha256",
+}
+_GATE_FIELDS = {"task_kind", "acceptance_satisfied", "owning_blocker",
+                "human_gate", "external_wait", "revertible"}
+
+
+class ScopeSourceError(ValueError):
+    pass
+
+
+def _require(condition: bool, reason: str) -> None:
+    if not condition:
+        raise ScopeSourceError(reason)
+
+
+def _comment_identity(comment: dict, repo: str, owner: int, number: int) -> None:
+    _require(isinstance(comment, dict) and type(comment.get("id")) is int
+             and comment["id"] == number
+             and comment.get("issue_url") == f"{_API}{repo}/issues/{owner}"
+             and comment.get("html_url") == f"{_WEB}{repo}/issues/{owner}#issuecomment-{number}",
+             "SCOPE_COMMENT_IDENTITY_UNVERIFIED")
+
+
+def _comment(get_json, repo: str, owner: int, number: int) -> dict:
+    comment = get_json(f"{_API}{repo}/issues/comments/{number}")
+    _comment_identity(comment, repo, owner, number)
+    _require(github_issue_trust.is_trusted_issue_author(comment), "SCOPE_COMMENT_ACTOR_UNVERIFIED")
+    return comment
+
+
+def _time(value: Any) -> datetime:
+    _require(isinstance(value, str), "COMMENT_TIME_UNVERIFIED")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    _require(parsed.tzinfo is not None, "COMMENT_TIME_UNVERIFIED")
+    return parsed
+
+
+def _typed_source(comment: dict) -> dict | None:
+    return parse_json_object_block("\n" + str(comment.get("body") or "") + "\n",
+                                   "\n```json\n", "\n```\n", label="PR scope decision")
+
+
+def _valid_gates(gates: Any) -> bool:
+    return (isinstance(gates, dict) and set(gates) == _GATE_FIELDS
+            and gates["task_kind"] in ("FINITE", "TRACKER", "REPOSITORY_CONTROL")
+            and gates["acceptance_satisfied"] is False
+            and all(type(gates[key]) is bool for key in _GATE_FIELDS - {"task_kind"}))
+
+
+def _complete_mailbox(get_json, repo: str, owner: int, count: int) -> dict[int, dict]:
+    """Use the native Owner count and complete bounded page progression."""
+    _require(type(count) is int and count > 0, "OWNER_MAILBOX_COUNT_UNVERIFIED")
+    rows = {}
+    pages = iter_list_pages(
+        lambda page: (get_json(f"{_API}{repo}/issues/{owner}/comments?per_page=100&page={page}"), None),
+        per_page=100, max_pages=count // 100 + 1)
+    exhausted = False
+    for page in pages:
+        for row in page.rows:
+            _require(isinstance(row, dict) and type(row.get("id")) is int
+                     and row["id"] > 0 and row["id"] not in rows, "OWNER_MAILBOX_IDENTITY_DRIFT")
+            _comment_identity(row, repo, owner, row["id"])
+            rows[row["id"]] = row
+        exhausted = not page.has_next
+    _require(exhausted and len(rows) == count, "OWNER_MAILBOX_INCOMPLETE")
+    return rows
+
+
+def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str,
+                       digest: str, refs: dict[int, tuple[str, str]], now: datetime) -> None:
+    selected_id = decision["id"]
+    current = rows.get(selected_id)
+    _require(isinstance(current, dict) and github_issue_trust.is_trusted_issue_author(current)
+             and all(current.get(key) == decision.get(key) for key in ("body", "created_at", "updated_at")),
+             "SCOPE_DECISION_CHANGED_DURING_READ")
+    selected_at = _time(decision["created_at"])
+    for number, (url, expected_hash) in refs.items():
+        ref = rows.get(number)
+        _require(isinstance(ref, dict) and github_issue_trust.is_trusted_issue_author(ref)
+                 and ref.get("html_url") == url and isinstance(ref.get("body"), str)
+                 and hashlib.sha256(ref["body"].encode()).hexdigest() == expected_hash
+                 and (_time(ref.get("created_at")), number) < (selected_at, selected_id)
+                 and _time(ref.get("created_at")) <= _time(ref.get("updated_at")) <= selected_at,
+                 "SCOPE_EVIDENCE_REF_REVISION_UNVERIFIED")
+    for number, row in rows.items():
+        if number == selected_id or number in refs or not github_issue_trust.is_trusted_issue_author(row):
+            continue
+        created, updated = _time(row.get("created_at")), _time(row.get("updated_at"))
+        _require(created <= updated <= now, "OWNER_COMMENT_TIME_UNVERIFIED")
+        newer = ((created, number) > (selected_at, selected_id)
+                 or updated > selected_at or (updated == selected_at and updated > created))
+        if not newer:
+            continue
+        # A later explicit, separate PR decision with no broader blocker can
+        # be ignored. Unknown prose, edits and same-PR decisions cannot.
+        other = _typed_source(row)
+        _require(isinstance(other, dict) and set(other) == _SOURCE_FIELDS
+                 and created == updated and other["task_ref"] == task_ref
+                 and other["issue_body_sha256"] == digest
+                 and isinstance(other["pr_ref"], str) and _PR_REF.fullmatch(other["pr_ref"]) is not None
+                 and isinstance(other["pr_head_sha"], str) and _SHA.fullmatch(other["pr_head_sha"]) is not None
+                 and isinstance(other["status"], str) and other["status"] in ("SATISFIED", "UNSATISFIED", "UNKNOWN")
+                 and isinstance(other["acceptance_scope"], str) and bool(other["acceptance_scope"].strip())
+                 and isinstance(other["evidence_refs"], list) and all(isinstance(ref, str) for ref in other["evidence_refs"])
+                 and isinstance(other["evidence_ref_sha256"], dict)
+                 and set(other["evidence_ref_sha256"]) == set(other["evidence_refs"])
+                 and all(isinstance(value, str) and _BODY_SHA.fullmatch(value) is not None
+                         for value in other["evidence_ref_sha256"].values())
+                 and isinstance(other["excluded_scopes"], list)
+                 and all(isinstance(value, str) and value.strip() for value in other["excluded_scopes"])
+                 and _valid_gates(other["reconciliation_facts"]),
+                 "NEWER_OWNER_DECISION_UNKNOWN")
+        _require(other["pr_ref"] != pr_ref, "NEWER_SCOPE_DECISION_EXISTS")
+        other_gates = other["reconciliation_facts"]
+        _require(not any(other_gates[key] for key in ("owning_blocker", "human_gate", "external_wait")),
+                 "NEWER_OWNER_BLOCKER_OBSERVED")
+
+
+def _pr_identity(pr: dict, repository: str, number: int) -> tuple:
+    base, head = pr.get("base") or {}, pr.get("head") or {}
+    base_repo = base.get("repo") or {}
+    _require(type(pr.get("number")) is int and pr["number"] == number
+             and pr.get("html_url") == f"{_WEB}{repository}/pull/{number}"
+             and base_repo.get("full_name") == repository
+             and isinstance(base.get("ref"), str) and base.get("ref") == base_repo.get("default_branch")
+             and isinstance(base.get("sha"), str) and _SHA.fullmatch(base["sha"]) is not None
+             and isinstance(head.get("sha"), str) and _SHA.fullmatch(head["sha"]) is not None
+             and pr.get("state") == "open" and pr.get("draft") is False
+             and pr.get("mergeable") is True and isinstance(pr.get("body"), str),
+             "PR_CURRENT_IDENTITY_OR_STATE_UNVERIFIED")
+    return head["sha"], base["sha"], base["ref"], pr["body"]
+
+
+def _required_checks(get_json, repository: str, branch: str, head: str) -> tuple[str, list[str]]:
+    branch_url = f"{_API}{repository}/branches/{quote(branch, safe='')}"
+    protection = get_json(branch_url + "/protection")
+    required = (protection.get("required_status_checks") or {})
+    contexts, checks = required.get("contexts"), required.get("checks")
+    _require(isinstance(contexts, list) and contexts
+             and all(isinstance(x, str) and x for x in contexts)
+             and len(set(contexts)) == len(contexts) and isinstance(checks, list),
+             "REQUIRED_CHECKS_UNVERIFIED")
+    mapping = {}
+    for check in checks:
+        _require(isinstance(check, dict) and isinstance(check.get("context"), str)
+                 and check["context"] not in mapping and type(check.get("app_id")) is int
+                 and check["app_id"] > 0, "REQUIRED_CHECK_APP_UNVERIFIED")
+        mapping[check["context"]] = check["app_id"]
+    _require(set(mapping) == set(contexts), "REQUIRED_CHECKS_UNVERIFIED")
+    runs, total = [], None
+    for page in range(1, 21):
+        response = get_json(f"{_API}{repository}/commits/{head}/check-runs?filter=latest&per_page=100&page={page}")
+        batch, count = response.get("check_runs"), response.get("total_count")
+        _require(isinstance(batch, list) and all(isinstance(x, dict) for x in batch)
+                 and type(count) is int and count >= 0
+                 and (total is None or total == count), "CHECK_RUN_SOURCE_INCOMPLETE")
+        total = count
+        runs.extend(batch)
+        if len(runs) >= count:
+            break
+        _require(len(batch) == 100, "CHECK_RUN_SOURCE_INCOMPLETE")
+    _require(len(runs) == total and all(type(run.get("id")) is int and run["id"] > 0 for run in runs)
+             and len({run["id"] for run in runs}) == len(runs), "CHECK_RUN_SOURCE_INCOMPLETE")
+    statuses = []
+    for name, app_id in mapping.items():
+        matching = [run for run in runs if run.get("name") == name
+                    and (run.get("app") or {}).get("id") == app_id
+                    and run.get("head_sha") == head]
+        if len(matching) != 1:
+            statuses.append("MISSING")
+        elif matching[0].get("status") in ("queued", "in_progress", "waiting", "requested", "pending"):
+            statuses.append("PENDING")
+        elif matching[0].get("status") != "completed":
+            statuses.append("MISSING")
+        elif matching[0].get("conclusion") != "success":
+            statuses.append("FAIL")
+        else:
+            statuses.append("PASS")
+    status = next((value for value in ("MISSING", "FAIL", "PENDING")
+                   if value in statuses), "PASS")
+    return status, sorted(mapping)
+
+
+_REVIEW_THREADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequest(number: $number) {
+      number url headRefOid reviewDecision
+      reviewThreads(first: 100, after: $cursor) {
+        nodes { id isResolved }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def _native_review_blockers(native_reviews: list[dict], get_graphql, repository: str,
+                            pr_number: int, head: str) -> tuple[bool, bool]:
+    """Distinguish outstanding native review state from formal readiness."""
+    _require(isinstance(native_reviews, list), "NATIVE_REVIEWS_UNVERIFIED")
+    latest: dict[int, tuple[tuple[datetime, int], str]] = {}
+    for review in native_reviews:
+        _require(isinstance(review, dict) and review.get("state") in
+                 ("COMMENTED", "PENDING", "DISMISSED", "APPROVED", "CHANGES_REQUESTED"),
+                 "NATIVE_REVIEW_STATE_UNVERIFIED")
+        state = review["state"]
+        if state not in ("APPROVED", "CHANGES_REQUESTED"):
+            # A comment by another reviewer cannot clear a request. A
+            # dismissed review is itself no longer a decisive submission.
+            continue
+        actor = (review.get("user") or {}).get("id")
+        review_id = review.get("id")
+        _require(type(actor) is int and actor > 0 and type(review_id) is int and review_id > 0,
+                 "NATIVE_REVIEW_ACTOR_UNVERIFIED")
+        order = (_time(review.get("submitted_at")), review_id)
+        previous = latest.get(actor)
+        if previous is None or order > previous[0]:
+            latest[actor] = (order, state)
+    requests = any(state == "CHANGES_REQUESTED" for _, state in latest.values())
+    owner, name = repository.split("/", 1)
+    cursor, seen_cursors, seen_threads = None, set(), set()
+    decisions, unresolved = set(), False
+    for _ in range(20):
+        result = get_graphql(_REVIEW_THREADS_QUERY,
+                             {"owner": owner, "name": name, "number": pr_number, "cursor": cursor})
+        _require(isinstance(result, dict) and not result.get("errors"), "REVIEW_THREADS_UNAVAILABLE")
+        source = (result.get("data") or {}).get("repository") or {}
+        pull = source.get("pullRequest") or {}
+        _require(source.get("nameWithOwner") == repository and type(pull.get("number")) is int
+                 and pull["number"] == pr_number and pull.get("url") == f"{_WEB}{repository}/pull/{pr_number}"
+                 and pull.get("headRefOid") == head and "reviewDecision" in pull
+                 and pull["reviewDecision"] in (None, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"),
+                 "REVIEW_THREADS_IDENTITY_UNVERIFIED")
+        decisions.add(pull["reviewDecision"])
+        _require(len(decisions) == 1, "NATIVE_REVIEW_DECISION_CHANGED")
+        threads = pull.get("reviewThreads") or {}
+        page = threads.get("pageInfo") or {}
+        nodes = threads.get("nodes")
+        _require(isinstance(nodes, list) and type(page.get("hasNextPage")) is bool,
+                 "REVIEW_THREADS_INCOMPLETE")
+        for node in nodes:
+            _require(isinstance(node, dict) and isinstance(node.get("id"), str) and node["id"]
+                     and node["id"] not in seen_threads and type(node.get("isResolved")) is bool,
+                     "REVIEW_THREAD_STATE_UNVERIFIED")
+            seen_threads.add(node["id"])
+            unresolved |= not node["isResolved"]
+        if not page["hasNextPage"]:
+            return requests or "CHANGES_REQUESTED" in decisions, unresolved
+        cursor = page.get("endCursor")
+        _require(isinstance(cursor, str) and cursor and cursor not in seen_cursors,
+                 "REVIEW_THREADS_INCOMPLETE")
+        seen_cursors.add(cursor)
+    raise ScopeSourceError("REVIEW_THREADS_INCOMPLETE")
+
+
+def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
+                            pr: dict[str, Any], readiness: Any, formal_required: bool,
+                            different_required: bool, get_json: Callable[[str], Any],
+                            native_reviews: list[dict], get_graphql: Callable[[str, dict[str, Any]], Any],
+                            now: datetime, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
+    """Observe explicit scoped decision and native evidence, never execute a transition.
+
+    Trust is limited to the canonical Owner account's declared scoped facts;
+    this is not cryptographic human approval or semantic acceptance inference.
+    """
+    clock = clock or (lambda: datetime.now(timezone.utc))
+    output = {"status": "NEEDS_EVIDENCE", "can_authorize_execution": False,
+              "read_only": True, "canonical_pr_ref": None}
+    try:
+        _require(isinstance(repository, str) and _REPO.fullmatch(repository) is not None
+                 and type(pr_number) is int and pr_number > 0
+                 and type(comment_id) is int and comment_id > 0
+                 and isinstance(now, datetime) and now.tzinfo is not None,
+                 "SCOPE_REQUEST_INVALID")
+        output["canonical_pr_ref"] = f"{repository}#{pr_number}"
+        head, base, branch, body = _pr_identity(pr, repository, pr_number)
+        metadata = validate_pr_owner_metadata_event(
+            {"repository": {"full_name": repository, "default_branch": branch},
+             "pull_request": pr}, repository, include_subject=True)
+        _require(metadata.get("status") == "VALID" and metadata.get("reason") == "OWNER_DECLARATION_PRESENT",
+                 "NON_CLOSING_OWNER_RELATION_UNVERIFIED")
+        task_ref = metadata["subject"]
+        owner_repo, owner_number = task_ref.rsplit("#", 1)
+        owner_number = int(owner_number)
+        _require(_REPO.fullmatch(owner_repo) is not None, "OWNER_REPOSITORY_UNVERIFIED")
+        _require(formal_required is True and type(different_required) is bool
+                 and readiness.ready is True and type(readiness.matched_review_id) is int,
+                 "FORMAL_REVIEW_NOT_ESTABLISHED")
+        request_changes, unresolved_threads = _native_review_blockers(
+            native_reviews, get_graphql, repository, pr_number, head)
+        output["native_review_blockers"] = {"request_changes": request_changes,
+                                             "unresolved_threads": unresolved_threads}
+        # Native readiness alone is not proof of blocker resolution. With no
+        # explicit classification of unresolved threads, fail closed rather
+        # than invent a non-blocking finding.
+        _require(not unresolved_threads, "UNRESOLVED_REVIEW_THREADS_NEED_ASSESSMENT")
+        thread_observed_at = clock()
+        decision_comment = _comment(get_json, owner_repo, owner_number, comment_id)
+        created = decision_comment.get("created_at")
+        _require(isinstance(created, str) and created == decision_comment.get("updated_at")
+                 and _time(created) <= now,
+                 "SCOPE_DECISION_EDIT_HISTORY_UNVERIFIED")
+        source = _typed_source(decision_comment)
+        _require(isinstance(source, dict) and set(source) == _SOURCE_FIELDS,
+                 "SCOPE_TYPED_DECISION_MISSING_OR_INVALID")
+        _require(source["task_ref"] == task_ref and source["pr_ref"] == output["canonical_pr_ref"]
+                 and source["pr_head_sha"] == head, "SCOPE_DECISION_IDENTITY_MISMATCH")
+        gates = source.pop("reconciliation_facts")
+        _require(_valid_gates(gates), "PARTIAL_SCOPE_GATE_FACTS_UNVERIFIED")
+        ref_hashes = source.pop("evidence_ref_sha256")
+        issue = get_json(f"{_API}{owner_repo}/issues/{owner_number}")
+        verify_observed_issue_identity(issue, owner_repo, owner_number)
+        _require(github_issue_trust.is_trusted_issue_author(issue) and isinstance(issue.get("body"), str)
+                 and issue.get("state") == "open", "OWNER_CURRENT_SOURCE_UNVERIFIED")
+        digest = hashlib.sha256(issue["body"].encode()).hexdigest()
+        _require(digest == source["issue_body_sha256"], "STALE_OWNING_ISSUE_REVISION")
+        refs = source["evidence_refs"]
+        _require(isinstance(refs, list) and 1 <= len(refs) <= 8
+                 and all(isinstance(ref, str) for ref in refs)
+                 and len(set(refs)) == len(refs), "SCOPE_EVIDENCE_REFS_INVALID")
+        _require(isinstance(ref_hashes, dict) and set(ref_hashes) == set(refs)
+                 and all(isinstance(value, str) and _BODY_SHA.fullmatch(value) is not None
+                         for value in ref_hashes.values()), "SCOPE_EVIDENCE_REF_HASHES_INVALID")
+        prefix = f"{_WEB}{owner_repo}/issues/{owner_number}#issuecomment-"
+        bound_refs = {}
+        for ref in refs:
+            _require(ref.startswith(prefix) and re.fullmatch(r"[1-9][0-9]*", ref[len(prefix):]) is not None
+                     and int(ref[len(prefix):]) != comment_id, "SCOPE_EVIDENCE_REF_NOT_OWNER")
+            bound_refs[int(ref[len(prefix):])] = (ref, ref_hashes[ref])
+        checks, required_checks = _required_checks(get_json, repository, branch, head)
+        checks_at = clock()
+        live_base = get_json(f"{_API}{repository}/branches/{quote(branch, safe='')}")
+        _require(live_base.get("name") == branch and (live_base.get("commit") or {}).get("sha") == base,
+                 "PR_BASE_STALE")
+        fresh_pr = get_json(f"{_API}{repository}/pulls/{pr_number}")
+        _require(_pr_identity(fresh_pr, repository, pr_number) == (head, base, branch, body),
+                 "PR_EVIDENCE_CHANGED_DURING_READ")
+        pr_at = clock()
+        mailbox = _complete_mailbox(get_json, owner_repo, owner_number, issue.get("comments"))
+        mailbox_at = clock()
+        _reconcile_mailbox(mailbox, decision_comment, task_ref=task_ref,
+                           pr_ref=output["canonical_pr_ref"], digest=digest,
+                           refs=bound_refs, now=mailbox_at)
+        current_issue = get_json(f"{_API}{owner_repo}/issues/{owner_number}")
+        verify_observed_issue_identity(current_issue, owner_repo, owner_number)
+        owner_at = clock()
+        _require(github_issue_trust.is_trusted_issue_author(current_issue)
+                 and current_issue.get("state") == "open" and current_issue.get("body") == issue["body"]
+                 and current_issue.get("comments") == len(mailbox), "OWNER_CHANGED_DURING_READ")
+        # The source is a trusted explicit bounded decision, not a human
+        # approval, and the observation cannot grant effect authority.
+        packet = {**source, "issue_read_at": owner_at.isoformat(),
+                  "source_verified": True, "source_complete": True, "decision_authorized": True}
+        evidence = {**gates, "task_ref": task_ref, "task_open": True,
+                    "pr_number": pr_number, "pr_state": "OPEN", "pr_head_sha": head,
+                    "expected_head_sha": head, "checks": checks, "formal_review": "PASS",
+                    "different_reviewer_required": different_required, "different_reviewer": "PASS",
+                    "request_changes": request_changes, "blocking_finding": unresolved_threads, "mergeable": True,
+                    "current_state_changed": False, "control_changed": False, "evidence_complete": True}
+        decision = evaluate_pr(evidence, scope_acceptance_evidence=packet,
+                               observed_issue_body_sha256=digest,
+                               observed_pr_ref=output["canonical_pr_ref"], now=owner_at)
+        _require(decision.transition != "MERGE_PR" or decision.pr_ref == output["canonical_pr_ref"],
+                 "PR_TRANSITION_REF_UNVERIFIED")
+        return {**output, "status": "NEEDS_EVIDENCE" if decision.disposition == "NEEDS_EVIDENCE" else "OBSERVED",
+                "owner_ref": task_ref, "owner_body_sha256": digest,
+                "scope_source": decision_comment["html_url"], "observed_at": owner_at.isoformat(),
+                "source_observed_at": {"review": now.isoformat(), "native_review_threads": thread_observed_at.isoformat(),
+                                       "checks": checks_at.isoformat(),
+                                       "pr": pr_at.isoformat(), "owner_mailbox": mailbox_at.isoformat(),
+                                       "owner_revision": owner_at.isoformat()},
+                "review_id": readiness.matched_review_id, "required_checks": required_checks,
+                "decision": asdict(decision)}
+    except ScopeSourceError as exc:
+        return {**output, "reason": str(exc)}
+    except (DevflowMCPError, ValueError, OSError, subprocess.SubprocessError, KeyError,
+            TypeError, AttributeError, RecursionError):
+        return {**output, "reason": "SCOPE_SOURCE_UNAVAILABLE_OR_INVALID"}

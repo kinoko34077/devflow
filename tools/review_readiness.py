@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, Callable
 import urllib.parse
 import urllib.request
 
@@ -283,10 +284,11 @@ def _latest_codex_summary(comments: list[dict[str, Any]]) -> dict[str, Any] | No
                                       int(c.get("id") or 0)))
 
 
-def _github_review_packet(repository: str, pr_number: int) -> tuple[
-    dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]
+def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
+    tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]],
+    Callable[[str], Any], Callable[[str, dict[str, Any]], Any],
 ]:
-    """Read only native REST source records; reusable outside GitHub Actions."""
+    """Return native review records and the same authenticated GET reader."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("repository must be owner/name")
     if type(pr_number) is not int or pr_number < 1:
@@ -324,6 +326,24 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
         with open_no_redirect(request, timeout=20) as response:
             return json.load(response)
 
+    def get_graphql(query: str, variables: dict[str, Any]) -> Any:
+        # Fixed internal queries only. Reuse the same authenticated GitHub
+        # surface for comment-edit and review-thread source observations.
+        if use_existing_gh:
+            command = ["gh", "api", "graphql", "--hostname", "github.com", "-f", f"query={query}"]
+            for key, value in variables.items():
+                if value is not None:
+                    command.extend(["-F" if key == "id" or type(value) is int else "-f", f"{key}={value}"])
+            response = subprocess.run(command, capture_output=True, text=True, check=True, timeout=20)
+            return json.loads(response.stdout)
+        data = json.dumps({"query": query, "variables": variables}).encode("utf-8")
+        request = urllib.request.Request(
+            require_github_api_url(f"{api}/graphql"), data=data,
+            headers={**headers, "Content-Type": "application/json"}, method="POST",
+        )
+        with open_no_redirect(request, timeout=20) as response:
+            return json.load(response)
+
     def trusted_bot_edit_history(comment: dict[str, Any]) -> bool:
         """Verify every edit via GitHub GraphQL, not only original REST author."""
         user = comment.get("user") or {}
@@ -346,25 +366,10 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
           }
         }
         """
-        data = json.dumps({"query": query, "variables": {"id": comment.get("node_id")}}).encode("utf-8")
         if not comment.get("node_id"):
             return False
         try:
-            if use_existing_gh:
-                response = subprocess.run(
-                    ["gh", "api", "graphql", "--hostname", "github.com",
-                     "-f", f"query={query}", "-F", f"id={comment['node_id']}"],
-                    capture_output=True, text=True, check=True, timeout=20,
-                )
-                packet = json.loads(response.stdout)
-            else:
-                request = urllib.request.Request(
-                    require_github_api_url(f"{api}/graphql"), data=data,
-                    headers={**headers, "Content-Type": "application/json"},
-                    method="POST",
-                )
-                with open_no_redirect(request, timeout=20) as response:
-                    packet = json.load(response)
+            packet = get_graphql(query, {"id": comment["node_id"]})
         except (OSError, ValueError, subprocess.SubprocessError):
             return False
         if not isinstance(packet, dict) or packet.get("errors"):
@@ -419,7 +424,15 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
             and _verified_codex_summary(summary, head_sha)
             and trusted_bot_edit_history(summary)):
         verified_bot_ids.add(summary["id"])
-    return pr, reviews, comments, verified_bot_ids
+    return (pr, reviews, comments, verified_bot_ids), get_json, get_graphql
+
+
+def _github_review_packet(repository: str, pr_number: int) -> tuple[
+    dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]
+]:
+    """Read only native REST source records; reusable outside GitHub Actions."""
+    packet, _, _ = _github_review_packet_with_reader(repository, pr_number)
+    return packet
 
 
 def evaluate(
@@ -589,9 +602,40 @@ def main() -> int:
     parser.add_argument("--comments-json", type=Path)
     parser.add_argument("--repository", help="GitHub owner/name for authenticated read-only REST mode")
     parser.add_argument("--pr-number", type=int, help="PR number for REST mode")
+    parser.add_argument("--scope-acceptance-comment", type=int,
+                        help="Optional live read-only typed Owner scope decision comment ID; never authorizes a merge.")
     args = parser.parse_args()
 
     try:
+        if args.scope_acceptance_comment is not None:
+            if (args.repository is None or args.pr_number is None
+                    or args.pr_json or args.reviews_json or args.comments_json
+                    or args.scope_acceptance_comment < 1):
+                parser.error("scope observation requires live repository, PR number and positive Owner comment ID")
+            # Only the explicit management observation path imports the existing
+            # reconciler; ordinary advisory workflow behavior is unchanged.
+            try:
+                from tools.pr_scope_source import collect_scope_candidate
+            except ImportError:
+                print(json.dumps({"status": "NEEDS_EVIDENCE", "read_only": True,
+                                  "can_authorize_execution": False,
+                                  "reason": "SCOPE_COLLECTOR_UNAVAILABLE"}))
+                return 2
+            packet, get_json, get_graphql = _github_review_packet_with_reader(args.repository, args.pr_number)
+            pr, reviews, comments, verified = packet
+            result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
+            body = str(pr.get("body") or "")
+            formal, _ = _yes_no_field(body, "Formal review required")
+            different, _ = _yes_no_field(body, "Different reviewer required")
+            observation = collect_scope_candidate(
+                repository=args.repository, pr_number=args.pr_number,
+                comment_id=args.scope_acceptance_comment, pr=pr, readiness=result,
+                formal_required=formal, different_required=different,
+                get_json=get_json, get_graphql=get_graphql, native_reviews=reviews,
+                now=datetime.now(timezone.utc),
+            )
+            print(json.dumps(observation, ensure_ascii=True, separators=(",", ":")))
+            return 0 if observation["status"] == "OBSERVED" else 2
         if args.repository is not None or args.pr_number is not None:
             if (args.repository is None or args.pr_number is None
                     or args.pr_json or args.reviews_json or args.comments_json):
@@ -617,6 +661,11 @@ def main() -> int:
             raise ValueError("PR/reviews/comments source JSON has invalid structure")
         result = evaluate(pr, reviews, comments, verified_codex_ids=verified_bot_ids)
     except (ValueError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        if args.scope_acceptance_comment is not None:
+            print(json.dumps({"status": "NEEDS_EVIDENCE", "read_only": True,
+                              "can_authorize_execution": False,
+                              "reason": "SCOPE_SOURCE_UNAVAILABLE_OR_INVALID"}))
+            return 2
         print(f"review-readiness: FAIL — source unavailable or invalid: {type(exc).__name__}")
         return 1
     status = "PASS" if result.ready else "FAIL"
