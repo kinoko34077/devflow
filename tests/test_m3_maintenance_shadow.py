@@ -149,6 +149,31 @@ class M3OwnerShadowTests(unittest.TestCase):
         self.assertEqual(shadow(good, trusted=False)["status"], "MANUAL_CONTROL_FALLBACK")
         self.assertEqual(shadow(good, source_status="UNAVAILABLE")["status"], "MANUAL_CONTROL_FALLBACK")
 
+    def test_incomplete_shadow_keeps_specific_source_cause(self):
+        # Actual SMC #367 self-owner audit reported an ambiguous fallback,
+        # not evidence that ordinary tasks or machine owner disappeared.
+        for key, value, reason in (
+            ("source_status", "UNAVAILABLE", "WORK_VIEW_SOURCE_UNAVAILABLE"),
+            ("source_freshness", "STALE", "WORK_VIEW_SOURCE_NOT_CURRENT"),
+            ("source_error", "transport unavailable", "WORK_VIEW_SOURCE_ERROR"),
+            ("coverage_status", "INCOMPLETE", "WORK_VIEW_COVERAGE_INCOMPLETE"),
+            ("unclassified_count", 149, "WORK_VIEW_COVERAGE_INCOMPLETE"),
+            ("invalid_metadata_count", 1, "WORK_VIEW_INVALID_OR_UNTRUSTED_METADATA"),
+            ("untrusted_metadata_count", 1, "WORK_VIEW_INVALID_OR_UNTRUSTED_METADATA"),
+            ("legacy_hint_count", False, "WORK_VIEW_COUNTS_UNVERIFIED"),
+            ("can_replace_manual_active_work", True, "WORK_VIEW_AUTHORITY_UNKNOWN"),
+            ("view_mode", "MANUAL_CONTROL_FALLBACK", "WORK_VIEW_COMPLETE_SHADOW_UNVERIFIED"),
+        ):
+            with self.subTest(field=key):
+                current = view(task())
+                current[key] = value
+                actual = shadow(current)
+                self.assertEqual(actual["status"], "MANUAL_CONTROL_FALLBACK")
+                self.assertEqual(actual["reason"], reason)
+                self.assertEqual(actual["manual_owner_ref"], OWNER_REF)
+                self.assertEqual(actual["machine_task_refs"], [])
+                self.assertFalse(actual["can_replace_manual_active_work"])
+
     def test_default_collector_and_classifier_unchanged_and_opt_in_is_diagnostic(self):
         body = (
             f"## Repository\n\n`{REPOSITORY}`\n\n"

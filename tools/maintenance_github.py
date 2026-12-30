@@ -659,22 +659,29 @@ def _m3_owner_shadow(
         or manual.get("next_action") != sections.get("Next Action", "")
     ):
         return fallback("MANUAL_CONTROL_REVISION_MISMATCH")
-    if (
-        work_view.get("source_status") != "AVAILABLE"
-        or work_view.get("source_freshness") != "CURRENT"
-        or work_view.get("source_error") is not None
-        or work_view.get("coverage_status") != "COMPLETE"
-        or work_view.get("view_mode") != "MACHINE_COMPLETE_SHADOW"
-        or work_view.get("can_replace_manual_active_work") is not False
-        or any(
-            work_view.get(key) != 0
-            for key in (
-                "legacy_hint_count", "unclassified_count",
-                "invalid_metadata_count", "untrusted_metadata_count",
-            )
-        )
-    ):
-        return fallback("INCOMPLETE_OR_UNTRUSTED_SOURCE")
+    # Keep the complete-shadow gate unchanged, but preserve the concrete
+    # reason a genuine maintenance audit could not use it. No partial view
+    # is promoted to an empty/complete work inventory or an Owner assignment.
+    if work_view.get("source_status") != "AVAILABLE":
+        return fallback("WORK_VIEW_SOURCE_UNAVAILABLE")
+    if work_view.get("source_freshness") != "CURRENT":
+        return fallback("WORK_VIEW_SOURCE_NOT_CURRENT")
+    if work_view.get("source_error") is not None:
+        return fallback("WORK_VIEW_SOURCE_ERROR")
+    if work_view.get("can_replace_manual_active_work") is not False:
+        return fallback("WORK_VIEW_AUTHORITY_UNKNOWN")
+    counts = tuple(work_view.get(key) for key in (
+        "legacy_hint_count", "unclassified_count",
+        "invalid_metadata_count", "untrusted_metadata_count",
+    ))
+    if any(type(value) is not int or value < 0 for value in counts):
+        return fallback("WORK_VIEW_COUNTS_UNVERIFIED")
+    if counts[2] or counts[3]:
+        return fallback("WORK_VIEW_INVALID_OR_UNTRUSTED_METADATA")
+    if work_view.get("coverage_status") != "COMPLETE" or counts[0] or counts[1]:
+        return fallback("WORK_VIEW_COVERAGE_INCOMPLETE")
+    if work_view.get("view_mode") != "MACHINE_COMPLETE_SHADOW":
+        return fallback("WORK_VIEW_COMPLETE_SHADOW_UNVERIFIED")
 
     records = work_view.get("task_records")
     count = work_view.get("machine_task_count")
