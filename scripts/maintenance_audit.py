@@ -51,6 +51,7 @@ from tools.maintenance_github import (  # noqa: E402
     DEVFLOW_REPOSITORY,
     GitHubReadError,
     GitHubReadTransport,
+    LEDGER_SOURCE_UNAVAILABLE,
     collect_maintenance_selection,
     collect_maintenance_portfolio_selection,
     collect_maintenance_history,
@@ -2194,7 +2195,7 @@ def _publish_maintenance(args: argparse.Namespace) -> int:
             "applied": False,
         }
         _write(payload, args.output)
-        return 0
+        return 2 if ledger_error == LEDGER_SOURCE_UNAVAILABLE else 0
 
     ledger_ref = f"{args.repository}#{ledger['number']}"
     exact = transport.get_issue(
@@ -2218,6 +2219,13 @@ def _publish_maintenance(args: argparse.Namespace) -> int:
             observed_at,
         )
         if selection.get("status") != "SELECTED":
+            if selection.get("reason_code") == LEDGER_SOURCE_UNAVAILABLE:
+                _write({
+                    **selection,
+                    "schema_version": "maintenance-catalog-publication.v1",
+                    "applied": False,
+                }, args.output)
+                return 2
             _write(selection, args.output)
             return 0
 
@@ -2254,7 +2262,7 @@ def _withdraw_maintenance(args: argparse.Namespace) -> int:
             "applied": False,
         }
         _write(payload, args.output)
-        return 0
+        return 2 if ledger_error == LEDGER_SOURCE_UNAVAILABLE else 0
 
     ledger_ref = f"{args.repository}#{ledger['number']}"
     _snapshot, control_body, _admission = _control_supply_snapshot(
@@ -2579,7 +2587,7 @@ def _complete_maintenance(args: argparse.Namespace) -> int:
             "reason_code": ledger_error or "LEDGER_NOT_FOUND",
         }
         _write(payload, args.output)
-        return 0
+        return 2 if ledger_error == LEDGER_SOURCE_UNAVAILABLE else 0
 
     result = {
         "lens": args.lens,
