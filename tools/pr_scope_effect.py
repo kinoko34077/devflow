@@ -1,0 +1,289 @@
+"""Explicit manager-only bridge: fresh scoped evidence to the existing merge effect.
+
+No workflow/event dispatch, authority acquisition, retry or Owner close. The
+managing caller must already have ordinary merge authorization; a typed Owner
+comment or CLI flag is not itself an authorization grant.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+from tools.ci_github_evidence import read_pr_verification
+from tools.development_reconciler import Decision, execute_merge
+from tools.devflow_mcp_core import GitHubReader, DevflowMCPError
+from tools.pr_scope_source import collect_scope_candidate
+from tools.review_readiness import (_github_review_packet_with_reader,
+                                    _github_source_readers, _yes_no_field, evaluate)
+
+REPO = 'kinoko34077/devflow'
+ACTOR = 79015263
+API = f'https://api.github.com/repos/{REPO}'
+WEB = f'https://github.com/{REPO}'
+SHA = re.compile(r'[0-9a-f]{40}')
+DIGEST = re.compile(r'[0-9a-f]{64}')
+CLOSE_QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { nameWithOwner pullRequest(number: $number) {
+    number url headRefOid closingIssuesReferences(first: 1) {
+      totalCount nodes { id } pageInfo { hasNextPage }
+    }
+  } }
+}'''
+
+
+class Hold(ValueError):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Hold(reason)
+
+
+def gh(*args, input=None):
+    return subprocess.run(['gh', *args], input=input, capture_output=True, text=True, check=True, timeout=45)
+
+
+def intent_dir():
+    # Existing private manager staging on the one designated Loft manager.
+    # No caller-specified path, no public receipt, no new queue or DB.
+    return Path.home() / '.local/state/kinotch-openclaw-workboard/reviewed-candidates'
+
+
+def intent_path(number, head):
+    path = intent_dir()
+    try:
+        info = path.lstat()
+        require(path.is_absolute() and path.resolve(strict=True) == path
+                and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not (stat.S_IMODE(info.st_mode) & 0o077), 'MANAGER_PRIVATE_INTENT_DIR_UNVERIFIED')
+    except OSError:
+        raise Hold('MANAGER_PRIVATE_INTENT_DIR_UNAVAILABLE') from None
+    # One durable tombstone per canonical PR also excludes concurrent new
+    # heads; the receipt body binds the exact head and base. A later head
+    # needs independent reconciliation of the old attempt, not a new ID.
+    return path / f'pr-scope-merge-intent-{number}.json'
+
+
+def reserve_intent(path, payload):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Hold('PR_EFFECT_INTENT_EXISTS_READBACK_ONLY') from None
+    # Even incomplete intent is a tombstone. Never unlink or overwrite on
+    # crash/error; an unresolved attempt requires a separate manager decision.
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        json.dump(payload, stream, sort_keys=True)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+
+def current_release(get_json, root: Path):
+    def git(*args):
+        return subprocess.run(['git', '-C', str(root), *args], capture_output=True,
+                              text=True, check=True, timeout=15).stdout.strip()
+    head = git('rev-parse', 'HEAD')
+    remote = get_json(f'{API}/commits/main')
+    require(SHA.fullmatch(head) is not None and remote.get('sha') == head
+            and not git('status', '--porcelain', '--untracked-files=all'), 'MANAGER_RELEASE_NOT_CURRENT_CLEAN_MAIN')
+
+
+def authority_context(get_json, digest):
+    actor = get_json('https://api.github.com/user')
+    repo = get_json(API)
+    policy = get_json(f'{API}/issues/760')
+    require(actor.get('id') == ACTOR and actor.get('login') == 'kinoko34077'
+            and repo.get('full_name') == REPO and repo.get('default_branch') == 'main'
+            and repo.get('private') is False and (repo.get('owner') or {}).get('id') == ACTOR
+            and (repo.get('permissions') or {}).get('push') is True, 'MANAGER_CANONICAL_ACTOR_OR_REPO_UNVERIFIED')
+    require(policy.get('number') == 760 and policy.get('html_url') == f'{WEB}/issues/760'
+            and policy.get('state') == 'open' and (policy.get('user') or {}).get('id') == ACTOR
+            and isinstance(policy.get('body'), str)
+            and hashlib.sha256(policy['body'].encode()).hexdigest() == digest,
+            'MANAGER_POLICY_REVISION_CHANGED')
+
+
+def native_pr(get_json, number, head, base):
+    pr = get_json(f'{API}/pulls/{number}')
+    base_obj = pr.get('base') or {}
+    require(pr.get('number') == number and pr.get('html_url') == f'{WEB}/pull/{number}'
+            and (base_obj.get('repo') or {}).get('full_name') == REPO
+            and base_obj.get('ref') == 'main' and (pr.get('head') or {}).get('sha') == head,
+            'PR_TARGET_IDENTITY_CHANGED')
+    if pr.get('merged') is not True:
+        require(pr.get('state') == 'open' and pr.get('draft') is False and base_obj.get('sha') == base,
+                'PR_STATE_OR_BASE_CHANGED')
+    return pr
+
+
+def native_no_closures(get_graphql, number, head):
+    graph = get_graphql(CLOSE_QUERY, {'owner': 'kinoko34077', 'name': 'devflow', 'number': number})
+    repo = (graph.get('data') or {}).get('repository') or {}
+    pr = repo.get('pullRequest') or {}
+    refs = pr.get('closingIssuesReferences') or {}
+    require(not graph.get('errors') and repo.get('nameWithOwner') == REPO
+            and pr.get('number') == number and pr.get('url') == f'{WEB}/pull/{number}'
+            and pr.get('headRefOid') == head and type(refs.get('totalCount')) is int
+            and refs['totalCount'] == 0 and refs.get('nodes') == []
+            and (refs.get('pageInfo') or {}).get('hasNextPage') is False,
+            'NATIVE_CLOSING_OWNER_RELATION_NOT_EMPTY_OR_UNKNOWN')
+
+
+def candidate_tree(get_json, number, head, base):
+    reader = GitHubReader(transport=lambda url, headers: get_json(url))
+    proof = read_pr_verification(reader, REPO, number)
+    candidate = proof.get('candidate') or {}
+    native_head = reader.get_git_commit(REPO, head)
+    tree = (native_head.get('tree') or {}).get('sha')
+    require(proof.get('status') == 'OBSERVED' and proof.get('head_sha') == head
+            and proof.get('base_sha') == base and proof.get('live_base_sha') == base
+            and candidate.get('status') == 'OBSERVED' and candidate.get('kind') == 'SYNTHETIC_MERGE'
+            and native_head.get('sha') == head and isinstance(tree, str) and SHA.fullmatch(tree)
+            and candidate.get('tree_sha') == tree, 'TESTED_HEAD_AND_CURRENT_CANDIDATE_TREE_NOT_EQUAL')
+    return tree
+
+
+class Transport:
+    def __init__(self, get_json, get_graphql, number, head, base, tree, digest, owner_ref, path, sender=gh):
+        self.read, self.graph = get_json, get_graphql
+        self.number, self.head, self.base, self.tree, self.digest, self.owner_ref = number, head, base, tree, digest, owner_ref
+        self.sender = sender
+        self.path = path
+        self.attempted = False
+        self.merge_receipt = None
+
+    def get_pr(self, repository, number):
+        require(repository == REPO and number == self.number, 'TRANSPORT_TARGET_MISMATCH')
+        pr = native_pr(self.read, number, self.head, self.base)
+        if pr.get('merged') is True:
+            commit_sha = pr.get('merge_commit_sha')
+            require(isinstance(commit_sha, str) and SHA.fullmatch(commit_sha), 'MERGED_SHA_UNKNOWN')
+            commit = self.read(f'{API}/git/commits/{commit_sha}')
+            require(commit.get('sha') == commit_sha and (commit.get('tree') or {}).get('sha') == self.tree
+                    and [p.get('sha') for p in commit.get('parents', [])] == [self.base],
+                    'POSTMERGE_TREE_OR_PARENT_UNCONFIRMED')
+            self.merge_receipt = {'merge_sha': commit_sha, 'tree_sha': self.tree, 'base_sha': self.base}
+        return {'state': pr['state'], 'merged': pr.get('merged'), 'head_sha': self.head}
+
+    def merge_pr(self, repository, number, expected_head_sha):
+        require(repository == REPO and number == self.number and expected_head_sha == self.head
+                and not self.attempted, 'TRANSPORT_TARGET_OR_ATTEMPT_MISMATCH')
+        authority_context(self.read, self.digest)
+        native_no_closures(self.graph, number, self.head)
+        branch = self.read(f'{API}/branches/main')
+        protection = branch.get('protection') or {}
+        checks = protection.get('required_status_checks') or {}
+        require(branch.get('name') == 'main' and (branch.get('commit') or {}).get('sha') == self.base
+                and branch.get('protected') is True and protection.get('enabled') is True
+                and checks.get('enforcement_level') == 'everyone'
+                and set(checks.get('contexts') or []) == {'verify', 'pr-owner-metadata'}
+                and sorted((c.get('context'), c.get('app_id')) for c in checks.get('checks', []))
+                == [('pr-owner-metadata', 15368), ('verify', 15368)],
+                'CURRENT_BASE_OR_NON_BYPASS_CI_UNVERIFIED')
+        reserve_intent(self.path, {'repository': REPO, 'pr_number': number, 'head_sha': self.head,
+                                   'base_sha': self.base, 'tree_sha': self.tree, 'owner_ref': self.owner_ref,
+                                   'policy_sha256': self.digest, 'intent_created_at': datetime.now(timezone.utc).isoformat(),
+                                   'status': 'ONE_USE_INTENT_NOT_PROOF_OF_EFFECT'})
+        self.attempted = True
+        try:
+            # Fixed native merge endpoint. Unlike gh pr merge on a merge
+            # queue, this request cannot enqueue an automatic future merge.
+            payload = {'sha': self.head, 'merge_method': 'squash',
+                       'commit_title': f'検証済み限定scope統合 (#{number})',
+                       'commit_message': f'Refs {self.owner_ref}; PR #{number}'}
+            self.sender('api', '--hostname', 'github.com', '--method', 'PUT',
+                        f'repos/{REPO}/pulls/{number}/merge', '--input', '-', input=json.dumps(payload))
+        except (OSError, subprocess.SubprocessError):
+            # A lost response is not a failed effect. Let the existing effect
+            # kernel perform exactly one native readback; never submit again.
+            pass
+        return True
+
+
+def run(number, head, base, comment, digest, *, readers, root, sender=gh):
+    get_json, get_graphql = readers
+    if any(os.environ.get(k) for k in ('GITHUB_ACTIONS', 'GITHUB_EVENT_PATH', 'GITHUB_EVENT_NAME')):
+        raise Hold('MANAGER_EVENT_CONTEXT_FORBIDDEN')
+    require(type(number) is int and number > 0 and type(comment) is int and comment > 0
+            and SHA.fullmatch(head) and SHA.fullmatch(base) and DIGEST.fullmatch(digest), 'MANAGER_TARGET_INVALID')
+    current_release(get_json, root)
+    authority_context(get_json, digest)
+    prior = native_pr(get_json, number, head, base)
+    if prior.get('merged') is True:
+        return {'status': 'ALREADY_MERGED_OBSERVED', 'applied': False, 'attempted': False,
+                'canonical_pr_ref': f'{REPO}#{number}', 'head_sha': head}
+    path = intent_path(number, head)
+    if os.path.lexists(path):
+        return {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False,
+                'reason': 'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY', 'canonical_pr_ref': f'{REPO}#{number}'}
+    tree = candidate_tree(get_json, number, head, base)
+    packet, _, _ = _github_review_packet_with_reader(REPO, number, readers=readers)
+    pr, reviews, comments, verified = packet
+    require((pr.get('head') or {}).get('sha') == head and (pr.get('base') or {}).get('sha') == base,
+            'PR_EFFECT_SOURCE_TARGET_CHANGED')
+    ready = evaluate(pr, reviews, comments, verified_codex_ids=verified)
+    formal, _ = _yes_no_field(str(pr.get('body') or ''), 'Formal review required')
+    different, _ = _yes_no_field(str(pr.get('body') or ''), 'Different reviewer required')
+    obs = collect_scope_candidate(repository=REPO, pr_number=number, comment_id=comment,
+                                  pr=pr, readiness=ready, formal_required=formal,
+                                  different_required=different, get_json=get_json, get_graphql=get_graphql,
+                                  native_reviews=reviews, now=datetime.now(timezone.utc))
+    decision = obs.get('decision') or {}
+    require(obs.get('status') == 'OBSERVED' and obs.get('read_only') is True
+            and obs.get('can_authorize_execution') is False and obs.get('canonical_pr_ref') == f'{REPO}#{number}'
+            and decision.get('disposition') == 'AUTO_ADVANCE' and decision.get('transition') == 'MERGE_PR'
+            and decision.get('pr_ref') == f'{REPO}#{number}' and decision.get('pr_number') == number
+            and decision.get('expected_head_sha') == head and decision.get('actions') in ([], ())
+            and decision.get('task_ref') == obs.get('owner_ref') and isinstance(obs.get('owner_ref'), str)
+            and re.fullmatch(r'kinoko34077/devflow#[1-9][0-9]*', obs['owner_ref']),
+            'FRESH_SCOPED_CANDIDATE_NOT_ELIGIBLE')
+    transport = Transport(get_json, get_graphql, number, head, base, tree, digest, obs['owner_ref'], path, sender)
+    try:
+        outcome = execute_merge(Decision(**decision), transport, REPO)
+    except (Hold, OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, DevflowMCPError):
+        return {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': transport.attempted,
+                'reason': 'EFFECT_GUARD_OR_READBACK_UNCONFIRMED_NO_RETRY'}
+    return {'status': 'MERGE_CONFIRMED' if outcome.applied else 'NEEDS_EVIDENCE',
+            'attempted': transport.attempted, 'outcome': asdict(outcome), 'receipt': transport.merge_receipt,
+            'canonical_pr_ref': f'{REPO}#{number}', 'head_sha': head, 'owner_ref': obs['owner_ref']}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--apply', action='store_true', required=True)
+    parser.add_argument('--pr-number', type=int, required=True)
+    parser.add_argument('--expected-head', required=True)
+    parser.add_argument('--expected-base', required=True)
+    parser.add_argument('--scope-acceptance-comment', type=int, required=True)
+    parser.add_argument('--current-policy-body-sha256', required=True)
+    args = parser.parse_args()
+    try:
+        result = run(args.pr_number, args.expected_head, args.expected_base,
+                     args.scope_acceptance_comment, args.current_policy_body_sha256,
+                     readers=_github_source_readers(), root=Path(__file__).resolve().parents[1])
+    except Hold as exc:
+        result = {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False, 'reason': str(exc)}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, DevflowMCPError):
+        result = {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False,
+                  'reason': 'MANAGER_SOURCE_UNAVAILABLE_OR_INVALID'}
+    print(json.dumps(result, ensure_ascii=True, separators=(',', ':')))
+    return 0 if result['status'] in ('MERGE_CONFIRMED', 'ALREADY_MERGED_OBSERVED') else 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
