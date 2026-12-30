@@ -276,7 +276,8 @@ def run_native_dynamic_metadata(env: dict) -> None:
     tree and latest-pointer/scope rechecks to agree. No candidate code, write
     credentials or fallback to an unapproved source.
     """
-    from tools.ci_metadata_edit_gate import _decode_object, _EVENT_LIMIT
+    from tools.ci_github_evidence import _decode_native_object
+    from tools.ci_metadata_edit_gate import _EVENT_LIMIT
     from tools.devflow_mcp_core import GitHubReader
     from tools.reference_host_policy import ReleaseChannel
 
@@ -304,7 +305,7 @@ def run_native_dynamic_metadata(env: dict) -> None:
         raw = stream.read(_EVENT_LIMIT + 1)
     if len(raw) > _EVENT_LIMIT:
         raise NativeVerifyError("Native metadata event unavailable")
-    event = _decode_object(raw)
+    event = _decode_native_object(raw)
     repo = event.get("repository")
     kind = event.get("action")
     if (type(repo) is not dict or repo.get("private") is not False
