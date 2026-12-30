@@ -17,6 +17,12 @@ OWNER = f'{effect.REPO}#1416'
 
 class EffectTests(unittest.TestCase):
     def setUp(self):
+        # Synthetic manager environment even under GitHub Actions. The
+        # production guard stays active; separate tests assert its refusal.
+        env = {k:v for k,v in effect.os.environ.items()
+               if k not in ('GITHUB_ACTIONS', 'GITHUB_EVENT_PATH', 'GITHUB_EVENT_NAME')}
+        env_patch = patch.dict(effect.os.environ, env, clear=True)
+        env_patch.start(); self.addCleanup(env_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         p = patch.object(effect, "intent_dir", return_value=Path(self.tmp.name))
@@ -130,9 +136,11 @@ class EffectTests(unittest.TestCase):
         self.assertEqual(json.loads(old.read_text())["head_sha"],HEAD)
 
     def test_event_context_forbidden(self):
-        with patch.dict(effect.os.environ,{'GITHUB_EVENT_PATH':'fake'}):
-            with self.assertRaises(effect.Hold): self.run_effect()
-        self.sender.assert_not_called()
+        for key in ('GITHUB_ACTIONS', 'GITHUB_EVENT_PATH', 'GITHUB_EVENT_NAME'):
+            with self.subTest(key=key), patch.dict(effect.os.environ,{key:'fake'}):
+                with self.assertRaisesRegex(effect.Hold, 'MANAGER_EVENT_CONTEXT_FORBIDDEN'):
+                    self.run_effect()
+                self.sender.assert_not_called()
 
     def test_candidate_tree_proof(self):
         proof={'status':'OBSERVED','head_sha':HEAD,'base_sha':BASE,'live_base_sha':BASE,
