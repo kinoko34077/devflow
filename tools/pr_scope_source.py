@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from devflow_mapped_read.github_pages import iter_list_pages
 
-from tools import github_issue_trust
+from tools import github_issue_trust, kaep_mailbox_codec
 from tools.control_semantic_postmerge_event import validate_pr_owner_metadata_event
 from tools.devflow_mcp_core import DevflowMCPError, verify_observed_issue_identity
 from tools.development_reconciler import evaluate_pr
@@ -166,6 +166,53 @@ def _complete_mailbox(get_json, repo: str, owner: int, count: int) -> dict[int, 
     return rows
 
 
+def _evidence_only_progress_ids(rows: dict, task_ref: str) -> set[int]:
+    """Recognize canonical correlated reference-only observations once.
+
+    This is neither a decision nor evidence verification. Arbitrary text
+    (including transport-adjacent prose) remains potentially authoritative.
+    """
+    codec = kaep_mailbox_codec
+    mail = {}
+    keys = set()
+    try:
+        for entry in rows.values():
+            if not (github_issue_trust.is_trusted_issue_author(entry)
+                    and codec.has_kaep_marker(entry.get("body"))):
+                continue
+            msg = codec.decode_comment(entry["body"], task_ref=task_ref)
+            if msg["message_id"] in mail or msg["idempotency_key"] in keys:
+                return set()
+            original = (entry["created_at"] == entry["updated_at"]
+                        and codec.encode_comment(msg) == entry["body"])
+            mail[msg["message_id"]] = entry, msg, original
+            keys.add(msg["idempotency_key"])
+    except (codec.InvalidMessage, KeyError, TypeError, ValueError):
+        return set()
+    eligible = set()
+    for row, msg, original in mail.values():
+        refs = msg["evidence_refs"]
+        if not (original and msg["kind"] == "PROGRESS" and msg["intent"] == "REPORT"
+                and msg["scope"]["effect"] == "READ_ONLY" and refs
+                and msg["payload"]["text"] == "\n".join(refs)):
+            continue
+        # Direct canonical root request; no inferred intermediary.
+        parent_row, parent, parent_original = mail.get(msg["in_reply_to"], (None, None, False))
+        if not (parent_original
+                and (_time(parent_row["created_at"]), parent_row["id"])
+                    < (_time(row["created_at"]), row["id"])
+                and parent["kind"] == "REQUEST" and parent["in_reply_to"] is None
+                and parent["intent"] in ("PING", "ANALYZE", "REPORT")
+                and parent["scope"] == msg["scope"]):
+            continue
+        try:
+            codec.verify_reply_chain([parent, msg])
+        except codec.InvalidMessage:
+            continue
+        eligible.add(row["id"])
+    return eligible
+
+
 def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str,
                        digest: str, refs: dict[int, tuple[str, str]], now: datetime) -> None:
     selected_id = decision["id"]
@@ -182,6 +229,7 @@ def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str
                  and (_time(ref.get("created_at")), number) < (selected_at, selected_id)
                  and _time(ref.get("created_at")) <= _time(ref.get("updated_at")) <= selected_at,
                  "SCOPE_EVIDENCE_REF_REVISION_UNVERIFIED")
+    progress_ids = None
     for number, row in rows.items():
         if number == selected_id or number in refs or not github_issue_trust.is_trusted_issue_author(row):
             continue
@@ -191,6 +239,12 @@ def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str
                  or updated > selected_at or (updated == selected_at and updated > created))
         if not newer:
             continue
+        # A strictly reference-only KAEP observation is not a decision.
+        if kaep_mailbox_codec.has_kaep_marker(row.get("body")):
+            if progress_ids is None:
+                progress_ids = _evidence_only_progress_ids(rows, task_ref)
+            if number in progress_ids:
+                continue
         # A later explicit, separate PR decision with no broader blocker can
         # be ignored. Unknown prose, edits and same-PR decisions cannot.
         other = _typed_source(row)
