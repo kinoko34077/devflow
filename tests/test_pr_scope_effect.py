@@ -210,6 +210,20 @@ class EffectTests(unittest.TestCase):
         with self.assertRaises(effect.Hold): self.run_effect()
         self.sender.assert_not_called()
 
+    def test_collector_hold_reason_preserved_only_for_typed_code(self):
+        self.observation["status"] = "NEEDS_EVIDENCE"
+        for raw, expected in (
+            ("NEWER_OWNER_DECISION_UNKNOWN", "NEWER_OWNER_DECISION_UNKNOWN"),
+            ("unstructured raw error: do not expose", "FRESH_SCOPED_CANDIDATE_NOT_ELIGIBLE"),
+            (None, "FRESH_SCOPED_CANDIDATE_NOT_ELIGIBLE"),
+        ):
+            with self.subTest(reason=raw):
+                self.observation["reason"] = raw
+                with self.assertRaisesRegex(effect.Hold, "^" + expected + "$"):
+                    self.run_effect()
+                self.sender.assert_not_called()
+                self.assertFalse(effect.os.path.lexists(effect.intent_path(N, HEAD)))
+
     def test_current_policy_revision_changed(self):
         self.records[f'{effect.API}/issues/760']['body']='changed'
         with self.assertRaises(effect.Hold): self.run_effect()
