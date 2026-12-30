@@ -281,24 +281,43 @@ def _project_parsed_messages_for_recipients(
             )
             implementation = is_exact_implementation_request(root)
             reply_recipient = "claude-code" if reverse else "chatgpt"
-            reply_kinds = sorted({
-                msg["kind"] for reply_cid, msg in replies_by_parent.get(message_id, ())
-                if msg["recipient"] == reply_recipient
-                and (not implementation or (
-                    reply_cid > cid and msg["kind"] in IMPLEMENTATION_REPLY_KINDS
-                    and (msg["kind"] != "ACK" or msg["payload"]["text"] == FIXED_ACK)
-                ))
-                and (not reverse or (
-                    reverse_consultation
-                    and msg["kind"] in ("ACK", "ANSWER", "BLOCKED")
-                ))
-                and msg["exchange_id"] == root["exchange_id"]
-                and msg["task_ref"] == root["task_ref"]
-                and msg["scope"] == root["scope"]
-                and msg["intent"] == root["intent"]
-                and (root["kind"] != "REVIEW_REQUEST"
-                     or msg["kind"] in ("ACK", "REVIEW_FEEDBACK", "BLOCKED"))
-            })
+            # Keep the references from the same existing correlation pass.
+            # These are observed source locators, not terminal acceptance,
+            # model identity, current HEAD proof or execution authority.
+            terminal_kinds = ({"RESULT", "BLOCKED"} if implementation else
+                              {"REVIEW_FEEDBACK", "BLOCKED"} if root["kind"] == "REVIEW_REQUEST"
+                              else {"ANSWER", "BLOCKED"})
+            reply_kinds_observed = set()
+            terminal_reply_refs = []
+            for reply_cid, msg in replies_by_parent.get(message_id, ()):
+                if not (msg["recipient"] == reply_recipient
+                        and (not implementation or (
+                            reply_cid > cid and msg["kind"] in IMPLEMENTATION_REPLY_KINDS
+                            and (msg["kind"] != "ACK" or msg["payload"]["text"] == FIXED_ACK)
+                        ))
+                        and (not reverse or (
+                            reverse_consultation
+                            and msg["kind"] in ("ACK", "ANSWER", "BLOCKED")
+                        ))
+                        and msg["exchange_id"] == root["exchange_id"]
+                        and msg["task_ref"] == root["task_ref"]
+                        and msg["scope"] == root["scope"]
+                        and msg["intent"] == root["intent"]
+                        and (root["kind"] != "REVIEW_REQUEST"
+                             or msg["kind"] in ("ACK", "REVIEW_FEEDBACK", "BLOCKED"))):
+                    continue
+                reply_kinds_observed.add(msg["kind"])
+                if msg["kind"] in terminal_kinds:
+                    terminal_reply_refs.append({
+                        "reply_comment_id": reply_cid,
+                        "reply_message_id": msg["message_id"],
+                        "in_reply_to": message_id,
+                        "exchange_id": root["exchange_id"],
+                        "kind": msg["kind"],
+                        "source_url": f"https://github.com/{repository}/issues/{issue_number}#issuecomment-{reply_cid}",
+                        "actor_login_verified_only": True,
+                    })
+            reply_kinds = sorted(reply_kinds_observed)
             out.append({
                 "source_comment_id": cid,
                 "source_message_id": message_id,
@@ -307,6 +326,7 @@ def _project_parsed_messages_for_recipients(
                 "intent": root["intent"],
                 "expected_head": root["scope"]["expected_head"],
                 "reply_kinds_observed": reply_kinds,
+                "terminal_reply_refs": terminal_reply_refs,
                 "status": (
                     "IMPLEMENTATION_CONFLICT_OBSERVED"
                     if "BLOCKED" in reply_kinds and "RESULT" in reply_kinds else
