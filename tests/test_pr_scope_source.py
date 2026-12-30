@@ -33,8 +33,9 @@ class ScopeSourceTests(unittest.TestCase):
             "issue_body_sha256": hashlib.sha256(BODY.encode()).hexdigest(),
             "acceptance_scope": "synthetic bounded regression",
             "status": "SATISFIED",
-            "evidence_refs": [owner_url + "#issuecomment-9"],
+            "evidence_refs": [owner_url + "#issuecomment-5"],
             "excluded_scopes": ["Owner completion", "production effect"],
+            "evidence_ref_sha256": {owner_url+"#issuecomment-5": hashlib.sha256(b"Test evidence").hexdigest()},
             "pr_ref": f"{REPO}#{PR}", "pr_head_sha": HEAD,
             "reconciliation_facts": {"task_kind": "TRACKER",
                "acceptance_satisfied": False, "owning_blocker": False,
@@ -56,9 +57,9 @@ class ScopeSourceTests(unittest.TestCase):
             f"{API}{OWNER}/issues/{ISSUE}": {"number": ISSUE,
                 "repository_url": f"{API}{OWNER}",
                 "url": f"{API}{OWNER}/issues/{ISSUE}", "html_url": owner_url,
-                "user": actor.copy(), "state": "open", "body": BODY},
+                "user": actor.copy(), "state": "open", "body": BODY, "comments":2},
             f"{API}{OWNER}/issues/comments/7": comment(7, "Scope decision\n```json\n"+json.dumps(source)+"\n```\n"),
-            f"{API}{OWNER}/issues/comments/9": comment(9, "Test evidence"),
+            f"{API}{OWNER}/issues/comments/5": comment(5, "Test evidence"),
             f"{API}{REPO}/branches/main": {"name":"main","commit":{"sha": BASE}},
             f"{API}{REPO}/branches/main/protection": {"required_status_checks":
                 {"contexts":["verify"],"checks":[{"context":"verify","app_id":15368}]}},
@@ -67,6 +68,8 @@ class ScopeSourceTests(unittest.TestCase):
                  "status":"completed","conclusion":"success","app":{"id":15368}}]},
             f"{API}{REPO}/pulls/{PR}": copy.deepcopy(pr),
         }
+        data[f"{API}{OWNER}/issues/{ISSUE}/comments?per_page=100&page=1"] = [
+            data[f"{API}{OWNER}/issues/comments/5"], data[f"{API}{OWNER}/issues/comments/7"]]
         return pr,source,data
 
     def run_fixture(self, pr, data, **overrides):
@@ -75,7 +78,7 @@ class ScopeSourceTests(unittest.TestCase):
         args=dict(repository=REPO,pr_number=PR,comment_id=7,pr=pr,
                   readiness=ReadinessResult(True,"formal source",55),
                   formal_required=True,different_required=True,get_json=getter,
-                  now=NOW)
+                  now=NOW,clock=lambda:NOW)
         args.update(overrides)
         return collect_scope_candidate(**args)
 
@@ -90,6 +93,7 @@ class ScopeSourceTests(unittest.TestCase):
         self.assertFalse(output["can_authorize_execution"])
         self.assertEqual(output["decision"]["transition"],"MERGE_PR")
         self.assertEqual(output["decision"]["expected_head_sha"],HEAD)
+        self.assertEqual(output["decision"]["pr_ref"],f"{REPO}#{PR}")
         self.assertFalse(output["decision"]["actions"])
 
     def test_missing_gate_context_and_edited_untrusted_source_hold(self):
@@ -184,3 +188,57 @@ class ScopeSourceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         scope.assert_not_called()
         self.assertIn("review-readiness: PASS review_id=55", stream.getvalue())
+
+
+    def append_comment(self, data, body, *, actor=79015263, number=10):
+        row = copy.deepcopy(data[f"{API}{OWNER}/issues/comments/7"])
+        row.update(id=number, body=body,
+                   html_url=f"{WEB}{OWNER}/issues/{ISSUE}#issuecomment-{number}",
+                   created_at="2026-12-30T04:19:30Z", updated_at="2026-12-30T04:19:30Z")
+        row["user"]["id"] = actor
+        data[f"{API}{OWNER}/issues/{ISSUE}/comments?per_page=100&page=1"].append(row)
+        data[f"{API}{OWNER}/issues/{ISSUE}"]["comments"] += 1
+
+    def test_newer_same_pr_revocation_and_unknown_trusted_comment_hold(self):
+        for body_kind in ("typed_revoke","unknown"):
+            with self.subTest(body_kind=body_kind):
+                pr,source,data=self.fixture()
+                if body_kind=="typed_revoke":
+                    source["status"]="UNSATISFIED"
+                    body="```json\n"+json.dumps(source)+"\n```"
+                else:
+                    body="Trusted new owner instruction needs assessment"
+                self.append_comment(data,body)
+                self.assertEqual(self.run_fixture(pr,data)["status"],"NEEDS_EVIDENCE")
+
+    def test_newer_explicit_unrelated_scope_or_untrusted_comment_not_revocation(self):
+        pr,source,data=self.fixture()
+        source["pr_ref"]=f"{REPO}#13"
+        source["pr_head_sha"]="d"*40
+        self.append_comment(data,"```json\n"+json.dumps(source)+"\n```")
+        self.append_comment(data,"Unknown untrusted content",actor=100,number=11)
+        self.assertEqual(self.run_fixture(pr,data)["decision"]["transition"],"MERGE_PR")
+
+    def test_bound_ref_body_changed_or_incomplete_mailbox_hold(self):
+        pr,source,data=self.fixture()
+        data[f"{API}{OWNER}/issues/comments/5"]["body"]="Changed evidence"
+        self.assertEqual(self.run_fixture(pr,data)["status"],"NEEDS_EVIDENCE")
+        pr,source,data=self.fixture()
+        data[f"{API}{OWNER}/issues/{ISSUE}"]["comments"]+=1
+        self.assertEqual(self.run_fixture(pr,data)["status"],"NEEDS_EVIDENCE")
+
+    def test_final_owner_body_reobservation(self):
+        pr,source,data=self.fixture()
+        issue_url=f"{API}{OWNER}/issues/{ISSUE}"
+        hits=0
+        def getter(url):
+            nonlocal hits
+            value=copy.deepcopy(data[url])
+            if url==issue_url:
+                hits+=1
+                if hits>1:
+                    value["body"]+=" revised"
+            return value
+        output=self.run_fixture(pr,data,get_json=getter)
+        self.assertEqual(output["status"],"NEEDS_EVIDENCE")
+        self.assertEqual(hits,2)
