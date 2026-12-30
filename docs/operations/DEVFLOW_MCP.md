@@ -286,6 +286,17 @@ are invariant. The independent manual Control and Human/security/Claim gates
 remain authoritative where required. Do not use this endpoint as an all-work
 inventory, automatic selection feed or permission to start execution.
 
+The live Work View and exact TASK read expose the same **source-declared**
+`source_selection` object on verified TASK records (also carried by the
+existing Workspace known-task entry). Its `priority`, `risk`, `work_order_ref`
+and `implementation_ref` are the existing validated metadata values, or
+`null` where not declared. These are read-only triage facts: a reference is
+an unverified locator, not resolved dependency/implementation evidence;
+priority is not provider rank, and risk is not independent risk acceptance.
+The existing gates, exact source rechecks, and Claim authority remain
+independent. This additive live facade does not change the base M1
+projection, compact M2 cache or its source digest.
+
 ### Published candidate vs current TASK source preflight (read-only)
 
 When `--include-published-supply` is used, each *validated published Control*
