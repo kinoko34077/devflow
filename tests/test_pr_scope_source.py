@@ -4,11 +4,14 @@ import hashlib
 import json
 from datetime import datetime, timezone
 import unittest
+import os
+import tempfile
+from pathlib import Path
 from unittest import mock
 from io import StringIO
 from contextlib import redirect_stdout
 
-from tools.pr_scope_source import collect_scope_candidate
+from tools.pr_scope_source import collect_scope_candidate, locate_scope_event, ScopeSourceError, SCOPE_EVENT_MARKER
 from tools import review_readiness
 from tools.review_readiness import ReadinessResult
 
@@ -60,9 +63,10 @@ class ScopeSourceTests(unittest.TestCase):
                 "user": actor.copy(), "state": "open", "body": BODY, "comments":2},
             f"{API}{OWNER}/issues/comments/7": comment(7, "Scope decision\n```json\n"+json.dumps(source)+"\n```\n"),
             f"{API}{OWNER}/issues/comments/5": comment(5, "Test evidence"),
-            f"{API}{REPO}/branches/main": {"name":"main","commit":{"sha": BASE}},
-            f"{API}{REPO}/branches/main/protection": {"required_status_checks":
-                {"contexts":["verify"],"checks":[{"context":"verify","app_id":15368}]}},
+            f"{API}{REPO}/branches/main": {"name":"main","commit":{"sha": BASE},"protected":True,
+                "protection":{"enabled":True,"required_status_checks":{
+                    "enforcement_level":"everyone","contexts":["verify"],
+                    "checks":[{"context":"verify","app_id":15368}]}}},
             f"{API}{REPO}/commits/{HEAD}/check-runs?filter=latest&per_page=100&page=1":
                 {"total_count":1,"check_runs":[{"id":11,"name":"verify","head_sha":HEAD,
                  "status":"completed","conclusion":"success","app":{"id":15368}}]},
@@ -291,3 +295,129 @@ class ScopeSourceTests(unittest.TestCase):
         partial["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"]["hasNextPage"]=True
         self.assertEqual(self.run_fixture(pr,data,get_graphql=lambda q,v:partial)["status"],"NEEDS_EVIDENCE")
         self.assertEqual(self.run_fixture(pr,data,native_reviews=[{"state":"CHANGES_REQUESTED"}])["status"],"NEEDS_EVIDENCE")
+
+
+    def event_fixture(self):
+        repo=OWNER
+        actor={"id":79015263,"login":"kinoko34077"}
+        issue={"number":ISSUE,"user":actor,"html_url":f"{WEB}{repo}/issues/{ISSUE}"}
+        comment={"id":7,"user":actor,"issue_url":f"{API}{repo}/issues/{ISSUE}",
+                 "html_url":f"{WEB}{repo}/issues/{ISSUE}#issuecomment-7",
+                 "created_at":"2026-12-30T04:19:00Z","updated_at":"2026-12-30T04:19:00Z",
+                 "body":SCOPE_EVENT_MARKER+"\n```json\n"+json.dumps({
+                    **self.fixture()[1],"pr_ref":f"{repo}#{PR}"})+"\n```"}
+        event={"action":"created","repository":{"full_name":repo,"private":False},
+               "issue":issue,"comment":comment,"sender":actor}
+        env={"GITHUB_EVENT_NAME":"issue_comment","GITHUB_REPOSITORY":repo,"GITHUB_ACTOR_ID":"79015263",
+             "GITHUB_ACTOR":"kinoko34077","GITHUB_TRIGGERING_ACTOR":"kinoko34077"}
+        return event,env,comment
+
+    def test_event_locator_authenticates_fixed_owner_marker_and_ref(self):
+        event,env,comment=self.event_fixture()
+        calls=[]
+        def get(url):
+            calls.append(url)
+            return copy.deepcopy(comment)
+        result=locate_scope_event(event,env,get)
+        self.assertEqual(result[:3],(OWNER,PR,7))
+        self.assertEqual(calls,[f"{API}{OWNER}/issues/comments/7"])
+
+    def test_untrusted_or_nonmatching_event_rejected_without_source_read(self):
+        for alteration in ("actor","issue_owner","sender","marker","edited","repo","private"):
+            with self.subTest(alteration=alteration):
+                event,env,comment=self.event_fixture()
+                if alteration=="actor":
+                    env["GITHUB_ACTOR_ID"]="3"
+                elif alteration=="issue_owner":
+                    event["issue"]["user"]={"id":3,"login":"other"}
+                elif alteration=="sender":
+                    event["sender"]={"id":3,"login":"other"}
+                elif alteration=="marker":
+                    event["comment"]["body"]="ordinary text"
+                elif alteration=="edited":
+                    event["action"]="edited"
+                elif alteration=="repo":
+                    event["repository"]["full_name"]="other/repo"
+                elif alteration=="private":
+                    event["repository"]["private"]=True
+                with self.assertRaises(ScopeSourceError):
+                    locate_scope_event(event,env,lambda url:self.fail("unauthorized read"))
+
+    def test_event_locator_rejects_cross_repo_or_current_comment_drift(self):
+        event,env,comment=self.event_fixture()
+        altered=copy.deepcopy(comment)
+        altered["body"]=altered["body"].replace(f'{OWNER}#{PR}',f'{REPO}#{PR}')
+        event["comment"]=altered
+        with self.assertRaises(ScopeSourceError):
+            locate_scope_event(event,env,lambda url:altered)
+        event,env,comment=self.event_fixture()
+        altered=copy.deepcopy(comment)
+        altered["body"]+=" changed"
+        with self.assertRaises(ScopeSourceError):
+            locate_scope_event(event,env,lambda url:altered)
+
+
+    def test_event_cli_uses_one_selected_source_read_and_branch_protection_no_admin_read(self):
+        pr,_,data=self.fixture()
+        # Convert the fixture to the same public devflow-repo event route.
+        data=json.loads(json.dumps(data).replace(REPO,OWNER))
+        pr=json.loads(json.dumps(pr).replace(REPO,OWNER))
+        pr["body"] += "\n- Formal review required: yes\n- Different reviewer required: yes"
+        data[f"{API}{OWNER}/pulls/{PR}"]=copy.deepcopy(pr)
+        selected=data[f"{API}{OWNER}/issues/comments/7"]
+        selected["body"]=SCOPE_EVENT_MARKER+"\n"+selected["body"]
+        for row in data[f"{API}{OWNER}/issues/{ISSUE}/comments?per_page=100&page=1"]:
+            if row["id"]==7:
+                row["body"]=selected["body"]
+        event,env,_=self.event_fixture()
+        event["comment"]=copy.deepcopy(selected)
+        calls=[]
+        def read(url):
+            calls.append(url)
+            return copy.deepcopy(data[url])
+        graph=lambda q,v:json.loads(json.dumps(self.thread_packet()).replace(REPO,OWNER))
+        stream=StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"event.json"
+            path.write_text(json.dumps(event))
+            with mock.patch.dict(os.environ,{**env,"GITHUB_EVENT_PATH":str(path)},clear=True):
+                with mock.patch.object(review_readiness,"_github_source_readers",return_value=(read,graph)):
+                    with mock.patch.object(review_readiness,"_github_review_packet_with_reader",
+                                           return_value=((pr,[],[],set()), read,graph)) as packet:
+                        with mock.patch.object(review_readiness,"evaluate",return_value=ReadinessResult(True,"formal",55)):
+                            with mock.patch("sys.argv",["review_readiness","--scope-acceptance-event"]):
+                                with redirect_stdout(stream):
+                                    code=review_readiness.main()
+        self.assertEqual(code,0)
+        packet.assert_called_once_with(OWNER,PR,readers=(read,graph))
+        output=json.loads(stream.getvalue())
+        self.assertEqual(output["entry"],"trusted_owner_issue_comment")
+        self.assertEqual(output["decision"]["transition"],"MERGE_PR")
+        self.assertFalse(output["can_authorize_execution"])
+        self.assertEqual(calls.count(f"{API}{OWNER}/issues/comments/7"),1)
+        self.assertEqual(calls.count(f"{API}{OWNER}/branches/main"),1)
+        self.assertFalse(any(url.endswith("/protection") for url in calls))
+
+    def test_branch_snapshot_missing_app_or_protection_holds(self):
+        for key in ("protection","checks"):
+            with self.subTest(key=key):
+                pr,_,data=self.fixture()
+                branch=data[f"{API}{REPO}/branches/main"]
+                if key=="protection":
+                    branch.pop("protection")
+                else:
+                    branch["protection"]["required_status_checks"].pop("checks")
+                self.assertEqual(self.run_fixture(pr,data)["status"],"NEEDS_EVIDENCE")
+
+    def test_existing_workflow_event_keeps_permissions_and_fixed_read_command(self):
+        workflow=(Path(__file__).resolve().parents[1]/".github/workflows/review-readiness.yml").read_text()
+        self.assertIn("permissions:\n  contents: read\n  pull-requests: read\n  issues: read\n",workflow)
+        self.assertNotIn("checks: read",workflow)
+        self.assertNotIn(": write",workflow)
+        job=workflow.split("  scope-source-observation:",1)[1]
+        for guard in ("github.event.action == 'created'", "github.event.issue.pull_request == null",
+                      "github.event.comment.user.id == 79015263","github.event.sender.id == 79015263",
+                      "github.event.repository.private == false",SCOPE_EVENT_MARKER):
+            self.assertIn(guard,job)
+        self.assertIn("run: python -B -m tools.review_readiness --scope-acceptance-event",job)
+        self.assertNotIn("run: ${{",job)
