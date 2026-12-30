@@ -442,6 +442,11 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(result["sections"]["messages"]["entries"][0]["source_kind"], "KAEP_REQUEST")
         known = result["sections"]["known_tasks"]["entries"][0]
         self.assertEqual(known["claimability"], "NOT_EVALUATED")
+        self.assertEqual(known["source_selection"], {
+            "priority": "P2", "risk": "LOW",
+            "work_order_ref": "kinoko34077/devflow#531",
+            "implementation_ref": None,
+        })
         self.assertEqual(known["source_gates"], {
             "scope_ready": True, "requires_user_confirmation": False,
             "external_wait": True, "blocked_by": [],
@@ -474,6 +479,10 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
             "scope_ready": False, "requires_user_confirmation": True,
             "external_wait": True, "blocked_by": ["kinoko34077/devflow#801"],
             "next_action_tag": "WAIT_REVIEW",
+        })
+        self.assertEqual(row["source_selection"], {
+            "priority": None, "risk": None,
+            "work_order_ref": None, "implementation_ref": None,
         })
         self.assertEqual(row["observed_state"], "BLOCKED")
         self.assertEqual(row["claimability"], "NOT_EVALUATED")

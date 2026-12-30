@@ -1150,6 +1150,34 @@ class DevflowService:
         }
 
     @classmethod
+    def _task_read_dict(
+        cls, record: repository_projection.IssueRecord,
+    ) -> dict[str, Any]:
+        """Expose source-declared selection facts for the live TASK facade.
+
+        The underlying projection/cache identity remains unchanged. References
+        are locators from validated metadata, not independently resolved
+        dependencies, implementation proof, or authorization.
+        """
+        result = cls._issue_record_dict(record)
+        metadata = (
+            record.metadata
+            if record.source_kind == "MACHINE" and record.is_task
+            else None
+        )
+        result["source_selection"] = (
+            {
+                "priority": metadata.priority,
+                "risk": metadata.risk,
+                "work_order_ref": metadata.work_order_ref,
+                "implementation_ref": metadata.implementation_ref,
+            }
+            if metadata is not None
+            else None
+        )
+        return result
+
+    @classmethod
     def _repository_projection_dict(
         cls,
         projection: repository_projection.RepositoryProjection,
@@ -1612,7 +1640,7 @@ class DevflowService:
             "invalid_metadata_count": projection.invalid_metadata_count,
             "untrusted_metadata_count": projection.untrusted_metadata_count,
             "task_records": [
-                self._issue_record_dict(record)
+                self._task_read_dict(record)
                 for record in projection.task_records
             ],
             "view_mode": (
@@ -1708,7 +1736,7 @@ class DevflowService:
         else:
             result.update(
                 status="VERIFIED_SCOPED_TASK", reason_code=None,
-                task_record=self._issue_record_dict(record),
+                task_record=self._task_read_dict(record),
             )
         return result
 
@@ -2317,6 +2345,8 @@ class DevflowService:
                     "blocked_by": task["blocked_by"],
                     "next_action_tag": task["next_action_tag"],
                 },
+                # Same live source facts; not a separate resolver or rank.
+                "source_selection": task["source_selection"],
                 "claimability": "NOT_EVALUATED",
             }
             for task in view["task_records"]
