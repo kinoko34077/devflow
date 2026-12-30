@@ -53,6 +53,7 @@ The reconciler MUST reject an input whose `observed_identity` is not the request
 - MERGEDではscope受入trueだけではOwner完了・close・Current State/Control更新の根拠にしない。Owner全受入が未達なら `NO_ACTION`、明示scope未受入も `NO_ACTION`。既存の再観測・権限・実行境界を維持する。
 - typed route: 既存 #761 `acceptance_preflight` のpacketに `pr_ref`（厳密な `kinoko34077/<repo>#<PR番号>`）・`pr_head_sha`（40桁SHA）を両方追加する場合、collectorは同一の現行Owner body SHA、完全な当該scope受入、元証拠・decision authorityと、別途取得した同一PR ref・headを照合する。旧Owner-only packetは旧入口で従来通り、PR用に流用しない。current Owner body digest/読取時刻/証拠参照/除外scope等の既存preflightもすべて成立が必要。
 - `evaluate_pr` の任意keyword `scope_acceptance_evidence`、`observed_issue_body_sha256`、`observed_pr_ref`、`now` を使うtyped routeは既存preflightを同じ判定内で呼ぶ。生の `pr_scope_acceptance_satisfied` と同時指定は曖昧なため拒否。typed出力はscopeだけを供給、Owner受入は別fact。独立した既存CI、正式Review/readiness、head、既存gatesは変更しない。packetのboolean自己申告はGitHub source verificationの代用ではない。
+- typed route の遷移判定は検証済み `pr_ref` を保持する。merge は指定repository/番号との一致を作用前に確認し、post-merge は再観測した `pr_ref` の一致を確認する。欠落・不一致時は作用しない。
 - 現Work Viewはreview/recovery publication読取だけでPR受入collector/merge dispatcherを持たない。typed routeの純粋判定成立は実運用の資格・source collectorや無人統合完遂を証明しない。既存実行経路へ接続する時は正本の明示typed scope evidence、現在版/証拠/decision authority/Review/CIの実取得を満たし、既存effect側の独立再観測・権限を維持する。
 - 実例: [Micro-Chordbot PR #127](https://github.com/kinoko34077/Micro-Chordbot/pull/127) はAudioClock部分回帰・exact-head CI・正式review成功後に通常統合されたが、[Owner #84](https://github.com/kinoko34077/Micro-Chordbot/issues/84#issuecomment-8209251538) の全実機・聴感などは未受入でOPEN。両者を単一の真偽値に偽装しない。
 

@@ -32,6 +32,7 @@ class Decision:
     actions: tuple[str, ...] = ()
     pr_number: int | None = None
     task_ref: str | None = None
+    pr_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,7 @@ def evaluate_pr(
             task_ref=task_ref,
         )
 
+    typed_pr_ref = None
     typed_scope = any(value is not None for value in (
         scope_acceptance_evidence, observed_issue_body_sha256, observed_pr_ref, now,
     ))
@@ -165,6 +167,7 @@ def evaluate_pr(
                 or type(scope.get("pr_scope_acceptance_satisfied")) is not bool):
             return Decision("NEEDS_EVIDENCE", (scope["reason"],), task_ref=task_ref)
         explicit_pr_scope = True
+        typed_pr_ref = scope["pr_ref"]
         pr_acceptance = scope["pr_scope_acceptance_satisfied"]
     pr_reason = "PR_SCOPE_ACCEPTANCE" if explicit_pr_scope else "ACCEPTANCE"
 
@@ -272,6 +275,7 @@ def evaluate_pr(
             expected_head_sha=pr_head_sha,
             pr_number=evidence["pr_number"],
             task_ref=task_ref,
+            pr_ref=typed_pr_ref,
         )
 
     if state == "MERGED":
@@ -303,6 +307,7 @@ def evaluate_pr(
                 actions=tuple(actions),
                 pr_number=evidence["pr_number"],
                 task_ref=task_ref,
+                pr_ref=typed_pr_ref,
             )
         return Decision(
             "NO_ACTION",
@@ -330,6 +335,9 @@ def execute_merge(
             decision.disposition,
             "not a merge transition",
         )
+
+    if decision.pr_ref is not None and decision.pr_ref != f"{repository}#{decision.pr_number}":
+        return ExecutionResult(False, False, "NEEDS_EVIDENCE", "PR repository identity mismatch")
 
     current = transport.get_pr(repository, decision.pr_number)
     if current.get("merged") is True:
@@ -432,6 +440,7 @@ def execute_post_merge(
     if (
         str(observed["task_ref"]) != decision.task_ref
         or observed["pr_number"] != decision.pr_number
+        or (decision.pr_ref is not None and observed.get("pr_ref") != decision.pr_ref)
         or str(observed["pr_head_sha"]) != decision.expected_head_sha
         or observed["pr_merged"] is not True
     ):
