@@ -334,4 +334,62 @@ class EffectTests(unittest.TestCase):
             proof['candidate']['tree_sha']='f'*40
             with self.assertRaises(effect.Hold): effect.candidate_tree(self.get,N,HEAD,BASE)
 
+    def test_distinct_current_synthetic_tree_uses_common_native_evidence_not_rebase(self):
+        current='f'*40
+        proof={'status':'OBSERVED','head_sha':HEAD,'base_sha':BASE,'live_base_sha':BASE,
+               'candidate':{'status':'OBSERVED','kind':'SYNTHETIC_MERGE','tree_sha':current}}
+        evidence={'status':'OBSERVED','pr_head_sha':HEAD,'pr_base_sha':BASE,
+                  'target_tree':current,'checkout_tree':current,
+                  'historical_candidate_decision':{'action':'REUSE_CANDIDATE','reason':'EQUIVALENT_SUCCESS'},
+                  'tested_tree':None,'can_skip_verification':False}
+        producer=Mock()
+        with patch.object(effect,'read_pr_verification',return_value=proof), patch.object(effect,'GitHubReader') as reader, \
+             patch.object(effect,'read_reviewed_native_producer',return_value=(producer,'e'*40),create=True) as load, \
+             patch.object(effect,'read_native_candidate_evidence',return_value=evidence,create=True) as observe:
+            reader.return_value.get_git_commit.return_value={'sha':HEAD,'tree':{'sha':TREE}}
+            self.assertEqual(effect.candidate_tree(self.get,N,HEAD,BASE,root=Path(self.tmp.name)),current)
+            load.assert_called_once();observe.assert_called_once()
+            for changed in ({'checkout_tree':TREE},{'pr_base_sha':MERGE},
+                            {'historical_candidate_decision':{'action':'RUN'}},
+                            {'status':'UNKNOWN'},{'can_skip_verification':True}):
+                observe.return_value={**evidence,**changed}
+                with self.assertRaises(effect.Hold):
+                    effect.candidate_tree(self.get,N,HEAD,BASE,root=Path(self.tmp.name))
+            proof['candidate']['tree_sha']=TREE
+            observe.reset_mock();load.reset_mock()
+            self.assertEqual(effect.candidate_tree(self.get,N,HEAD,BASE,root=Path(self.tmp.name)),TREE)
+            observe.assert_not_called();load.assert_not_called()
+
+    def test_common_native_writer_boundary_counts_writers_not_other_open_prs(self):
+        def node(n, *, draft=False, base=BASE):
+            return {'number':n,'url':f'{effect.WEB}/pull/{n}','headRefOid':HEAD,'baseRefName':'main',
+                    'baseRefOid':base,'baseRepository':{'nameWithOwner':effect.REPO},
+                    'isDraft':draft,'state':'OPEN','merged':False,'isInMergeQueue':False,
+                    'isMergeQueueEnabled':False,'autoMergeRequest':None,'mergeQueueEntry':None,
+                    'agentMerge':{'enrollment':None,'status':None}}
+        def packet(rows, *, count=None, more=False, cursor=None):
+            return {'data':{'repository':{'nameWithOwner':effect.REPO,'isPrivate':False,
+                'owner':{'login':'kinoko34077','databaseId':effect.ACTOR},'mergeQueue':None,
+                'pullRequests':{'totalCount':len(rows) if count is None else count,
+                    'pageInfo':{'hasNextPage':more,'endCursor':cursor},'nodes':rows}}}}
+        other=node(N+1,base=MERGE)  # unrelated stale base is not an active writer
+        self.assertIs(effect.verify_no_native_integration_writer(
+            lambda *_:packet([node(N),other,node(N+2,draft=True)]),N,HEAD,BASE),True)
+        pages=Mock(side_effect=[packet([node(N)],count=2,more=True,cursor='next'),
+                                packet([other],count=2)])
+        self.assertIs(effect.verify_no_native_integration_writer(pages,N,HEAD,BASE),True)
+        self.assertEqual(pages.call_args_list[1].args[1]['after'],'next')
+        for changed in ({'autoMergeRequest':{'enabledAt':'now'}},{'isInMergeQueue':True},
+                        {'mergeQueueEntry':{'id':'q'}},{'agentMerge':{'enrollment':{'enabled':True},'status':None}},
+                        {'agentMerge':{'enrollment':None,'status':{'activeSession':{'__typename':'Session'}}}}):
+            with self.assertRaisesRegex(effect.Hold,'OTHER_POTENTIAL'):
+                effect.verify_no_native_integration_writer(lambda *_:packet([node(N),other|changed]),N,HEAD,BASE)
+        for changed in ({'autoMergeRequest':False},{'agentMerge':None},{'isInMergeQueue':None}):
+            with self.assertRaisesRegex(effect.Hold,'NATIVE_WRITER_STATE_UNKNOWN'):
+                effect.verify_no_native_integration_writer(lambda *_:packet([node(N),other|changed]),N,HEAD,BASE)
+        with self.assertRaises(effect.Hold):
+            effect.verify_no_native_integration_writer(lambda *_:packet([other]),N,HEAD,BASE)
+        with self.assertRaises(effect.Hold):
+            effect.verify_no_native_integration_writer(lambda *_:packet([node(N)],count=2),N,HEAD,BASE)
+
 if __name__=='__main__': unittest.main()
