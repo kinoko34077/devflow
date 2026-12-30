@@ -44,6 +44,15 @@ class EffectTests(unittest.TestCase):
         self.graph = {'data':{'repository':{'nameWithOwner':effect.REPO,'pullRequest':{
             'number':N,'url':f'{effect.WEB}/pull/{N}','headRefOid':HEAD,
             'closingIssuesReferences':{'totalCount':0,'nodes':[],'pageInfo':{'hasNextPage':False}}}}}}
+        self.writer_node = {'number':N,'url':f'{effect.WEB}/pull/{N}','headRefOid':HEAD,
+            'baseRefName':'main','baseRefOid':BASE,'baseRepository':{'nameWithOwner':effect.REPO},
+            'isDraft':False,'state':'OPEN','merged':False,'isInMergeQueue':False,
+            'isMergeQueueEnabled':False,'autoMergeRequest':None,'mergeQueueEntry':None,
+            'agentMerge':{'enrollment':None,'status':None}}
+        self.writer_graph = {'data':{'repository':{'nameWithOwner':effect.REPO,'isPrivate':False,
+            'owner':{'login':'kinoko34077','databaseId':effect.ACTOR},'mergeQueue':None,
+            'pullRequests':{'totalCount':1,'pageInfo':{'hasNextPage':False,'endCursor':'cur'},
+                            'nodes':[self.writer_node]}}}}
         self.sender = Mock(side_effect=self.merge)
         self.observation = {'status':'OBSERVED','read_only':True,'can_authorize_execution':False,
                             'canonical_pr_ref':REF,'owner_ref':OWNER,'scope_source':LOCATOR,
@@ -127,11 +136,47 @@ class EffectTests(unittest.TestCase):
     def merge(self,*args,**kwargs):
         self.pr.update(state='closed', merged=True, merge_commit_sha=MERGE)
 
+    def graph_read(self, query, variables):
+        return self.writer_graph if query == effect.NATIVE_WRITER_QUERY else self.graph
+
     def run_effect(self, **kwargs):
         with patch.object(effect,'current_release'), patch.object(effect,'candidate_tree',return_value=TREE), \
              patch.object(effect,'_github_review_packet_with_reader',return_value=((self.pr,[],[],set()),self.get,self.graph)), \
              patch.object(effect,'evaluate'), patch.object(effect,'collect_scope_candidate',return_value=self.observation):
-            return effect.run(N,HEAD,BASE,COMMENT,DIGEST,readers=(self.get,lambda *_:self.graph),root=Path('.'),sender=self.sender,**kwargs)
+            return effect.run(N,HEAD,BASE,COMMENT,DIGEST,readers=(self.get,self.graph_read),root=Path('.'),sender=self.sender,**kwargs)
+
+    def test_actual_writer_guard_preintent_unknown_or_active_no_effect(self):
+        import copy
+        normal=copy.deepcopy(self.writer_graph)
+        for state in ({'agentMerge':None},{'autoMergeRequest':{'enabledAt':'now'}}):
+            with self.subTest(state=state):
+                self.writer_graph=copy.deepcopy(normal)
+                conn=self.writer_graph['data']['repository']['pullRequests']
+                conn['nodes'].append(self.writer_node|{'number':N+1,'url':f'{effect.WEB}/pull/{N+1}'}|state)
+                conn['totalCount']=2
+                result=self.run_effect()
+                self.assertEqual(result['status'],'NEEDS_EVIDENCE')
+                self.assertFalse(result['attempted'])
+                self.assertFalse(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+                self.sender.assert_not_called()
+
+    def test_writer_appears_after_reserve_keeps_intent_without_native_send(self):
+        import copy
+        clear=copy.deepcopy(self.writer_graph)
+        active=copy.deepcopy(clear)
+        active['data']['repository']['pullRequests']['nodes'][0]['autoMergeRequest']={'enabledAt':'now'}
+        observations=iter((clear,active))
+        def graph(query,variables):
+            return next(observations) if query==effect.NATIVE_WRITER_QUERY else self.graph
+        with patch.object(self,'graph_read',side_effect=graph):
+            result=self.run_effect()
+        self.assertEqual(result['status'],'NEEDS_EVIDENCE')
+        self.assertTrue(result['attempted'])
+        self.assertTrue(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+        self.sender.assert_not_called()
+        # A later clear observation does not replay a reserved PR-wide intent.
+        self.run_effect()
+        self.sender.assert_not_called()
 
     def test_pre_reserve_veto_no_intent_or_native_send(self):
         veto=Mock(return_value=False)
@@ -333,5 +378,63 @@ class EffectTests(unittest.TestCase):
             self.assertEqual(effect.candidate_tree(self.get,N,HEAD,BASE),TREE)
             proof['candidate']['tree_sha']='f'*40
             with self.assertRaises(effect.Hold): effect.candidate_tree(self.get,N,HEAD,BASE)
+
+    def test_distinct_current_synthetic_tree_uses_common_native_evidence_not_rebase(self):
+        current='f'*40
+        proof={'status':'OBSERVED','head_sha':HEAD,'base_sha':BASE,'live_base_sha':BASE,
+               'candidate':{'status':'OBSERVED','kind':'SYNTHETIC_MERGE','tree_sha':current}}
+        evidence={'status':'OBSERVED','pr_head_sha':HEAD,'pr_base_sha':BASE,
+                  'target_tree':current,'checkout_tree':current,
+                  'historical_candidate_decision':{'action':'REUSE_CANDIDATE','reason':'EQUIVALENT_SUCCESS'},
+                  'tested_tree':None,'can_skip_verification':False}
+        producer=Mock()
+        with patch.object(effect,'read_pr_verification',return_value=proof), patch.object(effect,'GitHubReader') as reader, \
+             patch.object(effect,'read_reviewed_native_producer',return_value=(producer,'e'*40),create=True) as load, \
+             patch.object(effect,'read_native_candidate_evidence',return_value=evidence,create=True) as observe:
+            reader.return_value.get_git_commit.return_value={'sha':HEAD,'tree':{'sha':TREE}}
+            self.assertEqual(effect.candidate_tree(self.get,N,HEAD,BASE,root=Path(self.tmp.name)),current)
+            load.assert_called_once();observe.assert_called_once()
+            for changed in ({'checkout_tree':TREE},{'pr_base_sha':MERGE},
+                            {'historical_candidate_decision':{'action':'RUN'}},
+                            {'status':'UNKNOWN'},{'can_skip_verification':True}):
+                observe.return_value={**evidence,**changed}
+                with self.assertRaises(effect.Hold):
+                    effect.candidate_tree(self.get,N,HEAD,BASE,root=Path(self.tmp.name))
+            proof['candidate']['tree_sha']=TREE
+            observe.reset_mock();load.reset_mock()
+            self.assertEqual(effect.candidate_tree(self.get,N,HEAD,BASE,root=Path(self.tmp.name)),TREE)
+            observe.assert_not_called();load.assert_not_called()
+
+    def test_common_native_writer_boundary_counts_writers_not_other_open_prs(self):
+        def node(n, *, draft=False, base=BASE):
+            return {'number':n,'url':f'{effect.WEB}/pull/{n}','headRefOid':HEAD,'baseRefName':'main',
+                    'baseRefOid':base,'baseRepository':{'nameWithOwner':effect.REPO},
+                    'isDraft':draft,'state':'OPEN','merged':False,'isInMergeQueue':False,
+                    'isMergeQueueEnabled':False,'autoMergeRequest':None,'mergeQueueEntry':None,
+                    'agentMerge':{'enrollment':None,'status':None}}
+        def packet(rows, *, count=None, more=False, cursor=None):
+            return {'data':{'repository':{'nameWithOwner':effect.REPO,'isPrivate':False,
+                'owner':{'login':'kinoko34077','databaseId':effect.ACTOR},'mergeQueue':None,
+                'pullRequests':{'totalCount':len(rows) if count is None else count,
+                    'pageInfo':{'hasNextPage':more,'endCursor':cursor},'nodes':rows}}}}
+        other=node(N+1,base=MERGE)  # unrelated stale base is not an active writer
+        self.assertIs(effect.verify_no_native_integration_writer(
+            lambda *_:packet([node(N),other,node(N+2,draft=True)]),N,HEAD,BASE),True)
+        pages=Mock(side_effect=[packet([node(N)],count=2,more=True,cursor='next'),
+                                packet([other],count=2)])
+        self.assertIs(effect.verify_no_native_integration_writer(pages,N,HEAD,BASE),True)
+        self.assertEqual(pages.call_args_list[1].args[1]['after'],'next')
+        for changed in ({'autoMergeRequest':{'enabledAt':'now'}},{'isInMergeQueue':True},
+                        {'mergeQueueEntry':{'id':'q'}},{'agentMerge':{'enrollment':{'enabled':True},'status':None}},
+                        {'agentMerge':{'enrollment':None,'status':{'activeSession':{'__typename':'Session'}}}}):
+            with self.assertRaisesRegex(effect.Hold,'OTHER_POTENTIAL'):
+                effect.verify_no_native_integration_writer(lambda *_:packet([node(N),other|changed]),N,HEAD,BASE)
+        for changed in ({'autoMergeRequest':False},{'agentMerge':None},{'isInMergeQueue':None}):
+            with self.assertRaisesRegex(effect.Hold,'NATIVE_WRITER_STATE_UNKNOWN'):
+                effect.verify_no_native_integration_writer(lambda *_:packet([node(N),other|changed]),N,HEAD,BASE)
+        with self.assertRaises(effect.Hold):
+            effect.verify_no_native_integration_writer(lambda *_:packet([other]),N,HEAD,BASE)
+        with self.assertRaises(effect.Hold):
+            effect.verify_no_native_integration_writer(lambda *_:packet([node(N)],count=2),N,HEAD,BASE)
 
 if __name__=='__main__': unittest.main()

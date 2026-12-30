@@ -17,7 +17,8 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from tools.ci_github_evidence import read_pr_verification
+from tools.ci_github_evidence import (read_pr_verification, read_native_candidate_evidence,
+                                     read_reviewed_native_producer, NativeProducerInputError)
 from tools.development_reconciler import Decision, execute_merge
 from tools.devflow_mcp_core import GitHubReader, DevflowMCPError
 from tools.pr_scope_source import collect_scope_candidate, locate_manager_scope_marker, ScopeSourceError
@@ -27,6 +28,7 @@ from tools.review_readiness import (_github_review_packet_with_reader,
 
 REPO = 'kinoko34077/devflow'
 ACTOR = 79015263
+REPOSITORY_ID = 1385584542
 API = f'https://api.github.com/repos/{REPO}'
 WEB = f'https://github.com/{REPO}'
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -216,17 +218,145 @@ def native_no_closures(get_graphql, number, head):
             'NATIVE_CLOSING_OWNER_RELATION_NOT_EMPTY_OR_UNKNOWN')
 
 
-def candidate_tree(get_json, number, head, base):
+NATIVE_WRITER_QUERY = """query($owner:String!,$name:String!,$after:String){
+ repository(owner:$owner,name:$name){
+  nameWithOwner isPrivate owner{login ... on User{databaseId}}
+  mergeQueue(branch:"main"){id}
+  pullRequests(first:100,after:$after,states:[OPEN],baseRefName:"main"){
+   totalCount pageInfo{hasNextPage endCursor}
+   nodes{number url headRefOid baseRefName baseRefOid baseRepository{nameWithOwner}
+    isDraft state merged isInMergeQueue isMergeQueueEnabled
+    autoMergeRequest{enabledAt} mergeQueueEntry{id}
+    agentMerge{enrollment{enabled} status{activeSession{__typename}}}
+   }
+  }
+ }
+}"""
+
+
+def verify_no_native_integration_writer(get_graphql, number, head, base):
+    """Observe actual automatic native writers, not all open non-draft PRs.
+
+    This does not prove absence of arbitrary manual/API writers or an atomic
+    base CAS. The separately admitted single-manager operational boundary,
+    exact target re-read and native protection still govern the effect.
+    """
+    after = None
+    cursors, seen = set(), set()
+    expected_count = None
+    target_seen = False
+
+    def present(value, field):
+        require(value is None or (type(value) is dict and set(value) == {field}
+                and isinstance(value[field], str) and bool(value[field])),
+                'NATIVE_WRITER_STATE_UNKNOWN')
+        return value is not None
+
+    while True:
+        graph = get_graphql(NATIVE_WRITER_QUERY, {
+            'owner': 'kinoko34077', 'name': 'devflow', 'after': after})
+        require(type(graph) is dict and not graph.get('errors')
+                and type(graph.get('data')) is dict, 'NATIVE_WRITER_STATE_UNKNOWN')
+        repo = graph['data'].get('repository')
+        require(type(repo) is dict and repo.get('nameWithOwner') == REPO
+                and repo.get('isPrivate') is False
+                and repo.get('owner') == {'login': 'kinoko34077', 'databaseId': ACTOR}
+                and 'mergeQueue' in repo, 'NATIVE_WRITER_STATE_UNKNOWN')
+        require(not present(repo['mergeQueue'], 'id'), 'OTHER_POTENTIAL_DEVFLOW_MAIN_MERGE_HOLD')
+        conn = repo.get('pullRequests')
+        require(type(conn) is dict and type(conn.get('nodes')) is list
+                and len(conn['nodes']) <= 100 and type(conn.get('totalCount')) is int
+                and conn['totalCount'] >= 0 and type(conn.get('pageInfo')) is dict,
+                'NATIVE_WRITER_STATE_UNKNOWN')
+        if expected_count is None:
+            expected_count = conn['totalCount']
+        require(conn['totalCount'] == expected_count, 'NATIVE_WRITER_STATE_UNKNOWN')
+        for node in conn['nodes']:
+            require(type(node) is dict, 'NATIVE_WRITER_STATE_UNKNOWN')
+            n = node.get('number'); current_head = node.get('headRefOid'); current_base = node.get('baseRefOid')
+            require(type(n) is int and n > 0 and n not in seen
+                    and node.get('url') == f'{WEB}/pull/{n}'
+                    and node.get('state') == 'OPEN' and node.get('merged') is False
+                    and node.get('baseRefName') == 'main'
+                    and node.get('baseRepository') == {'nameWithOwner': REPO}
+                    and isinstance(current_head, str) and SHA.fullmatch(current_head)
+                    and isinstance(current_base, str) and SHA.fullmatch(current_base)
+                    and type(node.get('isDraft')) is bool, 'NATIVE_WRITER_STATE_UNKNOWN')
+            seen.add(n)
+            if n == number:
+                require(current_head == head and current_base == base and node['isDraft'] is False,
+                        'NATIVE_WRITER_TARGET_CHANGED')
+                target_seen = True
+            require(type(node.get('isInMergeQueue')) is bool
+                    and type(node.get('isMergeQueueEnabled')) is bool
+                    and all(k in node for k in ('autoMergeRequest', 'mergeQueueEntry', 'agentMerge')),
+                    'NATIVE_WRITER_STATE_UNKNOWN')
+            auto = present(node['autoMergeRequest'], 'enabledAt')
+            queue = present(node['mergeQueueEntry'], 'id')
+            agent = node['agentMerge']
+            require(type(agent) is dict and set(agent) == {'enrollment', 'status'},
+                    'NATIVE_WRITER_STATE_UNKNOWN')
+            enrollment, status = agent['enrollment'], agent['status']
+            require(enrollment is None or (type(enrollment) is dict and set(enrollment) == {'enabled'}
+                    and type(enrollment['enabled']) is bool), 'NATIVE_WRITER_STATE_UNKNOWN')
+            require(status is None or (type(status) is dict and set(status) == {'activeSession'}),
+                    'NATIVE_WRITER_STATE_UNKNOWN')
+            active = False if status is None else present(status['activeSession'], '__typename')
+            require(not (auto or queue or node['isInMergeQueue'] or node['isMergeQueueEnabled']
+                         or (enrollment is not None and enrollment['enabled']) or active),
+                    'OTHER_POTENTIAL_DEVFLOW_MAIN_MERGE_HOLD')
+        page = conn['pageInfo']
+        require(len(seen) <= expected_count and type(page.get('hasNextPage')) is bool,
+                'NATIVE_WRITER_STATE_UNKNOWN')
+        if page['hasNextPage'] is False:
+            require(len(seen) == expected_count and target_seen, 'NATIVE_WRITER_STATE_UNKNOWN')
+            return True
+        cursor = page.get('endCursor')
+        require(conn['nodes'] and len(seen) < expected_count and isinstance(cursor, str)
+                and cursor and cursor not in cursors, 'NATIVE_WRITER_STATE_UNKNOWN')
+        cursors.add(cursor)
+        after = cursor
+
+
+def candidate_tree(get_json, number, head, base, *, root=None):
     reader = GitHubReader(transport=lambda url, headers: get_json(url))
     proof = read_pr_verification(reader, REPO, number)
     candidate = proof.get('candidate') or {}
     native_head = reader.get_git_commit(REPO, head)
-    tree = (native_head.get('tree') or {}).get('sha')
+    head_tree = (native_head.get('tree') or {}).get('sha')
+    tree = candidate.get('tree_sha')
     require(proof.get('status') == 'OBSERVED' and proof.get('head_sha') == head
             and proof.get('base_sha') == base and proof.get('live_base_sha') == base
             and candidate.get('status') == 'OBSERVED' and candidate.get('kind') == 'SYNTHETIC_MERGE'
-            and native_head.get('sha') == head and isinstance(tree, str) and SHA.fullmatch(tree)
-            and candidate.get('tree_sha') == tree, 'TESTED_HEAD_AND_CURRENT_CANDIDATE_TREE_NOT_EQUAL')
+            and native_head.get('sha') == head and isinstance(head_tree, str) and SHA.fullmatch(head_tree)
+            and isinstance(tree, str) and SHA.fullmatch(tree),
+            'CURRENT_SYNTHETIC_CANDIDATE_UNVERIFIED')
+    # Existing cheap approved equal-tree path. Do not repeat run collection
+    # solely because the same verified PR is being observed again.
+    if tree == head_tree:
+        return tree
+    # A current distinct synthetic candidate can be tested without moving the
+    # PR head. Only the already-reviewed native recipe and the common actual
+    # checkout/job evidence can establish this; never substitute a local
+    # merge-tree, stale run, or generic provider-independent receipt.
+    require(root is not None, 'TESTED_HEAD_AND_CURRENT_CANDIDATE_TREE_NOT_EQUAL')
+    try:
+        producer, _ = read_reviewed_native_producer(
+            root, base_sha=base, repository_id=REPOSITORY_ID, branch='main')
+    except NativeProducerInputError as exc:
+        raise Hold('CURRENT_NATIVE_PRODUCER_UNVERIFIED') from exc
+    observed = read_native_candidate_evidence(reader, REPO, number, producer,
+                                               now=datetime.now(timezone.utc))
+    decision = observed.get('historical_candidate_decision') or {}
+    require(observed.get('status') == 'OBSERVED'
+            and observed.get('pr_head_sha') == head and observed.get('pr_base_sha') == base
+            and observed.get('target_tree') == observed.get('checkout_tree') == tree
+            and decision.get('action') == 'REUSE_CANDIDATE' and decision.get('reason') == 'EQUIVALENT_SUCCESS'
+            and observed.get('tested_tree') is None and observed.get('can_skip_verification') is False,
+            'CURRENT_SYNTHETIC_NATIVE_CI_EVIDENCE_UNVERIFIED')
+    # This is the exact expected integration tree, not a new merge authority
+    # or a skip assertion. The existing formal/native-required/source guards,
+    # single writer, intent, exact head/base and post-merge receipt remain.
     return tree
 
 
@@ -282,11 +412,20 @@ class Transport:
             require(current.get('merged') is False and current.get('state') == 'open',
                     'PR_STATE_OR_BASE_CHANGED')
             verify_effect_branch(self.read, self.base)
+        # The shared effect, not its scheduler, owns the actual native
+        # automatic-writer boundary. An unrelated open PR is not a writer.
+        require(verify_no_native_integration_writer(self.graph, number, self.head, self.base) is True,
+                'NATIVE_WRITER_STATE_UNKNOWN')
         reserve_intent(self.path, {'repository': REPO, 'pr_number': number, 'head_sha': self.head,
                                    'base_sha': self.base, 'tree_sha': self.tree, 'owner_ref': self.owner_ref,
                                    'policy_sha256': self.digest, 'intent_created_at': datetime.now(timezone.utc).isoformat(),
                                    'status': 'ONE_USE_INTENT_NOT_PROOF_OF_EFFECT'})
         self.attempted = True
+        # If another native writer appears after durable reserve, suppress
+        # the sender and retain the intent. This is not a retriable absence
+        # of effect and does not prove an atomic base CAS.
+        require(verify_no_native_integration_writer(self.graph, number, self.head, self.base) is True,
+                'NATIVE_WRITER_STATE_UNKNOWN')
         try:
             # Fixed native merge endpoint. Unlike gh pr merge on a merge
             # queue, this request cannot enqueue an automatic future merge.
@@ -302,9 +441,9 @@ class Transport:
         return True
 
 
-def fresh_candidate(number, head, base, comment, *, readers, selected_comment=None):
+def fresh_candidate(number, head, base, comment, *, readers, root=None, selected_comment=None):
     get_json, get_graphql = readers
-    tree = candidate_tree(get_json, number, head, base)
+    tree = candidate_tree(get_json, number, head, base, root=root)
     packet, _, _ = _github_review_packet_with_reader(REPO, number, readers=readers)
     pr, reviews, comments, verified = packet
     require((pr.get('head') or {}).get('sha') == head and (pr.get('base') or {}).get('sha') == base,
@@ -356,7 +495,7 @@ def observe_marker(locator, digest, *, readers, root):
     verify_native_pr(prior, number, head, base)
     require(prior.get('merged') is False and prior.get('state') == 'open', 'PR_SCOPE_ALREADY_TERMINAL')
     require(not os.path.lexists(intent_path(number, head)), 'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY')
-    tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers,
+    tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers, root=root,
                                           selected_comment=selected_comment)
     require(obs.get("scope_source") == locator, "MANAGER_SCOPE_SOURCE_LOCATOR_CHANGED")
     native_no_closures(get_graphql, number, head)
@@ -383,7 +522,7 @@ def run(number, head, base, comment, digest, *, readers, root, sender=gh, pre_re
     if prior.get('merged') is True:
         return {'status': 'ALREADY_MERGED_OBSERVED', 'applied': False, 'attempted': False,
                 'canonical_pr_ref': f'{REPO}#{number}', 'head_sha': head}
-    tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers)
+    tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers, root=root)
     transport = Transport(get_json, get_graphql, number, head, base, tree, digest, obs['owner_ref'], path, sender, pre_reserve_guard)
     try:
         outcome = execute_merge(Decision(**decision), transport, REPO)
