@@ -50,6 +50,64 @@ class ReconcilerTests(unittest.TestCase):
             ("AUTO_ADVANCE", "MERGE_PR"),
         )
 
+    def test_actual_partial_pr_advances_without_closing_owner(self):
+        # Micro-Chordbot #127: exact-head formal review/CI and scoped
+        # regression passed; Owner #84 was intentionally left open.
+        # https://github.com/kinoko34077/Micro-Chordbot/pull/127
+        # https://github.com/kinoko34077/Micro-Chordbot/issues/84#issuecomment-8209251538
+        head = "5539c142e0231c27cdb6d519c2c78149238e5216"
+        packet = base(
+            task_ref="kinoko34077/Micro-Chordbot#84", pr_number=127,
+            pr_head_sha=head, expected_head_sha=head,
+            acceptance_satisfied=False, pr_scope_acceptance_satisfied=True,
+        )
+        decision = dr.evaluate_pr(packet)
+        self.assertEqual((decision.disposition, decision.transition),
+                         ("AUTO_ADVANCE", "MERGE_PR"))
+        self.assertIn("PR_SCOPE_ACCEPTANCE_SATISFIED", decision.reason_codes)
+        self.assertEqual(decision.expected_head_sha, head)
+        merged = dr.evaluate_pr(dict(packet, pr_state="MERGED"))
+        self.assertEqual(merged.disposition, "NO_ACTION")
+        self.assertNotIn("CLOSE_OWNING_TASK", merged.actions)
+
+    def test_explicit_scope_acceptance_false_or_invalid_fails_closed(self):
+        for state in ("OPEN", "MERGED"):
+            for scope, expected in ((False, "NO_ACTION"), (None, "NEEDS_EVIDENCE"),
+                                    ("true", "NEEDS_EVIDENCE"), (1, "NEEDS_EVIDENCE")):
+                with self.subTest(state=state, scope=scope):
+                    decision = dr.evaluate_pr(base(pr_state=state,
+                        pr_scope_acceptance_satisfied=scope))
+                    self.assertEqual(decision.disposition, expected)
+                    self.assertIsNone(decision.transition)
+
+    def test_explicit_scope_does_not_bypass_existing_gates(self):
+        for overrides, expected in (
+            ({"human_gate": True}, "NEEDS_HUMAN"),
+            ({"external_wait": True}, "WAIT_EXTERNAL"),
+            ({"checks": "PENDING"}, "WAIT_EXTERNAL"),
+            ({"formal_review": "STALE"}, "NEEDS_EVIDENCE"),
+            ({"owning_blocker": True}, "NO_ACTION"),
+            ({"task_open": False}, "NO_ACTION"),
+            ({"acceptance_satisfied": None}, "NEEDS_EVIDENCE"),
+        ):
+            with self.subTest(overrides=overrides):
+                packet = base(acceptance_satisfied=False,
+                              pr_scope_acceptance_satisfied=True)
+                packet.update(overrides)
+                self.assertEqual(dr.evaluate_pr(packet).disposition, expected)
+
+    def test_explicit_owner_acceptance_still_required_for_postmerge(self):
+        decision = dr.evaluate_pr(base(pr_state="MERGED",
+            pr_scope_acceptance_satisfied=True, acceptance_satisfied=True))
+        self.assertEqual(decision.transition, "POST_MERGE_RECONCILE")
+        self.assertIn("CLOSE_OWNING_TASK", decision.actions)
+
+    def test_legacy_false_acceptance_still_blocks(self):
+        for state in ("OPEN", "MERGED"):
+            decision = dr.evaluate_pr(base(pr_state=state, acceptance_satisfied=False))
+            self.assertEqual(decision.disposition, "NO_ACTION")
+            self.assertEqual(decision.reason_codes, ("ACCEPTANCE_UNSATISFIED",))
+
     def test_pending_checks_wait_external(self):
         decision = dr.evaluate_pr(base(checks="PENDING"))
         self.assertEqual(decision.disposition, "WAIT_EXTERNAL")
