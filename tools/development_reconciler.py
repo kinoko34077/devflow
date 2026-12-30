@@ -100,6 +100,20 @@ def evaluate_pr(evidence: dict[str, Any]) -> Decision:
         return Decision("NEEDS_EVIDENCE", ("INCOMPLETE_EVIDENCE",))
 
     task_ref = str(evidence["task_ref"])
+    # Legacy callers supplied one acceptance observation for both transitions.
+    # A separately verified, bounded PR scope may be accepted while the owning
+    # task still has unfinished acceptance. Never infer scope acceptance from
+    # checks/review or use it to close the owning task.
+    explicit_pr_scope = "pr_scope_acceptance_satisfied" in evidence
+    owner_acceptance = evidence["acceptance_satisfied"]
+    pr_acceptance = evidence.get("pr_scope_acceptance_satisfied", owner_acceptance)
+    if type(owner_acceptance) is not bool or type(pr_acceptance) is not bool:
+        return Decision(
+            "NEEDS_EVIDENCE",
+            ("ACCEPTANCE_EVIDENCE_INVALID",),
+            task_ref=task_ref,
+        )
+    pr_reason = "PR_SCOPE_ACCEPTANCE" if explicit_pr_scope else "ACCEPTANCE"
     pr_head_sha = str(evidence["pr_head_sha"])
     expected_head_sha = str(evidence["expected_head_sha"])
     if (
@@ -187,15 +201,15 @@ def evaluate_pr(evidence: dict[str, Any]) -> Decision:
         if (
             evidence["owning_blocker"]
             or not evidence["task_open"]
-            or not evidence["acceptance_satisfied"]
+            or not pr_acceptance
         ):
             reasons = []
             if evidence["owning_blocker"]:
                 reasons.append("OWNING_TASK_BLOCKED")
             if not evidence["task_open"]:
                 reasons.append("OWNING_TASK_NOT_OPEN")
-            if not evidence["acceptance_satisfied"]:
-                reasons.append("ACCEPTANCE_UNSATISFIED")
+            if not pr_acceptance:
+                reasons.append(f"{pr_reason}_UNSATISFIED")
             return Decision("NO_ACTION", tuple(reasons), task_ref=task_ref)
 
         if evidence["mergeable"] is None:
@@ -211,7 +225,7 @@ def evaluate_pr(evidence: dict[str, Any]) -> Decision:
             (
                 "REQUIRED_CHECKS_PASS",
                 "FORMAL_REVIEW_FRESH",
-                "ACCEPTANCE_SATISFIED",
+                f"{pr_reason}_SATISFIED",
             ),
             transition="MERGE_PR",
             expected_head_sha=pr_head_sha,
@@ -220,7 +234,13 @@ def evaluate_pr(evidence: dict[str, Any]) -> Decision:
         )
 
     if state == "MERGED":
-        if not evidence["acceptance_satisfied"]:
+        if explicit_pr_scope and not pr_acceptance:
+            return Decision(
+                "NO_ACTION",
+                ("PR_SCOPE_ACCEPTANCE_UNSATISFIED",),
+                task_ref=task_ref,
+            )
+        if not owner_acceptance:
             return Decision(
                 "NO_ACTION",
                 ("ACCEPTANCE_UNSATISFIED",),

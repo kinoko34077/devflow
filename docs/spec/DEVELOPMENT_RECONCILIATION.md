@@ -44,6 +44,15 @@ The reconciler MUST reject an input whose `observed_identity` is not the request
 | Human/confirmation gates | explicit release/deploy/publication, credential/session/permission, destructive, shared-history, protected-gate or difficult-to-reverse condition | a trusted explicit gate is blocking even when all CI/review evidence passes |
 | External dependency | named provider/environment/manual condition and its current status | dependency must identify the condition and recheck signal; generic waiting is insufficient |
 
+### 2.1 部分PRとOwner全受入の分離
+
+既存 `evaluate_pr` の `acceptance_satisfied` はOwner Issue/Work Order全体の受入を表す。独立した部分PRでは、確定済みのbounded scopeとexact-headの必要な検証・review・実利用証拠を別途照合したproducerだけが、任意の `pr_scope_acceptance_satisfied` に厳密なbooleanを付与できる。CI/reviewの成功やPR本文の自己宣言から自動推定しない。
+
+- 未指定の旧packetは従来通りOwner受入を両遷移で使用する。明示値がfalseならscope未受入、null/不正型またはOwner受入不明なら `NEEDS_EVIDENCE`。
+- OPENでは明示scope受入がtrueなら、Owner全体が未完でも**他の既存前提が全て成立する範囲だけ** `MERGE_PR` 候補にできる。Owner blocker・未open・Human gate・外部待ち・CI/review・head・revert可能性等はそのまま。判定は実作用の承認・許可ではない。
+- MERGEDではscope受入trueだけではOwner完了・close・Current State/Control更新の根拠にしない。Owner全受入が未達なら `NO_ACTION`、明示scope未受入も `NO_ACTION`。既存の再観測・権限・実行境界を維持する。
+- 実例: [Micro-Chordbot PR #127](https://github.com/kinoko34077/Micro-Chordbot/pull/127) はAudioClock部分回帰・exact-head CI・正式review成功後に通常統合されたが、[Owner #84](https://github.com/kinoko34077/Micro-Chordbot/issues/84#issuecomment-8209251538) の全実機・聴感などは未受入でOPEN。両者を単一の真偽値に偽装しない。
+
 No global time-to-live is invented here. A producer must provide the applicable freshness policy or the result is `NEEDS_EVIDENCE`. For Manual Execution Sessions, `CLAIMED`/`RUNNING` becomes stale only after one hour with neither a trusted record update nor linked branch/PR/check activity after the recorded checkpoint; `WAITING` remains active while its named blocker exists, then follows the same rule.
 
 ## 3. Dispositions
@@ -79,7 +88,7 @@ A later rule never overrides an earlier evidence-integrity or safety boundary. R
 
 | Situation | Required conditions | Disposition | Bounded transition |
 | --- | --- | --- | --- |
-| Safe PR advance | owning task is open and acceptance is satisfied; PR is open; repository/PR/head identities match; required checks succeed for exact head; Formal Review is fresh for exact head; no unresolved blocking finding/thread; no explicit different-reviewer requirement; no human gate or external blocker | `AUTO_ADVANCE` | attempt the repository-approved merge/reconciliation using the expected head SHA; re-read before mutation |
+| Safe PR advance | owning task is open and the PR scope acceptance is satisfied (legacy: owning task acceptance); PR is open; repository/PR/head identities match; required checks succeed for exact head; Formal Review is fresh for exact head; no unresolved blocking finding/thread; no explicit different-reviewer requirement; no human gate or external blocker | `AUTO_ADVANCE` | attempt the repository-approved merge/reconciliation using the expected head SHA; re-read before mutation |
 | Different reviewer required | task/policy explicitly requires a different reviewer, and no qualifying fresh review exists for exact head | `NEEDS_REVIEWER` | publish one idempotent reviewer request containing task, PR, head and required evidence |
 | Stale/interrupted worker | #142/#144 stale rule is met and no newer trusted branch/PR/check activity supersedes the checkpoint | `NEEDS_RECOVERY` | publish recovery assessment/request; preserve the worker-owned Session Record and provenance |
 | Human gate | release/deploy/publication, credential/session/permission, destructive, shared-history, protected-gate or other difficult-to-reverse action is explicitly required | `NEEDS_HUMAN` | publish the exact decision required; do not perform or simulate the gated action |
