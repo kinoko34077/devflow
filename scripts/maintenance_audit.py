@@ -2220,7 +2220,11 @@ def _publish_maintenance(args: argparse.Namespace) -> int:
         )
         if selection.get("status") != "SELECTED":
             if selection.get("reason_code") == LEDGER_SOURCE_UNAVAILABLE:
-                _write({**selection, "applied": False}, args.output)
+                _write({
+                    **selection,
+                    "schema_version": "maintenance-catalog-publication.v1",
+                    "applied": False,
+                }, args.output)
                 return 2
             _write(selection, args.output)
             return 0

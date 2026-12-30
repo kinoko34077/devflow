@@ -239,6 +239,7 @@ class CatalogCollectionTests(unittest.TestCase):
         result = json.loads(out.getvalue())
         self.assertEqual(2, lists.call_count)
         self.assertEqual(2, rc)
+        self.assertEqual("maintenance-catalog-publication.v1", result["schema_version"])
         self.assertEqual(("NEEDS_EVIDENCE", "LEDGER_SOURCE_UNAVAILABLE"), (result["status"], result["reason_code"]))
         self.assertIs(result["applied"], False)
         publish.assert_not_called()
