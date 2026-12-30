@@ -1739,6 +1739,15 @@ class AgentInboxProjectionTests(unittest.TestCase):
         req = res["issues"][0]["requests"][0]
         self.assertEqual(req["source_message_id"], root["message_id"])
         self.assertEqual(req["reply_kinds_observed"], ["ANSWER"])
+        self.assertEqual(req["terminal_reply_refs"], [{
+            "reply_comment_id": 12,
+            "reply_message_id": answer["message_id"],
+            "in_reply_to": root["message_id"],
+            "exchange_id": root["exchange_id"],
+            "kind": "ANSWER",
+            "source_url": f"https://github.com/{REPO}/issues/21#issuecomment-12",
+            "actor_login_verified_only": True,
+        }])
         self.assertEqual(req["status"], "ANSWER_OBSERVED")
         self.assertEqual(req["expected_head"], "a" * 40)
         self.assertFalse(res["is_authoritative_assignment"])
@@ -1775,6 +1784,7 @@ class AgentInboxProjectionTests(unittest.TestCase):
             return result["issues"][0]["requests"]
 
         self.assertEqual(observed()[0]["status"], "PENDING_REPLY")
+        self.assertEqual(observed()[0]["terminal_reply_refs"], [])
         for kind, status in (("ANSWER", "ANSWER_OBSERVED"),
                              ("ACK", "ACK_OBSERVED"),
                              ("BLOCKED", "BLOCKED_OBSERVED")):
@@ -1782,6 +1792,8 @@ class AgentInboxProjectionTests(unittest.TestCase):
                 row = observed(reply(kind))[0]
                 self.assertEqual(row["status"], status)
                 self.assertEqual(row["reply_kinds_observed"], [kind])
+                refs = row["terminal_reply_refs"]
+                self.assertEqual([ref["kind"] for ref in refs], [] if kind == "ACK" else [kind])
                 self.assertEqual(row["expected_head"], "a" * 40)
         self.assertEqual(observed(reply(), recipient="claude-code"), [])
         for response, login in (
@@ -1797,6 +1809,7 @@ class AgentInboxProjectionTests(unittest.TestCase):
                 row = observed(response, login)[0]
                 self.assertEqual(row["status"], "PENDING_REPLY")
                 self.assertEqual(row["reply_kinds_observed"], [])
+                self.assertEqual(row["terminal_reply_refs"], [])
 
     def test_cooperative_cancel_request_and_receipt_are_not_task_completion(self):
         root = message()
@@ -1814,6 +1827,7 @@ class AgentInboxProjectionTests(unittest.TestCase):
         self.assertEqual(req["status"], "CANCEL_ACK_OBSERVED")
         self.assertEqual(req["cancellation_observation"], "CANCEL_ACK_OBSERVED")
         self.assertEqual(req["reply_kinds_observed"], [])
+        self.assertEqual(req["terminal_reply_refs"], [])
         self.assertEqual(after["issues"][0]["work_status"], "AWAITING_REVIEW")
         self.assertFalse(after["can_authorize_execution"])
 
@@ -1860,6 +1874,51 @@ class AgentInboxProjectionTests(unittest.TestCase):
         self.assertEqual(req["status"], "ANSWER_OBSERVED")
         self.assertEqual(req["cancellation_observation"], "CANCEL_REQUEST_OBSERVED")
         self.assertEqual(req["reply_kinds_observed"], ["ANSWER"])
+        self.assertEqual([ref["reply_comment_id"] for ref in req["terminal_reply_refs"]], [14])
+
+    def test_terminal_refs_preserve_multiple_observations_without_selecting_winner(self):
+        root = message()
+        replies = [dict(root, message_id=f"msg_terminal_ref_{i}",
+                        in_reply_to=root["message_id"], kind=kind,
+                        recipient="chatgpt", idempotency_key=f"kaep.terminal.ref.{i}",
+                        payload={"text": "private response content"})
+                   for i, kind in enumerate(("ANSWER", "BLOCKED", "ACK", "ANSWER"))]
+        # Input order is irrelevant; the existing codec provides stable comment order.
+        rows = [issue_comment(11, root)] + [issue_comment(12+i, r) for i, r in enumerate(replies)]
+        res = agent_inbox.build_agent_inbox(fake_work_view([task()]),
+            recipient="claude-code", comments_by_issue={21: list(reversed(rows))})
+        req = res["issues"][0]["requests"][0]
+        self.assertEqual(req["status"], "ANSWER_OBSERVED")  # legacy precedence unchanged
+        self.assertEqual(req["reply_kinds_observed"], ["ACK", "ANSWER", "BLOCKED"])
+        self.assertEqual([(r["reply_comment_id"], r["kind"]) for r in req["terminal_reply_refs"]],
+                         [(12, "ANSWER"), (13, "BLOCKED"), (15, "ANSWER")])
+        self.assertNotIn("private response content", json.dumps(res))
+        self.assertFalse(res["can_authorize_execution"])
+
+    def test_implementation_preview_terminal_refs_remain_non_authoritative(self):
+        from tools.kaep_reply_sender import make_reply
+
+        root, _ = make_request("[[]]", repository=REPO, issue=21, recipient="codex",
+                               intent="IMPLEMENT", request_key="kaep.impl.g0.terminal.refs",
+                               request_text="offline fixture", expected_head="a" * 40,
+                               expect_existing_actor=OWNER)
+        replies = [make_reply(json.dumps([[issue_comment(11, root)]]),
+                              repository=REPO, issue=21, parent_message_id=root["message_id"],
+                              kind=kind, response_text="offline result", expect_actor=OWNER,
+                              parent_recipient="codex")[0] for kind in ("RESULT", "BLOCKED")]
+        comments = [issue_comment(11, root), issue_comment(12, replies[0]),
+                    issue_comment(13, replies[1])]
+        projected, warnings = agent_inbox._issue_messages_for_recipients(
+            comments, repository=REPO, issue_number=21, recipients=("codex",),
+            expected_actor=OWNER, include_implementation_preview=True)
+        self.assertEqual(warnings, [])
+        row, = projected["codex"]
+        self.assertEqual(row["status"], "IMPLEMENTATION_CONFLICT_OBSERVED")
+        self.assertEqual([(r["reply_comment_id"], r["kind"]) for r in row["terminal_reply_refs"]],
+                         [(12, "RESULT"), (13, "BLOCKED")])
+        self.assertFalse(row["can_authorize_execution"])
+        self.assertEqual(row["head_freshness"], "NOT_REVALIDATED")
+        self.assertNotIn("offline result", json.dumps(row))
 
     def test_cancellation_does_not_affect_write_intent_or_other_root(self):
         root = message()
@@ -2325,6 +2384,8 @@ class KAEPReviewInboxTests(unittest.TestCase):
         self.assertEqual(req["intent"], "REVIEW")
         self.assertEqual(req["status"], "REVIEW_FEEDBACK_OBSERVED")
         self.assertEqual(req["reply_kinds_observed"], ["REVIEW_FEEDBACK"])
+        self.assertEqual([(r["reply_comment_id"], r["kind"]) for r in req["terminal_reply_refs"]],
+                         [(12, "REVIEW_FEEDBACK")])
         self.assertEqual(req["expected_head"], "a"*40)
         self.assertFalse(result["can_authorize_execution"])
         self.assertFalse(result["is_authoritative_assignment"])
