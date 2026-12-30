@@ -125,11 +125,63 @@ class EffectTests(unittest.TestCase):
     def merge(self,*args,**kwargs):
         self.pr.update(state='closed', merged=True, merge_commit_sha=MERGE)
 
-    def run_effect(self):
+    def run_effect(self, **kwargs):
         with patch.object(effect,'current_release'), patch.object(effect,'candidate_tree',return_value=TREE), \
              patch.object(effect,'_github_review_packet_with_reader',return_value=((self.pr,[],[],set()),self.get,self.graph)), \
              patch.object(effect,'evaluate'), patch.object(effect,'collect_scope_candidate',return_value=self.observation):
-            return effect.run(N,HEAD,BASE,COMMENT,DIGEST,readers=(self.get,lambda *_:self.graph),root=Path('.'),sender=self.sender)
+            return effect.run(N,HEAD,BASE,COMMENT,DIGEST,readers=(self.get,lambda *_:self.graph),root=Path('.'),sender=self.sender,**kwargs)
+
+    def test_pre_reserve_veto_no_intent_or_native_send(self):
+        veto=Mock(return_value=False)
+        result=self.run_effect(pre_reserve_guard=veto)
+        self.assertEqual(result['status'],'NEEDS_EVIDENCE')
+        self.assertFalse(result['attempted'])
+        veto.assert_called_once_with(effect.REPO,N,HEAD)
+        self.assertFalse(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+        self.sender.assert_not_called()
+
+    def test_pre_reserve_unknown_and_non_boolean_hold(self):
+        for veto in (Mock(side_effect=effect.Hold('cancelled')),Mock(side_effect=RuntimeError('unknown')),Mock(return_value='true')):
+            with self.subTest(veto=veto):
+                result=self.run_effect(pre_reserve_guard=veto)
+                self.assertFalse(result['attempted'])
+                self.assertFalse(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+                self.sender.assert_not_called()
+
+    def test_pre_reserve_callback_cannot_override_existing_gate(self):
+        veto=Mock(return_value=True)
+        self.graph['data']['repository']['pullRequest']['closingIssuesReferences']['totalCount']=1
+        self.assertFalse(self.run_effect(pre_reserve_guard=veto)['attempted'])
+        veto.assert_not_called();self.sender.assert_not_called()
+
+    def test_pre_reserve_true_and_native_head_changed_holds(self):
+        def changed(*_):
+            self.pr['head']['sha']='e'*40
+            return True
+        result=self.run_effect(pre_reserve_guard=changed)
+        self.assertFalse(result['attempted'])
+        self.assertFalse(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+        self.sender.assert_not_called()
+
+    def test_pre_reserve_concurrent_native_merge_or_closure_holds(self):
+        def merged(*_):
+            self.merge()
+            return True
+        self.assertFalse(self.run_effect(pre_reserve_guard=merged)['attempted'])
+        self.pr.update(state='open',merged=False)
+        def closure(*_):
+            self.graph['data']['repository']['pullRequest']['closingIssuesReferences']['totalCount']=1
+            return True
+        self.assertFalse(self.run_effect(pre_reserve_guard=closure)['attempted'])
+        self.assertFalse(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+        self.sender.assert_not_called()
+
+    def test_pre_reserve_true_normal_existing_effect(self):
+        veto=Mock(return_value=True)
+        result=self.run_effect(pre_reserve_guard=veto)
+        self.assertEqual(result['status'],'MERGE_CONFIRMED')
+        veto.assert_called_once_with(effect.REPO,N,HEAD)
+        self.sender.assert_called_once()
 
     def test_actual_kernel_and_readback(self):
         result=self.run_effect()

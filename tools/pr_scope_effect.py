@@ -244,10 +244,13 @@ def verify_effect_branch(get_json, base):
 
 
 class Transport:
-    def __init__(self, get_json, get_graphql, number, head, base, tree, digest, owner_ref, path, sender=gh):
+    def __init__(self, get_json, get_graphql, number, head, base, tree, digest, owner_ref, path, sender=gh, pre_reserve_guard=None):
         self.read, self.graph = get_json, get_graphql
         self.number, self.head, self.base, self.tree, self.digest, self.owner_ref = number, head, base, tree, digest, owner_ref
         self.sender = sender
+        # An already-authorized management caller may add a final veto; it
+        # cannot create permission or replace any existing source/native gate.
+        self.pre_reserve_guard = pre_reserve_guard
         self.path = path
         self.attempted = False
         self.merge_receipt = None
@@ -265,6 +268,20 @@ class Transport:
         authority_context(self.read, self.digest)
         native_no_closures(self.graph, number, self.head)
         verify_effect_branch(self.read, self.base)
+        if self.pre_reserve_guard is not None:
+            try:
+                admitted = self.pre_reserve_guard(repository, number, expected_head_sha)
+            except Exception:
+                raise Hold('MANAGER_PRE_RESERVE_VETO_UNAVAILABLE') from None
+            require(admitted is True, 'MANAGER_PRE_RESERVE_VETO')
+            # Recheck existing native/authority facts after the caller veto.
+            # The default explicit manager path is unchanged.
+            authority_context(self.read, self.digest)
+            native_no_closures(self.graph, number, self.head)
+            current = native_pr(self.read, number, self.head, self.base)
+            require(current.get('merged') is False and current.get('state') == 'open',
+                    'PR_STATE_OR_BASE_CHANGED')
+            verify_effect_branch(self.read, self.base)
         reserve_intent(self.path, {'repository': REPO, 'pr_number': number, 'head_sha': self.head,
                                    'base_sha': self.base, 'tree_sha': self.tree, 'owner_ref': self.owner_ref,
                                    'policy_sha256': self.digest, 'intent_created_at': datetime.now(timezone.utc).isoformat(),
@@ -343,7 +360,7 @@ def observe_marker(locator, digest, *, readers, root):
             'authority_boundary': 'SEPARATE_ORDINARY_MANAGER_AUTHORITY_AND_FRESH_EFFECT_REOBSERVATION_REQUIRED'}
 
 
-def run(number, head, base, comment, digest, *, readers, root, sender=gh):
+def run(number, head, base, comment, digest, *, readers, root, sender=gh, pre_reserve_guard=None):
     get_json, get_graphql = readers
     require(type(number) is int and number > 0 and type(comment) is int and comment > 0
             and isinstance(head, str) and SHA.fullmatch(head) and isinstance(base, str) and SHA.fullmatch(base),
@@ -357,7 +374,7 @@ def run(number, head, base, comment, digest, *, readers, root, sender=gh):
         return {'status': 'ALREADY_MERGED_OBSERVED', 'applied': False, 'attempted': False,
                 'canonical_pr_ref': f'{REPO}#{number}', 'head_sha': head}
     tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers)
-    transport = Transport(get_json, get_graphql, number, head, base, tree, digest, obs['owner_ref'], path, sender)
+    transport = Transport(get_json, get_graphql, number, head, base, tree, digest, obs['owner_ref'], path, sender, pre_reserve_guard)
     try:
         outcome = execute_merge(Decision(**decision), transport, REPO)
     except (Hold, OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, DevflowMCPError):
