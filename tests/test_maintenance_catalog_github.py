@@ -1,8 +1,11 @@
 import base64
+import io
 import json
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from tools import maintenance_github as mg
 
@@ -175,6 +178,41 @@ class CatalogCollectionTests(unittest.TestCase):
                 )
                 result = mg.collect_maintenance_selection(transport, REPO, CONTROL, "2026-10-07T00:00:00Z")
                 self.assertEqual(("NEEDS_EVIDENCE", code), (result["status"], result["reason_code"]))
+
+    def test_ledger_list_read_failure_is_typed_not_absent(self):
+        transport = FakeTransport(
+            baseline=self.baseline,
+            catalog={"content": self.catalog, "sha": "d" * 40},
+            issues=[],
+        )
+        with patch.object(transport, "list_issues", side_effect=mg.GitHubReadError("fixture 503")), \
+                patch.object(transport, "list_issue_comments") as history:
+            result = mg.collect_maintenance_selection(transport, REPO, CONTROL, "2026-10-07T00:00:00Z")
+        self.assertEqual(("NEEDS_EVIDENCE", "LEDGER_SOURCE_UNAVAILABLE"), (result["status"], result["reason_code"]))
+        self.assertNotIn("selected", result)
+        history.assert_not_called()
+
+    def test_mutation_cli_ledger_list_failure_preserves_nonzero_and_no_effect(self):
+        from scripts import maintenance_audit as cli
+
+        class Unavailable:
+            def list_issues(self, repository, state="open"):
+                raise mg.GitHubReadError("fixture 503")
+
+        common = ["--repository", REPO, "--control", "99", "--attempt-id", "fixture-attempt", "--apply"]
+        for command, extra, schema in (
+            ("publish-maintenance", [], "maintenance-catalog-publication.v1"),
+            ("withdraw-maintenance", [], "maintenance-catalog-publication.v1"),
+            ("complete-maintenance", ["--run-id", "audit:fixture", "--lens", "error-handling", "--result", "FINDINGS"], "maintenance-completion.v1"),
+        ):
+            with self.subTest(command=command), patch.object(cli, "_token_from_env", return_value="fixture"), \
+                    patch.object(cli, "_SyncCheckGitHubTransport", return_value=Unavailable()), redirect_stdout(io.StringIO()) as out:
+                rc = cli.main([command, *common, *extra])
+                result = json.loads(out.getvalue())
+                self.assertEqual(2, rc)
+                self.assertEqual(schema, result["schema_version"])
+                self.assertEqual("LEDGER_SOURCE_UNAVAILABLE", result["reason_code"])
+                self.assertIs(result["applied"], False)
 
     def test_only_trusted_ledger_comments_contribute_history(self):
         from tools.maintenance_ledger import RunRecord, render_run_comment
@@ -527,6 +565,22 @@ class PortfolioMaintenanceCollectionTests(unittest.TestCase):
             result["reason_code"],
         ))
         self.assertEqual("kinoko34077/b", result["repository"])
+
+    def test_portfolio_ledger_list_failure_does_not_select_another_repository(self):
+        transport = self.transport()
+        original = transport.list_issues
+
+        def list_issues(repository, state="open"):
+            if repository == "kinoko34077/b":
+                raise mg.GitHubReadError("fixture 503")
+            return original(repository, state)
+
+        with patch.object(transport, "list_issues", side_effect=list_issues):
+            result = mg.collect_maintenance_portfolio_selection(transport, self.controls, "2026-10-07T00:00:00Z")
+        self.assertEqual(("NEEDS_EVIDENCE", "LEDGER_SOURCE_UNAVAILABLE"), (result["status"], result["reason_code"]))
+        self.assertEqual("kinoko34077/b", result["repository"])
+        self.assertEqual("PORTFOLIO", result["selection_scope"])
+        self.assertNotIn("selected", result)
 
     def test_inactive_repository_is_filtered_before_global_scoring(self):
         result = mg.collect_maintenance_portfolio_selection(

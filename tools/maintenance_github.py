@@ -71,6 +71,7 @@ API_BASE = "https://api.github.com"
 DEVFLOW_REPOSITORY = "kinoko34077/devflow"
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 SUBSTANTIVE_AUDIT_RESULTS = frozenset({"CLEAN", "FINDINGS", "RECONCILED"})
+LEDGER_SOURCE_UNAVAILABLE = "LEDGER_SOURCE_UNAVAILABLE"
 CANDIDATE_BEGIN = "<!-- DEVFLOW_EXECUTION_CANDIDATES_V1_BEGIN -->"
 CANDIDATE_END = "<!-- DEVFLOW_EXECUTION_CANDIDATES_V1_END -->"
 _REF_RE = re.compile(
@@ -1290,9 +1291,15 @@ def find_maintenance_ledger(
     transport: Any,
     repository: str,
 ) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        issues = transport.list_issues(repository, state="open")
+    except GitHubReadError:
+        # Failed source acquisition is not evidence of an absent Ledger.
+        # Every selector/mutation caller uses the same typed failure boundary.
+        return None, LEDGER_SOURCE_UNAVAILABLE
     matches = [
         dict(item)
-        for item in transport.list_issues(repository, state="open")
+        for item in issues
         if isinstance(item, dict)
         and "pull_request" not in item
         and item.get("title") == MAINTENANCE_LEDGER_TITLE
