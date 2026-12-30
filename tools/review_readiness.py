@@ -286,7 +286,7 @@ def _latest_codex_summary(comments: list[dict[str, Any]]) -> dict[str, Any] | No
 
 def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
     tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]],
-    Callable[[str], Any],
+    Callable[[str], Any], Callable[[str, dict[str, Any]], Any],
 ]:
     """Return native review records and the same authenticated GET reader."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
@@ -326,6 +326,24 @@ def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
         with open_no_redirect(request, timeout=20) as response:
             return json.load(response)
 
+    def get_graphql(query: str, variables: dict[str, Any]) -> Any:
+        # Fixed internal queries only. Reuse the same authenticated GitHub
+        # surface for comment-edit and review-thread source observations.
+        if use_existing_gh:
+            command = ["gh", "api", "graphql", "--hostname", "github.com", "-f", f"query={query}"]
+            for key, value in variables.items():
+                if value is not None:
+                    command.extend(["-F" if key == "id" or type(value) is int else "-f", f"{key}={value}"])
+            response = subprocess.run(command, capture_output=True, text=True, check=True, timeout=20)
+            return json.loads(response.stdout)
+        data = json.dumps({"query": query, "variables": variables}).encode("utf-8")
+        request = urllib.request.Request(
+            require_github_api_url(f"{api}/graphql"), data=data,
+            headers={**headers, "Content-Type": "application/json"}, method="POST",
+        )
+        with open_no_redirect(request, timeout=20) as response:
+            return json.load(response)
+
     def trusted_bot_edit_history(comment: dict[str, Any]) -> bool:
         """Verify every edit via GitHub GraphQL, not only original REST author."""
         user = comment.get("user") or {}
@@ -348,25 +366,10 @@ def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
           }
         }
         """
-        data = json.dumps({"query": query, "variables": {"id": comment.get("node_id")}}).encode("utf-8")
         if not comment.get("node_id"):
             return False
         try:
-            if use_existing_gh:
-                response = subprocess.run(
-                    ["gh", "api", "graphql", "--hostname", "github.com",
-                     "-f", f"query={query}", "-F", f"id={comment['node_id']}"],
-                    capture_output=True, text=True, check=True, timeout=20,
-                )
-                packet = json.loads(response.stdout)
-            else:
-                request = urllib.request.Request(
-                    require_github_api_url(f"{api}/graphql"), data=data,
-                    headers={**headers, "Content-Type": "application/json"},
-                    method="POST",
-                )
-                with open_no_redirect(request, timeout=20) as response:
-                    packet = json.load(response)
+            packet = get_graphql(query, {"id": comment["node_id"]})
         except (OSError, ValueError, subprocess.SubprocessError):
             return False
         if not isinstance(packet, dict) or packet.get("errors"):
@@ -421,14 +424,14 @@ def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
             and _verified_codex_summary(summary, head_sha)
             and trusted_bot_edit_history(summary)):
         verified_bot_ids.add(summary["id"])
-    return (pr, reviews, comments, verified_bot_ids), get_json
+    return (pr, reviews, comments, verified_bot_ids), get_json, get_graphql
 
 
 def _github_review_packet(repository: str, pr_number: int) -> tuple[
     dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]
 ]:
     """Read only native REST source records; reusable outside GitHub Actions."""
-    packet, _ = _github_review_packet_with_reader(repository, pr_number)
+    packet, _, _ = _github_review_packet_with_reader(repository, pr_number)
     return packet
 
 
@@ -618,7 +621,7 @@ def main() -> int:
                                   "can_authorize_execution": False,
                                   "reason": "SCOPE_COLLECTOR_UNAVAILABLE"}))
                 return 2
-            packet, get_json = _github_review_packet_with_reader(args.repository, args.pr_number)
+            packet, get_json, get_graphql = _github_review_packet_with_reader(args.repository, args.pr_number)
             pr, reviews, comments, verified = packet
             result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
             body = str(pr.get("body") or "")
@@ -628,7 +631,8 @@ def main() -> int:
                 repository=args.repository, pr_number=args.pr_number,
                 comment_id=args.scope_acceptance_comment, pr=pr, readiness=result,
                 formal_required=formal, different_required=different,
-                get_json=get_json, now=datetime.now(timezone.utc),
+                get_json=get_json, get_graphql=get_graphql, native_reviews=reviews,
+                now=datetime.now(timezone.utc),
             )
             print(json.dumps(observation, ensure_ascii=True, separators=(",", ":")))
             return 0 if observation["status"] == "OBSERVED" else 2

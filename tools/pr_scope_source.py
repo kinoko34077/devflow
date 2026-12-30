@@ -209,9 +209,85 @@ def _required_checks(get_json, repository: str, branch: str, head: str) -> tuple
     return status, sorted(mapping)
 
 
+_REVIEW_THREADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequest(number: $number) {
+      number url headRefOid reviewDecision
+      reviewThreads(first: 100, after: $cursor) {
+        nodes { id isResolved }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def _native_review_blockers(native_reviews: list[dict], get_graphql, repository: str,
+                            pr_number: int, head: str) -> tuple[bool, bool]:
+    """Distinguish outstanding native review state from formal readiness."""
+    _require(isinstance(native_reviews, list), "NATIVE_REVIEWS_UNVERIFIED")
+    latest: dict[int, tuple[tuple[datetime, int], str]] = {}
+    for review in native_reviews:
+        _require(isinstance(review, dict) and review.get("state") in
+                 ("COMMENTED", "PENDING", "DISMISSED", "APPROVED", "CHANGES_REQUESTED"),
+                 "NATIVE_REVIEW_STATE_UNVERIFIED")
+        state = review["state"]
+        if state not in ("APPROVED", "CHANGES_REQUESTED"):
+            # A comment by another reviewer cannot clear a request. A
+            # dismissed review is itself no longer a decisive submission.
+            continue
+        actor = (review.get("user") or {}).get("id")
+        review_id = review.get("id")
+        _require(type(actor) is int and actor > 0 and type(review_id) is int and review_id > 0,
+                 "NATIVE_REVIEW_ACTOR_UNVERIFIED")
+        order = (_time(review.get("submitted_at")), review_id)
+        previous = latest.get(actor)
+        if previous is None or order > previous[0]:
+            latest[actor] = (order, state)
+    requests = any(state == "CHANGES_REQUESTED" for _, state in latest.values())
+    owner, name = repository.split("/", 1)
+    cursor, seen_cursors, seen_threads = None, set(), set()
+    decisions, unresolved = set(), False
+    for _ in range(20):
+        result = get_graphql(_REVIEW_THREADS_QUERY,
+                             {"owner": owner, "name": name, "number": pr_number, "cursor": cursor})
+        _require(isinstance(result, dict) and not result.get("errors"), "REVIEW_THREADS_UNAVAILABLE")
+        source = (result.get("data") or {}).get("repository") or {}
+        pull = source.get("pullRequest") or {}
+        _require(source.get("nameWithOwner") == repository and type(pull.get("number")) is int
+                 and pull["number"] == pr_number and pull.get("url") == f"{_WEB}{repository}/pull/{pr_number}"
+                 and pull.get("headRefOid") == head and "reviewDecision" in pull
+                 and pull["reviewDecision"] in (None, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"),
+                 "REVIEW_THREADS_IDENTITY_UNVERIFIED")
+        decisions.add(pull["reviewDecision"])
+        _require(len(decisions) == 1, "NATIVE_REVIEW_DECISION_CHANGED")
+        threads = pull.get("reviewThreads") or {}
+        page = threads.get("pageInfo") or {}
+        nodes = threads.get("nodes")
+        _require(isinstance(nodes, list) and type(page.get("hasNextPage")) is bool,
+                 "REVIEW_THREADS_INCOMPLETE")
+        for node in nodes:
+            _require(isinstance(node, dict) and isinstance(node.get("id"), str) and node["id"]
+                     and node["id"] not in seen_threads and type(node.get("isResolved")) is bool,
+                     "REVIEW_THREAD_STATE_UNVERIFIED")
+            seen_threads.add(node["id"])
+            unresolved |= not node["isResolved"]
+        if not page["hasNextPage"]:
+            return requests or "CHANGES_REQUESTED" in decisions, unresolved
+        cursor = page.get("endCursor")
+        _require(isinstance(cursor, str) and cursor and cursor not in seen_cursors,
+                 "REVIEW_THREADS_INCOMPLETE")
+        seen_cursors.add(cursor)
+    raise ScopeSourceError("REVIEW_THREADS_INCOMPLETE")
+
+
 def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
                             pr: dict[str, Any], readiness: Any, formal_required: bool,
                             different_required: bool, get_json: Callable[[str], Any],
+                            native_reviews: list[dict], get_graphql: Callable[[str, dict[str, Any]], Any],
                             now: datetime, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
     """Observe explicit scoped decision and native evidence, never execute a transition.
 
@@ -241,6 +317,15 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
         _require(formal_required is True and type(different_required) is bool
                  and readiness.ready is True and type(readiness.matched_review_id) is int,
                  "FORMAL_REVIEW_NOT_ESTABLISHED")
+        request_changes, unresolved_threads = _native_review_blockers(
+            native_reviews, get_graphql, repository, pr_number, head)
+        output["native_review_blockers"] = {"request_changes": request_changes,
+                                             "unresolved_threads": unresolved_threads}
+        # Native readiness alone is not proof of blocker resolution. With no
+        # explicit classification of unresolved threads, fail closed rather
+        # than invent a non-blocking finding.
+        _require(not unresolved_threads, "UNRESOLVED_REVIEW_THREADS_NEED_ASSESSMENT")
+        thread_observed_at = clock()
         decision_comment = _comment(get_json, owner_repo, owner_number, comment_id)
         created = decision_comment.get("created_at")
         _require(isinstance(created, str) and created == decision_comment.get("updated_at")
@@ -301,7 +386,7 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
                     "pr_number": pr_number, "pr_state": "OPEN", "pr_head_sha": head,
                     "expected_head_sha": head, "checks": checks, "formal_review": "PASS",
                     "different_reviewer_required": different_required, "different_reviewer": "PASS",
-                    "request_changes": False, "blocking_finding": False, "mergeable": True,
+                    "request_changes": request_changes, "blocking_finding": unresolved_threads, "mergeable": True,
                     "current_state_changed": False, "control_changed": False, "evidence_complete": True}
         decision = evaluate_pr(evidence, scope_acceptance_evidence=packet,
                                observed_issue_body_sha256=digest,
@@ -311,7 +396,8 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
         return {**output, "status": "NEEDS_EVIDENCE" if decision.disposition == "NEEDS_EVIDENCE" else "OBSERVED",
                 "owner_ref": task_ref, "owner_body_sha256": digest,
                 "scope_source": decision_comment["html_url"], "observed_at": owner_at.isoformat(),
-                "source_observed_at": {"review": now.isoformat(), "checks": checks_at.isoformat(),
+                "source_observed_at": {"review": now.isoformat(), "native_review_threads": thread_observed_at.isoformat(),
+                                       "checks": checks_at.isoformat(),
                                        "pr": pr_at.isoformat(), "owner_mailbox": mailbox_at.isoformat(),
                                        "owner_revision": owner_at.isoformat()},
                 "review_id": readiness.matched_review_id, "required_checks": required_checks,

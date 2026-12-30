@@ -72,13 +72,19 @@ class ScopeSourceTests(unittest.TestCase):
             data[f"{API}{OWNER}/issues/comments/5"], data[f"{API}{OWNER}/issues/comments/7"]]
         return pr,source,data
 
+    def thread_packet(self, *, threads=(), review_decision=None, head=HEAD):
+        return {"data":{"repository":{"nameWithOwner":REPO,"pullRequest":{
+            "number":PR,"url":f"{WEB}{REPO}/pull/{PR}","headRefOid":head,"reviewDecision":review_decision,
+            "reviewThreads":{"nodes":list(threads),"pageInfo":{"hasNextPage":False,"endCursor":None}}}}}}
+
     def run_fixture(self, pr, data, **overrides):
         def getter(url):
             return copy.deepcopy(data[url])
         args=dict(repository=REPO,pr_number=PR,comment_id=7,pr=pr,
                   readiness=ReadinessResult(True,"formal source",55),
                   formal_required=True,different_required=True,get_json=getter,
-                  now=NOW,clock=lambda:NOW)
+                  now=NOW,clock=lambda:NOW,native_reviews=[],
+                  get_graphql=lambda query,variables:self.thread_packet())
         args.update(overrides)
         return collect_scope_candidate(**args)
 
@@ -160,7 +166,8 @@ class ScopeSourceTests(unittest.TestCase):
             return copy.deepcopy(data[url])
         stream = StringIO()
         with mock.patch.object(review_readiness, "_github_review_packet_with_reader",
-                               return_value=((pr, [], [], set()), read)) as packet:
+                               return_value=((pr, [], [], set()), read,
+                                             lambda query,variables:self.thread_packet())) as packet:
             with mock.patch.object(review_readiness, "evaluate", return_value=ReadinessResult(True,"formal",55)):
                 with mock.patch("sys.argv", ["review_readiness", "--repository", REPO,
                                 "--pr-number", str(PR), "--scope-acceptance-comment", "7"]):
@@ -242,3 +249,45 @@ class ScopeSourceTests(unittest.TestCase):
         output=self.run_fixture(pr,data,get_json=getter)
         self.assertEqual(output["status"],"NEEDS_EVIDENCE")
         self.assertEqual(hits,2)
+
+
+    def test_natural_review_finding_request_changes_not_cleared_by_other_comment(self):
+        # Existing readiness can return ready for latest clean managed COMMENT
+        # despite another reviewer's older unresolved native request changes.
+        pr,_,data=self.fixture()
+        from tests.test_review_readiness import pr_body, review
+        pr["body"] += "\n" + pr_body(different_required="yes")
+        data[f"{API}{REPO}/pulls/{PR}"] = copy.deepcopy(pr)
+        reviews=[
+            {"id":1,"user":{"id":20},"state":"CHANGES_REQUESTED","submitted_at":"2026-12-30T04:18:00Z",
+             "commit_id":HEAD,"body":"needs changes"},
+            {**review(review_id=2, reviewer_system="Claude Code", reviewer_model="Sonnet"),
+             "user":{"id":21},"submitted_at":"2026-12-30T04:19:00Z"},
+        ]
+        readiness=review_readiness.evaluate(pr,reviews)
+        self.assertTrue(readiness.ready)  # Reproduce the P2 native readiness gap.
+        result=self.run_fixture(pr,data,native_reviews=reviews,readiness=readiness)
+        self.assertEqual(result["decision"]["disposition"],"NO_ACTION")
+        self.assertIn("REQUEST_CHANGES", result["decision"]["reason_codes"])
+        # Only a later decisive approval from the same reviewer supersedes.
+        reviews.append({"id":3,"user":{"id":20},"state":"APPROVED","submitted_at":"2026-12-30T04:19:30Z"})
+        self.assertEqual(self.run_fixture(pr,data,native_reviews=reviews,readiness=readiness)["decision"]["transition"],"MERGE_PR")
+
+    def test_unresolved_threads_or_missing_graphql_never_assume_no_blockers(self):
+        pr,_,data=self.fixture()
+        for result in (
+            self.thread_packet(threads=[{"id":"T1","isResolved":False}]),
+            self.thread_packet(head="c"*40),
+            {"errors":[{}]},
+        ):
+            with self.subTest(result=result):
+                output=self.run_fixture(pr,data,get_graphql=lambda query,variables:result)
+                self.assertEqual(output["status"],"NEEDS_EVIDENCE")
+                self.assertFalse(output["can_authorize_execution"])
+        output=self.run_fixture(pr,data,get_graphql=lambda query,variables:self.thread_packet(review_decision="CHANGES_REQUESTED"))
+        self.assertEqual(output["decision"]["disposition"],"NO_ACTION")
+        self.assertTrue(output["native_review_blockers"]["request_changes"])
+        partial=self.thread_packet()
+        partial["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"]["hasNextPage"]=True
+        self.assertEqual(self.run_fixture(pr,data,get_graphql=lambda q,v:partial)["status"],"NEEDS_EVIDENCE")
+        self.assertEqual(self.run_fixture(pr,data,native_reviews=[{"state":"CHANGES_REQUESTED"}])["status"],"NEEDS_EVIDENCE")
