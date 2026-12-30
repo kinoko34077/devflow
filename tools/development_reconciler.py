@@ -307,6 +307,7 @@ def evaluate_pr(
                 actions=tuple(actions),
                 pr_number=evidence["pr_number"],
                 task_ref=task_ref,
+                pr_ref=typed_pr_ref,
             )
         return Decision(
             "NO_ACTION",
@@ -439,6 +440,7 @@ def execute_post_merge(
     if (
         str(observed["task_ref"]) != decision.task_ref
         or observed["pr_number"] != decision.pr_number
+        or (decision.pr_ref is not None and observed.get("pr_ref") != decision.pr_ref)
         or str(observed["pr_head_sha"]) != decision.expected_head_sha
         or observed["pr_merged"] is not True
     ):
