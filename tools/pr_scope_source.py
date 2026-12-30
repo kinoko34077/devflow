@@ -86,11 +86,12 @@ def _resolve_marked_comment(current: dict, issue_number: int) -> tuple[int, str]
     return int(source["pr_ref"].rsplit("#", 1)[1]), source["pr_head_sha"]
 
 
-def locate_manager_scope_marker(locator: str, get_json: Callable[[str], Any]) -> tuple[int, int, str]:
+def locate_manager_scope_marker(locator: str, get_json: Callable[[str], Any]) -> tuple[int, int, str, dict]:
     """Resolve a locator, not a notification body, to the current typed original.
 
     No event context, actor authority or effect permission is inferred from a
-    URL. The caller still observes the original Owner/PR/review/CI separately.
+    URL. The caller reuses this original comment within the same observation;
+    the collector still rebinds it to the complete current Owner mailbox.
     """
     match = re.fullmatch(re.escape(f"{_WEB}{_EVENT_REPOSITORY}/issues/")
                          + r"([1-9][0-9]*)#issuecomment-([1-9][0-9]*)", locator) if isinstance(locator, str) else None
@@ -98,7 +99,7 @@ def locate_manager_scope_marker(locator: str, get_json: Callable[[str], Any]) ->
     issue_number, comment_id = map(int, match.groups())
     current = _comment(get_json, _EVENT_REPOSITORY, issue_number, comment_id)
     number, head = _resolve_marked_comment(current, issue_number)
-    return number, comment_id, head
+    return number, comment_id, head, current
 
 
 def locate_scope_event(event: Any, env: dict[str, str],
