@@ -1095,6 +1095,9 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             "requires_user_confirmation": True, "external_wait": True,
             "blocked_by": ["kinoko34077/devflow#801"],
             "next_action_tag": "WAIT_EXTERNAL",
+            "priority": "P1", "risk": "HIGH",
+            "work_order_ref": "kinoko34077/devflow#869",
+            "implementation_ref": "https://github.com/kinoko34077/demo/commit/" + "a" * 40,
         }
         source_issue["body"] = repository_projection.render_issue_metadata_v1(payload)
         untrusted = self._task_issue(8, author_association="NONE")
@@ -1125,6 +1128,14 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
             {key: exact["task_record"][key] for key in gates}, gates,
         )
         self.assertFalse(exact["can_authorize_execution"])
+        expected_selection = {key: payload[key] for key in (
+            "priority", "risk", "work_order_ref", "implementation_ref",
+        )}
+        self.assertEqual(result["task_records"][0]["source_selection"], expected_selection)
+        self.assertEqual(exact["task_record"]["source_selection"], expected_selection)
+        # The M1 projection used for cache identity is deliberately unchanged.
+        projection = service.get_repository_projection("demo")
+        self.assertNotIn("source_selection", projection["task_records"][0])
         unknown = service.get_scoped_task_read("demo", 8)
         self.assertIsNone(unknown["task_record"])
         self.assertFalse(unknown["can_authorize_execution"])
@@ -1141,6 +1152,7 @@ class RepositoryProjectionMCPTests(unittest.TestCase):
         ):
             self.assertIsNone(out[field])
         self.assertIsNone(out["work_status"])
+        self.assertIsNone(devflow_mcp_core.DevflowService._task_read_dict(record)["source_selection"])
 
     def test_m3_parallel_read_keeps_manual_and_machine_without_double_authority(self):
         control = self._control("demo", 70)
