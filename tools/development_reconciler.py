@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from datetime import datetime
+from typing import Any, Mapping, Protocol
+
+try:
+    from .acceptance_evidence_preflight import acceptance_preflight
+except ImportError:  # direct module execution
+    from acceptance_evidence_preflight import acceptance_preflight
 
 
 VALID_SHA_LEN = 40
@@ -69,7 +75,19 @@ def _invalid_sha(value: str) -> bool:
     )
 
 
-def evaluate_pr(evidence: dict[str, Any]) -> Decision:
+def evaluate_pr(
+    evidence: dict[str, Any], *,
+    scope_acceptance_evidence: Mapping[str, Any] | None = None,
+    observed_issue_body_sha256: str | None = None,
+    observed_pr_ref: str | None = None,
+    now: datetime | None = None,
+) -> Decision:
+    """Evaluate validated facts; the typed scope route reuses acceptance preflight.
+
+    Collectors remain responsible for authentic current source, review/CI, and
+    the existing permission boundary. With no typed arguments, preserve the
+    legacy and separately prevalidated boolean paths.
+    """
     required = (
         "task_ref",
         "task_kind",
@@ -113,7 +131,6 @@ def evaluate_pr(evidence: dict[str, Any]) -> Decision:
             ("ACCEPTANCE_EVIDENCE_INVALID",),
             task_ref=task_ref,
         )
-    pr_reason = "PR_SCOPE_ACCEPTANCE" if explicit_pr_scope else "ACCEPTANCE"
     pr_head_sha = str(evidence["pr_head_sha"])
     expected_head_sha = str(evidence["expected_head_sha"])
     if (
@@ -126,6 +143,30 @@ def evaluate_pr(evidence: dict[str, Any]) -> Decision:
             ("HEAD_IDENTITY_MISMATCH",),
             task_ref=task_ref,
         )
+
+    typed_scope = any(value is not None for value in (
+        scope_acceptance_evidence, observed_issue_body_sha256, observed_pr_ref, now,
+    ))
+    if typed_scope:
+        if explicit_pr_scope:
+            return Decision("NEEDS_EVIDENCE", ("AMBIGUOUS_PR_SCOPE_ACCEPTANCE",),
+                            task_ref=task_ref)
+        if (not isinstance(observed_pr_ref, str)
+                or type(evidence["pr_number"]) is not int
+                or observed_pr_ref.rpartition("#")[2] != str(evidence["pr_number"])):
+            return Decision("NEEDS_EVIDENCE", ("PR_SCOPE_REF_MISMATCH",),
+                            task_ref=task_ref)
+        scope = acceptance_preflight(
+            scope_acceptance_evidence, task_ref=task_ref,
+            observed_issue_body_sha256=observed_issue_body_sha256, now=now,
+            observed_pr_ref=observed_pr_ref, observed_pr_head_sha=pr_head_sha,
+        )
+        if (scope.get("evidence_complete") is not True
+                or type(scope.get("pr_scope_acceptance_satisfied")) is not bool):
+            return Decision("NEEDS_EVIDENCE", (scope["reason"],), task_ref=task_ref)
+        explicit_pr_scope = True
+        pr_acceptance = scope["pr_scope_acceptance_satisfied"]
+    pr_reason = "PR_SCOPE_ACCEPTANCE" if explicit_pr_scope else "ACCEPTANCE"
 
     if evidence["human_gate"] or not evidence["revertible"]:
         return Decision(

@@ -7,6 +7,7 @@ from tools.acceptance_evidence_preflight import (
     outcome_observation_preflight,
 )
 from tools.development_reconciler import evaluate_pr
+from tests.test_development_reconciler import base
 
 TASK = "kinoko34077/devflow#798"
 BODY = "Current owning Issue body: local MCP accepted; Inbox completeness excluded"
@@ -88,6 +89,99 @@ class AcceptanceEvidenceTests(unittest.TestCase):
         decision = evaluate_pr(pr)
         self.assertEqual(decision.disposition, "NO_ACTION")
         self.assertIsNone(decision.transition)
+
+
+class PRScopeEvidenceTests(unittest.TestCase):
+    # Entirely synthetic positive packet: no live acceptance or action.
+    PR_REF = "kinoko34077/devflow#799"
+    HEAD = "a" * 40
+    NOW = datetime(2026, 10, 27, 0, 5, tzinfo=timezone.utc)
+
+    def typed(self, **overrides):
+        return proof(pr_ref=self.PR_REF, pr_head_sha=self.HEAD, **overrides)
+
+    def assess(self, packet, **overrides):
+        args = dict(task_ref=TASK, observed_issue_body_sha256=SHA,
+                    now=self.NOW, observed_pr_ref=self.PR_REF,
+                    observed_pr_head_sha=self.HEAD)
+        args.update(overrides)
+        return acceptance_preflight(packet, **args)
+
+    def decision(self, packet, *, state="OPEN", **overrides):
+        evidence = base(task_ref=TASK, pr_number=799, pr_state=state,
+                        pr_head_sha=self.HEAD, expected_head_sha=self.HEAD,
+                        acceptance_satisfied=False)
+        evidence.update(overrides)
+        return evaluate_pr(evidence, scope_acceptance_evidence=packet,
+                           observed_issue_body_sha256=SHA,
+                           observed_pr_ref=self.PR_REF, now=self.NOW)
+
+    def test_exact_typed_scope_projects_only_pr_acceptance(self):
+        result = self.assess(self.typed())
+        self.assertTrue(result["pr_scope_acceptance_satisfied"])
+        self.assertFalse(result["acceptance_satisfied"])
+        self.assertEqual((result["pr_ref"], result["pr_head_sha"]),
+                         (self.PR_REF, self.HEAD))
+        self.assertEqual(self.decision(self.typed()).transition, "MERGE_PR")
+        merged = self.decision(self.typed(), state="MERGED")
+        self.assertEqual(merged.disposition, "NO_ACTION")
+        self.assertNotIn("CLOSE_OWNING_TASK", merged.actions)
+
+    def test_binding_and_existing_provenance_fail_closed(self):
+        cases = (
+            proof(), # legacy owner-only scope packet cannot be reused for PR
+            {**self.typed(), "pr_ref": "kinoko34077/other#799"},
+            {**self.typed(), "pr_head_sha": "b" * 40},
+            {**self.typed(), "issue_body_sha256": "b" * 64},
+            {**self.typed(), "decision_authorized": False},
+            {**self.typed(), "source_verified": False},
+            {**self.typed(), "source_complete": False},
+            {**self.typed(), "status": "UNKNOWN"},
+            {**self.typed(), "status": []},
+            {**self.typed(), "source_verified": "true"},
+        )
+        for packet in cases:
+            with self.subTest(packet=packet):
+                result = self.assess(packet)
+                self.assertFalse(result["evidence_complete"])
+                self.assertNotIn("pr_scope_acceptance_satisfied", result)
+                self.assertEqual(self.decision(packet).disposition, "NEEDS_EVIDENCE")
+
+    def test_explicit_negative_and_independent_pr_gates(self):
+        negative = self.typed(status="UNSATISFIED")
+        self.assertFalse(self.assess(negative)["pr_scope_acceptance_satisfied"])
+        self.assertEqual(self.decision(negative).disposition, "NO_ACTION")
+        for overrides, expected in (
+            ({"formal_review": "STALE"}, "NEEDS_EVIDENCE"),
+            ({"checks": "PENDING"}, "WAIT_EXTERNAL"),
+            ({"human_gate": True}, "NEEDS_HUMAN"),
+            ({"pr_number": 800}, "NEEDS_EVIDENCE"),
+            ({"pr_scope_acceptance_satisfied": True}, "NEEDS_EVIDENCE"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self.decision(self.typed(), **overrides).disposition,
+                                 expected)
+
+    def test_bound_packet_without_independent_observed_pr_is_not_legacy(self):
+        result = acceptance_preflight(self.typed(), task_ref=TASK,
+                      observed_issue_body_sha256=SHA, now=self.NOW)
+        self.assertFalse(result["evidence_complete"])
+
+    def test_real_partial_pr_prose_cannot_be_promoted_to_typed_decision(self):
+        # Actual #127 merged, #84 OPEN; owner body hash observed 2026-12-30.
+        # Owner comments 8209100904/8209251538 are free text, not typed input.
+        head = "5539c142e0231c27cdb6d519c2c78149238e5216"
+        evidence = base(task_ref="kinoko34077/Micro-Chordbot#84", pr_number=127,
+                        pr_head_sha=head, expected_head_sha=head,
+                        pr_state="MERGED", acceptance_satisfied=False)
+        decision = evaluate_pr(evidence,
+            observed_issue_body_sha256="82c541f6d28768fffa417fc20f2feae771f6b733520c5b69d364705012df2288",
+            observed_pr_ref="kinoko34077/Micro-Chordbot#127",
+            scope_acceptance_evidence=None,
+            now=datetime(2026, 12, 30, 4, 12, tzinfo=timezone.utc))
+        self.assertEqual(decision.disposition, "NEEDS_EVIDENCE")
+        self.assertIsNone(decision.transition)
+        self.assertFalse(decision.actions)
 
 
 class OutcomeObservationPreflightTests(unittest.TestCase):
