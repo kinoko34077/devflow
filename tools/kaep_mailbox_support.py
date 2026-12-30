@@ -6,11 +6,14 @@ write permission.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
 from typing import Any
 
+from devflow_mapped_read import MappedReadError, parse_utc_timestamp
+from tools.kaep_link_validation import owner_comment_url
 from tools.github_issue_trust import is_trusted_principal
 from tools.kaep_inbox_reader import (
     InvalidMessage, MAX_RESPONSE_BYTES, REPOSITORY, parse_pages,
@@ -94,15 +97,15 @@ def post_comment(*, repository: str, issue: int, body: str, run_func=None) -> in
     return info["id"]
 
 
-def post_and_verify(
+def _post_and_observe(
     *, repository: str, issue: int, message: dict[str, Any],
     post_func, fetch_func, expected_post_actor: str,
-) -> int:
-    """POST once and confirm exact message, actor, and mailbox readback."""
+) -> tuple[int, str, str]:
+    """POST once and retain the same verified native readback."""
     if type(expected_post_actor) is not str or not ACTOR.fullmatch(expected_post_actor):
         fail("INVALID_POST_ACTOR")
-    posted_id = post_func(repository=repository, issue=issue,
-                          body=encode_comment(message))
+    posted_body = encode_comment(message)
+    posted_id = post_func(repository=repository, issue=issue, body=posted_body)
     after = fetch_func(repository, issue)
     comments, observed = mailbox(after, repository=repository, issue=issue)
     exact = [(cid, msg) for cid, msg in observed if cid == posted_id and
@@ -113,6 +116,64 @@ def post_and_verify(
     actors = {comment["id"]: comment for comment in comments}
     if not matching_actor(actors[posted_id], expected_post_actor):
         fail("READBACK_ACTOR_MISMATCH")
-    return posted_id
+    return posted_id, after, posted_body
 
 
+
+
+def post_and_verify(
+    *, repository: str, issue: int, message: dict[str, Any],
+    post_func, fetch_func, expected_post_actor: str,
+) -> int:
+    """Preserve the existing transport-only integer result."""
+    cid, _, _ = _post_and_observe(
+        repository=repository, issue=issue, message=message,
+        post_func=post_func, fetch_func=fetch_func,
+        expected_post_actor=expected_post_actor,
+    )
+    return cid
+
+
+def _source_revision_receipt(
+    after: str, *, repository: str, issue: int, cid: int, posted_body: str,
+) -> dict[str, Any] | None:
+    # _post_and_observe already validated every page, identity and message.
+    # Only project native revision fields from those same captured bytes.
+    row = next((row for page in json.loads(after) for row in page
+                if row["id"] == cid), None)
+    if row is None or row["body"] != posted_body or not is_trusted_principal(row):
+        return None
+    url = owner_comment_url(repository, issue, cid)
+    issue_url = f"https://api.github.com/repos/{repository}/issues/{issue}"
+    created, updated = row.get("created_at"), row.get("updated_at")
+    if (row.get("html_url") != url or row.get("issue_url") != issue_url
+            or created != updated):
+        return None
+    try:
+        parse_utc_timestamp(created, seconds_only=True)
+    except MappedReadError:
+        return None
+    return {
+        "comment_id": cid, "comment_url": url, "issue_url": issue_url,
+        "body_sha256": hashlib.sha256(posted_body.encode("utf-8")).hexdigest(),
+        "actor_id": row["user"]["id"], "created_at": created, "updated_at": updated,
+    }
+
+
+def post_and_verify_source_receipt(
+    *, repository: str, issue: int, message: dict[str, Any],
+    post_func, fetch_func, expected_post_actor: str,
+) -> tuple[int, dict[str, Any] | None]:
+    """Return optional new owner READ_ONLY REQUEST source proof, not authority."""
+    cid, after, body = _post_and_observe(
+        repository=repository, issue=issue, message=message,
+        post_func=post_func, fetch_func=fetch_func,
+        expected_post_actor=expected_post_actor,
+    )
+    receipt = None
+    if (message["kind"] == "REQUEST" and message["intent"] in {"ANALYZE", "REPORT"}
+            and message["scope"]["effect"] == "READ_ONLY"):
+        receipt = _source_revision_receipt(
+            after, repository=repository, issue=issue, cid=cid, posted_body=body,
+        )
+    return cid, receipt
