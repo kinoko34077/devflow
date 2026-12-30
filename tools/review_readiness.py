@@ -284,15 +284,8 @@ def _latest_codex_summary(comments: list[dict[str, Any]]) -> dict[str, Any] | No
                                       int(c.get("id") or 0)))
 
 
-def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
-    tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]],
-    Callable[[str], Any], Callable[[str, dict[str, Any]], Any],
-]:
-    """Return native review records and the same authenticated GET reader."""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
-        raise ValueError("repository must be owner/name")
-    if type(pr_number) is not int or pr_number < 1:
-        raise ValueError("PR number must be positive")
+def _github_source_readers() -> tuple[Callable[[str], Any], Callable[[str, dict[str, Any]], Any]]:
+    """The existing authenticated GitHub read surfaces, shared by scoped entry points."""
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     use_existing_gh = not bool(token)
     api = os.environ.get("GH_API_URL", "https://api.github.com").rstrip("/")
@@ -302,8 +295,6 @@ def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
             raise ValueError("GitHub API destination rejected")
     except ValueError:
         raise ValueError("GH_API_URL must be https://api.github.com") from None
-    parts = repository.split("/")
-    base = f"{api}/repos/{urllib.parse.quote(parts[0])}/{urllib.parse.quote(parts[1])}"
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
@@ -343,6 +334,25 @@ def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
         )
         with open_no_redirect(request, timeout=20) as response:
             return json.load(response)
+
+    return get_json, get_graphql
+
+
+def _github_review_packet_with_reader(
+    repository: str, pr_number: int, *,
+    readers: tuple[Callable[[str], Any], Callable[[str, dict[str, Any]], Any]] | None = None,
+) -> tuple[
+    tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]],
+    Callable[[str], Any], Callable[[str, dict[str, Any]], Any],
+]:
+    """Return native review records and the same authenticated read surfaces."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError("repository must be owner/name")
+    if type(pr_number) is not int or pr_number < 1:
+        raise ValueError("PR number must be positive")
+    parts = repository.split("/")
+    base = f"https://api.github.com/repos/{urllib.parse.quote(parts[0])}/{urllib.parse.quote(parts[1])}"
+    get_json, get_graphql = readers if readers is not None else _github_source_readers()
 
     def trusted_bot_edit_history(comment: dict[str, Any]) -> bool:
         """Verify every edit via GitHub GraphQL, not only original REST author."""
@@ -604,36 +614,69 @@ def main() -> int:
     parser.add_argument("--pr-number", type=int, help="PR number for REST mode")
     parser.add_argument("--scope-acceptance-comment", type=int,
                         help="Optional live read-only typed Owner scope decision comment ID; never authorizes a merge.")
+    parser.add_argument("--scope-acceptance-event", action="store_true",
+                        help="Observe the existing trusted public Owner issue_comment event, read-only.")
     args = parser.parse_args()
 
     try:
-        if args.scope_acceptance_comment is not None:
-            if (args.repository is None or args.pr_number is None
+        if args.scope_acceptance_comment is not None or args.scope_acceptance_event:
+            if args.scope_acceptance_event:
+                if (args.repository is not None or args.pr_number is not None
+                        or args.scope_acceptance_comment is not None
+                        or args.pr_json or args.reviews_json or args.comments_json):
+                    parser.error("scope event mode reads only the existing authenticated event context")
+            elif (args.repository is None or args.pr_number is None
                     or args.pr_json or args.reviews_json or args.comments_json
                     or args.scope_acceptance_comment < 1):
                 parser.error("scope observation requires live repository, PR number and positive Owner comment ID")
-            # Only the explicit management observation path imports the existing
-            # reconciler; ordinary advisory workflow behavior is unchanged.
+            # The default advisory path retains its original dependencies.
             try:
-                from tools.pr_scope_source import collect_scope_candidate
+                from tools.pr_scope_source import collect_scope_candidate, locate_scope_event, ScopeSourceError
+                from tools.control_semantic_postmerge_event import EVENT_MAX_BYTES
+                from tools.marker_json import _reject_duplicate_json_keys
             except ImportError:
                 print(json.dumps({"status": "NEEDS_EVIDENCE", "read_only": True,
                                   "can_authorize_execution": False,
                                   "reason": "SCOPE_COLLECTOR_UNAVAILABLE"}))
                 return 2
-            packet, get_json, get_graphql = _github_review_packet_with_reader(args.repository, args.pr_number)
+            selected = None
+            if args.scope_acceptance_event:
+                path = os.environ.get("GITHUB_EVENT_PATH")
+                if not path:
+                    raise ValueError("event path missing")
+                with Path(path).open("rb") as event_file:
+                    raw = event_file.read(EVENT_MAX_BYTES + 1)
+                if len(raw) > EVENT_MAX_BYTES:
+                    raise ValueError("event payload too large")
+                event = json.loads(raw, object_pairs_hook=lambda pairs:
+                                   _reject_duplicate_json_keys(pairs, label="scope event"))
+                readers = _github_source_readers()
+                try:
+                    repository, pr_number, comment_id, selected = locate_scope_event(event, os.environ, readers[0])
+                except ScopeSourceError as exc:
+                    print(json.dumps({"status": "NEEDS_EVIDENCE", "read_only": True,
+                                      "can_authorize_execution": False, "reason": str(exc)}))
+                    return 2
+                packet, get_json, get_graphql = _github_review_packet_with_reader(
+                    repository, pr_number, readers=readers)
+            else:
+                repository, pr_number = args.repository, args.pr_number
+                comment_id = args.scope_acceptance_comment
+                packet, get_json, get_graphql = _github_review_packet_with_reader(repository, pr_number)
             pr, reviews, comments, verified = packet
             result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
             body = str(pr.get("body") or "")
             formal, _ = _yes_no_field(body, "Formal review required")
             different, _ = _yes_no_field(body, "Different reviewer required")
             observation = collect_scope_candidate(
-                repository=args.repository, pr_number=args.pr_number,
-                comment_id=args.scope_acceptance_comment, pr=pr, readiness=result,
+                repository=repository, pr_number=pr_number,
+                comment_id=comment_id, pr=pr, readiness=result,
                 formal_required=formal, different_required=different,
                 get_json=get_json, get_graphql=get_graphql, native_reviews=reviews,
-                now=datetime.now(timezone.utc),
+                now=datetime.now(timezone.utc), selected_comment=selected,
             )
+            if args.scope_acceptance_event:
+                observation["entry"] = "trusted_owner_issue_comment"
             print(json.dumps(observation, ensure_ascii=True, separators=(",", ":")))
             return 0 if observation["status"] == "OBSERVED" else 2
         if args.repository is not None or args.pr_number is not None:
@@ -661,7 +704,7 @@ def main() -> int:
             raise ValueError("PR/reviews/comments source JSON has invalid structure")
         result = evaluate(pr, reviews, comments, verified_codex_ids=verified_bot_ids)
     except (ValueError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-        if args.scope_acceptance_comment is not None:
+        if args.scope_acceptance_comment is not None or args.scope_acceptance_event:
             print(json.dumps({"status": "NEEDS_EVIDENCE", "read_only": True,
                               "can_authorize_execution": False,
                               "reason": "SCOPE_SOURCE_UNAVAILABLE_OR_INVALID"}))
