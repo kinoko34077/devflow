@@ -6,6 +6,13 @@ turns those observations into the identity/profile fields of a
 ``chat-worker-bootstrap-request.v1`` request.  Tags come only from probes
 that passed.  The provider or model name never grants a tag.
 
+This module also provides ``project_python_capabilities``, a pure,
+source-only projection for an isolated local native worker that is not one
+of the chat bootstrap identities.  It reuses the same PROBES mapping,
+reports only verified-true tags, distinguishes explicit false from
+missing/unknown, keeps tool surfaces separate, and can never grant
+bootstrap identity, provider launch, Claim or execution authority.
+
 Normative spec: ``docs/spec/CHAT_WORKER_PROFILES.md``.
 """
 
@@ -152,3 +159,35 @@ def build_request(
     if "review_provenance" in request:
         request["review_provenance"] = normalized["review_provenance"]
     return request
+
+class ProjectionError(ProfileError):
+    pass
+
+
+def project_python_capabilities(probes: object) -> dict[str, list[str]]:
+    """Project supplied probe observations without constructing a worker request.
+
+    Only explicitly true known probes yield tags. False and absent probes
+    remain distinguishable by probe name, and malformed or contradictory
+    observations fail closed. The caller must gather the evidence; this
+    projection never supplies worker identity, admission or execution rights.
+    """
+    if not isinstance(probes, dict):
+        raise ProjectionError("probes must be an object of probe -> boolean")
+    if any(not isinstance(probe, str) or probe not in PROBES for probe in probes):
+        raise ProjectionError("unknown probes")
+    if any(type(value) is not bool for value in probes.values()):
+        raise ProjectionError("probe results must be booleans")
+
+    fields: dict[str, list[str]] = {"capabilities": [], "environment": [], "tool_surfaces": []}
+    for probe, (field, tag) in PROBES.items():
+        if probes.get(probe) is True:
+            fields[field].append(tag)
+    if sum(tag in ("linux", "macos", "windows") for tag in fields["environment"]) > 1:
+        raise ProjectionError("contradictory operating-system probes")
+
+    return {
+        **{field: sorted(tags) for field, tags in fields.items()},
+        "explicit_false": sorted(probe for probe, value in probes.items() if value is False),
+        "missing_or_unknown": sorted(set(PROBES) - set(probes)),
+    }

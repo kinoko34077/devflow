@@ -142,5 +142,67 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(sorted(profile.PROBES), sorted(profile.PROVIDER_CHECKLISTS[system]))
 
 
+class NativeProjectionTests(unittest.TestCase):
+    def test_true_false_and_missing_are_distinct(self):
+        probes = {"exec.python3": True, "exec.unittest": False}
+        result = profile.project_python_capabilities(probes)
+        self.assertEqual(result["capabilities"], ["python"])
+        self.assertEqual(result["explicit_false"], ["exec.unittest"])
+        self.assertEqual(result["missing_or_unknown"], sorted(set(profile.PROBES) - set(probes)))
+
+    def test_empty_and_all_false_differ_only_in_evidence(self):
+        empty = profile.project_python_capabilities({})
+        negative = profile.project_python_capabilities(dict.fromkeys(profile.PROBES, False))
+        for field in ("capabilities", "environment", "tool_surfaces"):
+            self.assertEqual(empty[field], [])
+            self.assertEqual(negative[field], [])
+        self.assertEqual(empty["explicit_false"], [])
+        self.assertEqual(empty["missing_or_unknown"], sorted(profile.PROBES))
+        self.assertEqual(negative["explicit_false"], sorted(profile.PROBES))
+        self.assertEqual(negative["missing_or_unknown"], [])
+
+    def test_existing_registry_exact_tags_and_order(self):
+        probes = {"exec.unittest": True, "exec.python3": True, "os.linux": True,
+                  "surface.github_read": True, "surface.github_write": False}
+        result = profile.project_python_capabilities(probes)
+        self.assertEqual(result["capabilities"], ["python", "tests"])
+        self.assertEqual(result["environment"], ["linux"])
+        self.assertEqual(result["tool_surfaces"], ["github:read"])
+        self.assertEqual(result["explicit_false"], ["surface.github_write"])
+
+    def test_other_verified_probes_are_not_inferred_or_filtered(self):
+        result = profile.project_python_capabilities({"exec.git": True, "exec.node": True,
+                                                       "fs.repository_checkout": True,
+                                                       "net.github_api": True})
+        self.assertEqual(result["capabilities"], ["git", "node", "repo-checkout"])
+        self.assertEqual(result["environment"], ["github-network"])
+        self.assertEqual(result["tool_surfaces"], [])
+        self.assertIn("exec.python3", result["missing_or_unknown"])
+
+    def test_unknown_and_malformed_probe_observations_fail_closed(self):
+        for probes in (None, [], {"exec.rust": True}, {1: True, "exec.python3": True},
+                       {"exec.python3": 1}, {"exec.python3": None}, {"exec.python3": "yes"},
+                       {"worker_system": True}):
+            with self.subTest(probes=probes), self.assertRaises(profile.ProjectionError):
+                profile.project_python_capabilities(probes)
+
+    def test_contradictory_os_fails_closed(self):
+        with self.assertRaises(profile.ProjectionError):
+            profile.project_python_capabilities({"os.linux": True, "os.windows": True})
+
+    def test_tool_surfaces_remain_observations_not_authority(self):
+        result = profile.project_python_capabilities({"surface.coordinator_claim": True})
+        self.assertEqual(result["tool_surfaces"], ["coordinator:claim"])
+        self.assertEqual(result["capabilities"], [])
+        self.assertEqual(set(result), {"capabilities", "environment", "tool_surfaces",
+                                       "explicit_false", "missing_or_unknown"})
+        with self.assertRaises(contract.ContractError):
+            contract.normalize_request(result)
+
+    def test_original_profile_still_requires_complete_checklist(self):
+        with self.assertRaises(profile.ProfileError):
+            build(observation(probes={"exec.python3": True}))
+
+
 if __name__ == "__main__":
     unittest.main()
