@@ -6,7 +6,7 @@ from tools.acceptance_evidence_preflight import (
     acceptance_preflight,
     outcome_observation_preflight,
 )
-from tools.development_reconciler import evaluate_pr, execute_merge
+from tools.development_reconciler import evaluate_pr, execute_merge, execute_post_merge
 from tests.test_development_reconciler import base
 
 TASK = "kinoko34077/devflow#798"
@@ -138,6 +138,33 @@ class PRScopeEvidenceTests(unittest.TestCase):
         right = Transport()
         self.assertTrue(execute_merge(decision, right, "kinoko34077/devflow").applied)
         self.assertEqual(right.merges, [("kinoko34077/devflow", 799, self.HEAD)])
+
+    def test_typed_post_merge_requires_exact_reobserved_pr_ref(self):
+        decision = self.decision(self.typed(), state="MERGED", acceptance_satisfied=True)
+        self.assertEqual(decision.pr_ref, self.PR_REF)
+
+        class Transport:
+            def __init__(self, ref):
+                self.ref, self.writes = ref, []
+            def get_reconciliation_state(inner, task, number):
+                return dict(task_ref=task, pr_number=number, pr_head_sha=self.HEAD,
+                            pr_merged=True, acceptance_satisfied=True, human_gate=False,
+                            external_wait=False, owning_blocker=False, pr_ref=inner.ref)
+            def close_task(inner, task):
+                inner.writes.append(task)
+                return True
+            def update_current_state(inner, task):
+                return False
+            def update_control(inner, task):
+                return False
+
+        for ref in (None, "kinoko34077/other#799"):
+            wrong = Transport(ref)
+            self.assertEqual(execute_post_merge(decision, wrong).disposition, "NEEDS_EVIDENCE")
+            self.assertEqual(wrong.writes, [])
+        right = Transport(self.PR_REF)
+        self.assertTrue(execute_post_merge(decision, right).applied)
+        self.assertEqual(right.writes, [TASK])
 
     def test_exact_typed_scope_projects_only_pr_acceptance(self):
         result = self.assess(self.typed())
