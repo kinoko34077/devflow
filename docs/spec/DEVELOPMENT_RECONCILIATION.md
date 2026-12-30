@@ -53,6 +53,7 @@ The reconciler MUST reject an input whose `observed_identity` is not the request
 - MERGEDではscope受入trueだけではOwner完了・close・Current State/Control更新の根拠にしない。Owner全受入が未達なら `NO_ACTION`、明示scope未受入も `NO_ACTION`。既存の再観測・権限・実行境界を維持する。
 - typed route: 既存 #761 `acceptance_preflight` のpacketに `pr_ref`（厳密な `kinoko34077/<repo>#<PR番号>`）・`pr_head_sha`（40桁SHA）を両方追加する場合、collectorは同一の現行Owner body SHA、完全な当該scope受入、元証拠・decision authorityと、別途取得した同一PR ref・headを照合する。旧Owner-only packetは旧入口で従来通り、PR用に流用しない。current Owner body digest/読取時刻/証拠参照/除外scope等の既存preflightもすべて成立が必要。
 - `evaluate_pr` の任意keyword `scope_acceptance_evidence`、`observed_issue_body_sha256`、`observed_pr_ref`、`now` を使うtyped routeは既存preflightを同じ判定内で呼ぶ。生の `pr_scope_acceptance_satisfied` と同時指定は曖昧なため拒否。typed出力はscopeだけを供給、Owner受入は別fact。独立した既存CI、正式Review/readiness、head、既存gatesは変更しない。packetのboolean自己申告はGitHub source verificationの代用ではない。
+- `evaluate_pr` のboolean事実は実boolのみ受理する。文字列・数値等は `NEEDS_EVIDENCE` とし、`mergeable=None` は既存の未知判定を維持する。明示PR scopeとOwner全体受入は別factのまま保持する。
 - typed route の遷移判定は検証済み `pr_ref` を保持する。merge は指定repository/番号との一致を作用前に確認し、post-merge は再観測した `pr_ref` の一致を確認する。欠落・不一致時は作用しない。
 - 現Work Viewはreview/recovery publication読取だけで実merge dispatcherを持たない。既存認証済み管理CLIで明示された真正Owner部分受入を観測する場合は、既存 `review_readiness` の任意入口を使用する（既定のadvisory/CIは変更なし）:
 
