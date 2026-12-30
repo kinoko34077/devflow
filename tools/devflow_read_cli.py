@@ -18,12 +18,13 @@ from tools.ci_github_evidence import (
 )
 from tools.devflow_mcp_core import DevflowMCPError, default_service, normalize_repository
 from tools.devflow_read_errors import SAFE_READ_FAILURE_CODES, SAFE_ARGUMENT_FAILURE_CODES, failure_reason_code
+from tools.native_owner_work_view import observe_native_owner_work_view
 from tools.goal_plan_assessment import PlanAssessmentError, assess_plan, parse_plan_json
 from tools.mapped_github_read import github_source_maps
 from devflow_mapped_read import BATCH_SCHEMA, read_mapped, read_mapped_batch
 
 OPERATIONS = (
-    "portfolio", "human-portfolio", "bootstrap", "work-view", "scoped-task", "inbox", "workspace", "issue-goal-context",
+    "portfolio", "human-portfolio", "bootstrap", "work-view", "native-owner-work-view", "scoped-task", "inbox", "workspace", "issue-goal-context",
     "assess-issue-plan", "assess-outcome-observation", "mapped-read",
     "ci-pr-evidence", "ci-run-evidence", "ci-artifact-evidence", "ci-candidate-evidence",
 )
@@ -303,6 +304,10 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("OUTCOME_ON_NON_ASSESSMENT_OPERATION")
         if args.operation == "assess-issue-plan" and plan is None:
             print(json.dumps(assess_plan({}, None), ensure_ascii=True, separators=(",", ":")))
+            return 0
+        if args.operation == "native-owner-work-view":
+            result = observe_native_owner_work_view(args.repository)
+            print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
             return 0
         result = read_operation(
             default_service(), operation=args.operation,
