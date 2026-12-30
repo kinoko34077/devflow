@@ -214,6 +214,35 @@ class CatalogCollectionTests(unittest.TestCase):
                 self.assertEqual("LEDGER_SOURCE_UNAVAILABLE", result["reason_code"])
                 self.assertIs(result["applied"], False)
 
+    def test_publish_second_ledger_list_failure_stays_nonzero_and_no_effect(self):
+        from scripts import maintenance_audit as cli
+
+        ledger = issue(7, "[MAINTENANCE] Audit Ledger", body="## Work Status\n\n`AUDITED`\n")
+        transport = FakeTransport(
+            baseline=self.baseline,
+            catalog={"content": self.catalog, "sha": "d" * 40},
+            issues=[ledger],
+        )
+        original_get = transport.get_issue
+
+        def get_issue(repository, number):
+            if (repository, number) == (REPO, 7):
+                return dict(ledger)
+            return original_get(repository, number)
+
+        with patch.object(transport, "get_issue", side_effect=get_issue), \
+                patch.object(transport, "list_issues", side_effect=[[ledger], mg.GitHubReadError("fixture second read 503")]) as lists, \
+                patch.object(cli, "_token_from_env", return_value="fixture"), \
+                patch.object(cli, "_SyncCheckGitHubTransport", return_value=transport), \
+                patch.object(cli, "execute_catalog_maintenance_publication") as publish, redirect_stdout(io.StringIO()) as out:
+            rc = cli.main(["publish-maintenance", "--repository", REPO, "--control", "99", "--attempt-id", "fixture-attempt", "--apply"])
+        result = json.loads(out.getvalue())
+        self.assertEqual(2, lists.call_count)
+        self.assertEqual(2, rc)
+        self.assertEqual(("NEEDS_EVIDENCE", "LEDGER_SOURCE_UNAVAILABLE"), (result["status"], result["reason_code"]))
+        self.assertIs(result["applied"], False)
+        publish.assert_not_called()
+
     def test_only_trusted_ledger_comments_contribute_history(self):
         from tools.maintenance_ledger import RunRecord, render_run_comment
         trusted = RunRecord(
