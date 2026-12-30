@@ -412,11 +412,20 @@ class Transport:
             require(current.get('merged') is False and current.get('state') == 'open',
                     'PR_STATE_OR_BASE_CHANGED')
             verify_effect_branch(self.read, self.base)
+        # The shared effect, not its scheduler, owns the actual native
+        # automatic-writer boundary. An unrelated open PR is not a writer.
+        require(verify_no_native_integration_writer(self.graph, number, self.head, self.base) is True,
+                'NATIVE_WRITER_STATE_UNKNOWN')
         reserve_intent(self.path, {'repository': REPO, 'pr_number': number, 'head_sha': self.head,
                                    'base_sha': self.base, 'tree_sha': self.tree, 'owner_ref': self.owner_ref,
                                    'policy_sha256': self.digest, 'intent_created_at': datetime.now(timezone.utc).isoformat(),
                                    'status': 'ONE_USE_INTENT_NOT_PROOF_OF_EFFECT'})
         self.attempted = True
+        # If another native writer appears after durable reserve, suppress
+        # the sender and retain the intent. This is not a retriable absence
+        # of effect and does not prove an atomic base CAS.
+        require(verify_no_native_integration_writer(self.graph, number, self.head, self.base) is True,
+                'NATIVE_WRITER_STATE_UNKNOWN')
         try:
             # Fixed native merge endpoint. Unlike gh pr merge on a merge
             # queue, this request cannot enqueue an automatic future merge.

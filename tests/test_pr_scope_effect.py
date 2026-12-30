@@ -44,6 +44,15 @@ class EffectTests(unittest.TestCase):
         self.graph = {'data':{'repository':{'nameWithOwner':effect.REPO,'pullRequest':{
             'number':N,'url':f'{effect.WEB}/pull/{N}','headRefOid':HEAD,
             'closingIssuesReferences':{'totalCount':0,'nodes':[],'pageInfo':{'hasNextPage':False}}}}}}
+        self.writer_node = {'number':N,'url':f'{effect.WEB}/pull/{N}','headRefOid':HEAD,
+            'baseRefName':'main','baseRefOid':BASE,'baseRepository':{'nameWithOwner':effect.REPO},
+            'isDraft':False,'state':'OPEN','merged':False,'isInMergeQueue':False,
+            'isMergeQueueEnabled':False,'autoMergeRequest':None,'mergeQueueEntry':None,
+            'agentMerge':{'enrollment':None,'status':None}}
+        self.writer_graph = {'data':{'repository':{'nameWithOwner':effect.REPO,'isPrivate':False,
+            'owner':{'login':'kinoko34077','databaseId':effect.ACTOR},'mergeQueue':None,
+            'pullRequests':{'totalCount':1,'pageInfo':{'hasNextPage':False,'endCursor':'cur'},
+                            'nodes':[self.writer_node]}}}}
         self.sender = Mock(side_effect=self.merge)
         self.observation = {'status':'OBSERVED','read_only':True,'can_authorize_execution':False,
                             'canonical_pr_ref':REF,'owner_ref':OWNER,'scope_source':LOCATOR,
@@ -127,11 +136,47 @@ class EffectTests(unittest.TestCase):
     def merge(self,*args,**kwargs):
         self.pr.update(state='closed', merged=True, merge_commit_sha=MERGE)
 
+    def graph_read(self, query, variables):
+        return self.writer_graph if query == effect.NATIVE_WRITER_QUERY else self.graph
+
     def run_effect(self, **kwargs):
         with patch.object(effect,'current_release'), patch.object(effect,'candidate_tree',return_value=TREE), \
              patch.object(effect,'_github_review_packet_with_reader',return_value=((self.pr,[],[],set()),self.get,self.graph)), \
              patch.object(effect,'evaluate'), patch.object(effect,'collect_scope_candidate',return_value=self.observation):
-            return effect.run(N,HEAD,BASE,COMMENT,DIGEST,readers=(self.get,lambda *_:self.graph),root=Path('.'),sender=self.sender,**kwargs)
+            return effect.run(N,HEAD,BASE,COMMENT,DIGEST,readers=(self.get,self.graph_read),root=Path('.'),sender=self.sender,**kwargs)
+
+    def test_actual_writer_guard_preintent_unknown_or_active_no_effect(self):
+        import copy
+        normal=copy.deepcopy(self.writer_graph)
+        for state in ({'agentMerge':None},{'autoMergeRequest':{'enabledAt':'now'}}):
+            with self.subTest(state=state):
+                self.writer_graph=copy.deepcopy(normal)
+                conn=self.writer_graph['data']['repository']['pullRequests']
+                conn['nodes'].append(self.writer_node|{'number':N+1,'url':f'{effect.WEB}/pull/{N+1}'}|state)
+                conn['totalCount']=2
+                result=self.run_effect()
+                self.assertEqual(result['status'],'NEEDS_EVIDENCE')
+                self.assertFalse(result['attempted'])
+                self.assertFalse(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+                self.sender.assert_not_called()
+
+    def test_writer_appears_after_reserve_keeps_intent_without_native_send(self):
+        import copy
+        clear=copy.deepcopy(self.writer_graph)
+        active=copy.deepcopy(clear)
+        active['data']['repository']['pullRequests']['nodes'][0]['autoMergeRequest']={'enabledAt':'now'}
+        observations=iter((clear,active))
+        def graph(query,variables):
+            return next(observations) if query==effect.NATIVE_WRITER_QUERY else self.graph
+        with patch.object(self,'graph_read',side_effect=graph):
+            result=self.run_effect()
+        self.assertEqual(result['status'],'NEEDS_EVIDENCE')
+        self.assertTrue(result['attempted'])
+        self.assertTrue(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+        self.sender.assert_not_called()
+        # A later clear observation does not replay a reserved PR-wide intent.
+        self.run_effect()
+        self.sender.assert_not_called()
 
     def test_pre_reserve_veto_no_intent_or_native_send(self):
         veto=Mock(return_value=False)
