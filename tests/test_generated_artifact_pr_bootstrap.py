@@ -2,10 +2,12 @@
 import copy
 import hashlib
 import unittest
+from dataclasses import replace
 
 from tools.generated_artifact_packager import package_generated_bytes
 from tools.generated_artifact_pr_bootstrap import (
-    BootstrapRecipe, plan_new_pr, _execute_admitted_new_pr,
+    AcceptedNativeResult, BootstrapRecipe, plan_accepted_native_pr, plan_new_pr,
+    _execute_admitted_new_pr,
 )
 from tools.generated_artifact_writer import WritebackRejected
 from tools.generated_artifact_contract import ArtifactRejected
@@ -91,6 +93,88 @@ class BootstrapTests(unittest.TestCase):
 
     def execute(self):
         return _execute_admitted_new_pr(self.api,self.recipe,HEAD,self.files,self.archive)
+
+    def native_result(self, **changes):
+        result = AcceptedNativeResult(
+            repository=self.recipe.repository, repository_id=self.recipe.repository_id,
+            owning_issue=self.recipe.owning_issue, source_head=HEAD,
+            attempt_id="11111111-2222-4333-8444-555555555555",
+            terminal_status="done", attempt_status="succeeded",
+            changed_bytes=dict(self.api.files),
+            accepted_sha256={f["path"]: f["sha256"] for f in self.files},
+            oracle_receipt_sha256="a"*64, acceptance_receipt_sha256="b"*64,
+            prior_observation="ABSENT",
+        )
+        return replace(result, **changes)
+
+    def native_plan(self, result):
+        return plan_accepted_native_pr(
+            self.api, self.recipe, HEAD, "11111111-2222-4333-8444-555555555555",
+            read_accepted_result=lambda locator: result,
+        )
+
+    def test_accepted_native_bytes_reuse_readonly_plan(self):
+        result = self.native_result()
+        got = self.native_plan(result)
+        self.assertEqual(got, {
+            **self.plan(), "native_attempt_id": result.attempt_id,
+            "oracle_receipt_sha256": "a"*64, "acceptance_receipt_sha256": "b"*64,
+        })
+        self.assertFalse(got["writer_authorized"])
+        self.assertFalse(got["writes_performed"])
+        self.assertEqual(self.api.mutation_count, 0)
+
+    def test_native_unverified_or_wrong_binding_has_no_plan(self):
+        for result in (None, True, {"status": "done", "accepted": True},
+                       self.native_result(terminal_status="blocked"),
+                       self.native_result(attempt_status="failed"),
+                       self.native_result(owning_issue=55),
+                       self.native_result(repository_id=True),
+                       self.native_result(source_head="9"*40),
+                       self.native_result(attempt_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                       self.native_result(changed_bytes={}),
+                       self.native_result(accepted_sha256={}),
+                       self.native_result(oracle_receipt_sha256=""),
+                       self.native_result(acceptance_receipt_sha256=""),
+                       self.native_result(prior_observation="UNKNOWN")):
+            with self.subTest(result=type(result).__name__):
+                with self.assertRaises(WritebackRejected):
+                    self.native_plan(result)
+        self.assertEqual(self.api.mutation_count, 0)
+
+    def test_native_prior_effect_requires_exact_verified_replay(self):
+        self.execute()
+        n = self.api.mutation_count
+        with self.assertRaises(WritebackRejected):
+            self.native_plan(self.native_result())
+        with self.assertRaises(WritebackRejected):
+            self.native_plan(self.native_result(prior_observation="VERIFIED_REPLAY", prior_pr_number=2))
+        got = self.native_plan(self.native_result(prior_observation="VERIFIED_REPLAY", prior_pr_number=1))
+        self.assertEqual(got["status"], "NO_OP_REPLAY")
+        self.assertEqual(got["pr_number"], 1)
+        self.assertFalse(got["writer_authorized"])
+        self.assertFalse(got["writes_performed"])
+        self.assertEqual(self.api.mutation_count, n)
+
+    def test_native_uncorrelated_existing_branch_has_no_plan(self):
+        self.api.fail_pr = True
+        with self.assertRaises(WritebackRejected):
+            self.execute()
+        self.assertEqual(self.plan()["status"], "CREATE_PR")
+        n = self.api.mutation_count
+        with self.assertRaises(WritebackRejected):
+            self.native_plan(self.native_result())
+        self.assertEqual(self.api.mutation_count, n)
+
+    def test_native_no_meaningful_change_or_missing_prior_pr_has_no_plan(self):
+        with self.assertRaises(WritebackRejected):
+            self.native_plan(self.native_result(prior_observation="VERIFIED_REPLAY", prior_pr_number=1))
+        self.api.first_blob_shas = {p: hashlib.sha1(v).hexdigest()
+                                    for p,v in self.api.files.items()}
+        self.api.objects.update({self.api.first_blob_shas[p]:v for p,v in self.api.files.items()})
+        with self.assertRaises(WritebackRejected):
+            self.native_plan(self.native_result())
+        self.assertEqual(self.api.mutation_count, 0)
 
     def test_dry_run_and_create_then_exact_replay(self):
         self.assertEqual(self.plan()["status"],"CREATE_BRANCH")

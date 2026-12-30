@@ -6,12 +6,14 @@ scheduler or production activation. The public entry is READ ONLY.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from tools.generated_artifact_contract import manifest_digest, validate_payload_and_plan
+from tools.generated_artifact_packager import package_generated_bytes
 from tools.generated_artifact_writer import (
     WritebackRejected, _build_verified_commit, _extract_again, _mapping,
     _read_files, _sha,
@@ -146,6 +148,87 @@ def plan_new_pr(api: Any, recipe: BootstrapRecipe, base: str, files: list[dict],
     return {**payload, **observed, "branch": branch, "receipt": receipt,
             "writer_authorized": False, "writes_performed": False}
 
+
+
+@dataclass(frozen=True)
+class AcceptedNativeResult:
+    """Typed response from the existing independently verifying source owner.
+
+    This is not a wire format, worker claim, signature or writer admission.
+    The trusted reader must derive it from actual terminal/released native
+    state, exact retained source bytes, independent fixed oracle and acceptance
+    records, and the attempt's prior-effect readback. Never construct it from
+    a model's status or self-reported acceptance.
+    """
+    repository: str
+    repository_id: int
+    owning_issue: int
+    source_head: str
+    attempt_id: str
+    terminal_status: str
+    attempt_status: str
+    changed_bytes: dict[str, bytes]
+    accepted_sha256: dict[str, str]
+    oracle_receipt_sha256: str
+    acceptance_receipt_sha256: str
+    prior_observation: str
+    prior_pr_number: int | None = None
+
+
+def plan_accepted_native_pr(
+    api: Any, recipe: BootstrapRecipe, base: str, attempt_id: str,
+    *, read_accepted_result: Callable[[str], AcceptedNativeResult | None],
+) -> dict:
+    """Bridge the existing trusted source owner to read-only package/plan.
+
+    The owner reader, not this bridge, authenticates source/attempt/acceptance
+    records. It must be a fixed trusted adapter, never a callable supplied by
+    producer data. This function performs no new admission, writer or wake.
+    """
+    if type(attempt_id) is not str or not re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", attempt_id
+    ):
+        raise WritebackRejected("invalid native attempt locator")
+    result = read_accepted_result(attempt_id)
+    if (type(result) is not AcceptedNativeResult
+            or result.attempt_id != attempt_id
+            or result.repository != recipe.repository
+            or type(result.repository_id) is not int
+            or result.repository_id != recipe.repository_id
+            or type(result.owning_issue) is not int
+            or result.owning_issue != recipe.owning_issue
+            or result.source_head != base
+            or result.terminal_status != "done"
+            or result.attempt_status != "succeeded"):
+        raise WritebackRejected("independently accepted native result unavailable")
+    if (type(result.changed_bytes) is not dict or not result.changed_bytes
+            or type(result.accepted_sha256) is not dict
+            or set(result.changed_bytes) != set(recipe.paths)
+            or set(result.accepted_sha256) != set(result.changed_bytes)
+            or any(type(raw) is not bytes or
+                   hashlib.sha256(raw).hexdigest() != result.accepted_sha256[path]
+                   for path, raw in result.changed_bytes.items())
+            or any(type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                   for digest in (result.oracle_receipt_sha256, result.acceptance_receipt_sha256))):
+        raise WritebackRejected("accepted native bytes or independent receipt mismatch")
+    if not ((result.prior_observation == "ABSENT" and result.prior_pr_number is None)
+            or (result.prior_observation == "VERIFIED_REPLAY"
+                and type(result.prior_pr_number) is int and result.prior_pr_number > 0)):
+        raise WritebackRejected("native prior effect observation unavailable")
+    files, archive = package_generated_bytes(list(recipe.paths), recipe.limits,
+                                            result.changed_bytes)
+    plan = plan_new_pr(api, recipe, base, files, archive)
+    if plan["status"] == "NO_OP":
+        raise WritebackRejected("native result has no meaningful current change")
+    if result.prior_observation == "VERIFIED_REPLAY":
+        if (plan["status"] != "NO_OP_REPLAY"
+                or plan["pr_number"] != result.prior_pr_number):
+            raise WritebackRejected("native prior PR readback mismatch")
+    elif plan["status"] != "CREATE_BRANCH":
+        raise WritebackRejected("native prior effect not correlated to accepted attempt")
+    return {**plan, "native_attempt_id": attempt_id,
+            "oracle_receipt_sha256": result.oracle_receipt_sha256,
+            "acceptance_receipt_sha256": result.acceptance_receipt_sha256}
 
 def _execute_admitted_new_pr(api: Any, recipe: BootstrapRecipe, base: str,
                             files: list[dict], archive: bytes) -> dict:
