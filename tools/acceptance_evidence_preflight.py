@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 _REF = re.compile(r"kinoko34077/[A-Za-z0-9_.-]+#[1-9][0-9]*\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
+_PR_HEAD = re.compile(r"[0-9a-f]{40}\Z")
 _COMMENT = re.compile(r"https://github\.com/kinoko34077/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*#issuecomment-[1-9][0-9]*\Z")
 _ACCEPTED = frozenset({"SATISFIED", "UNSATISFIED", "UNKNOWN"})
 _OBSERVATION_RESULTS = frozenset({"SUCCESS", "FAILURE", "VALID_NEGATIVE", "UNKNOWN", "NOT_RUN"})
@@ -118,13 +119,17 @@ def outcome_observation_preflight(
 
 
 def acceptance_preflight(
-    evidence: Mapping[str, Any], *, task_ref: str, observed_issue_body_sha256: str, now: datetime
+    evidence: Mapping[str, Any] | None, *, task_ref: str, observed_issue_body_sha256: str | None, now: datetime | None,
+    observed_pr_ref: str | None = None, observed_pr_head_sha: str | None = None,
 ) -> dict[str, Any]:
     """Return bounded evidence disposition; never infer user acceptance.
 
     The calling collector must validate GitHub GET identity, author/provenance,
     complete applicable current Issue body, and evidence links separately.
     A historical PR note alone cannot attest current Issue acceptance.
+    Optional PR binding requires a separately observed exact repository/number
+    and frozen head; the collector must verify the accepted scope covers that PR.
+    This module does not authenticate the collector or grant mutation authority.
     """
     missing = {"status": "NEEDS_EVIDENCE", "reason": "ACCEPTANCE_PROVENANCE_UNVERIFIED",
                "acceptance_satisfied": False, "evidence_complete": False}
@@ -139,6 +144,21 @@ def acceptance_preflight(
         "status", "source_verified", "source_complete", "decision_authorized",
         "evidence_refs", "excluded_scopes",
     }
+    pr_fields = {"pr_ref", "pr_head_sha"}
+    pr_bound = (observed_pr_ref is not None or observed_pr_head_sha is not None
+                or bool(pr_fields & set(evidence)))
+    if pr_bound:
+        fields |= pr_fields
+        if (not isinstance(observed_pr_ref, str)
+                or not _REF.fullmatch(observed_pr_ref)
+                or not isinstance(observed_pr_head_sha, str)
+                or not _PR_HEAD.fullmatch(observed_pr_head_sha)
+                or not pr_fields.issubset(evidence)):
+            return {**missing, "reason": "PR_SCOPE_BINDING_UNVERIFIED"}
+        if evidence.get("pr_ref") != observed_pr_ref:
+            return {**missing, "reason": "PR_SCOPE_REF_MISMATCH"}
+        if evidence.get("pr_head_sha") != observed_pr_head_sha:
+            return {**missing, "reason": "PR_SCOPE_HEAD_MISMATCH"}
     if set(evidence) != fields or evidence.get("task_ref") != task_ref:
         return missing
     if evidence.get("issue_body_sha256") != observed_issue_body_sha256:
@@ -152,6 +172,7 @@ def acceptance_preflight(
     if (evidence.get("source_verified") is not True
             or evidence.get("source_complete") is not True
             or evidence.get("decision_authorized") is not True
+            or not isinstance(evidence.get("status"), str)
             or evidence.get("status") not in _ACCEPTED
             or not isinstance(evidence.get("acceptance_scope"), str)
             or not evidence["acceptance_scope"].strip()
@@ -175,4 +196,9 @@ def acceptance_preflight(
         "evidence_complete": True,
         "acceptance_scope": evidence["acceptance_scope"],
         "excluded_scopes": tuple(evidence["excluded_scopes"]),
+        **({
+            "pr_ref": observed_pr_ref,
+            "pr_head_sha": observed_pr_head_sha,
+            "pr_scope_acceptance_satisfied": evidence["status"] == "SATISFIED",
+        } if pr_bound else {}),
     }
