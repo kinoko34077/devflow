@@ -317,6 +317,14 @@ def fresh_candidate(number, head, base, comment, *, readers, selected_comment=No
                                   different_required=different, get_json=get_json, get_graphql=get_graphql,
                                   native_reviews=reviews, now=datetime.now(timezone.utc),
                                   selected_comment=selected_comment)
+    # Preserve a structured pre-effect collector reason for supervision.
+    # This does not admit any candidate, reserve intent or expose raw errors.
+    reason = obs.get('reason')
+    if (obs.get('status') == 'NEEDS_EVIDENCE' and obs.get('read_only') is True
+            and obs.get('can_authorize_execution') is False
+            and obs.get('canonical_pr_ref') == f'{REPO}#{number}'
+            and isinstance(reason, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{1,95}', reason)):
+        raise Hold(reason)
     decision = obs.get('decision') or {}
     require(obs.get('status') == 'OBSERVED' and obs.get('read_only') is True
             and obs.get('can_authorize_execution') is False and obs.get('canonical_pr_ref') == f'{REPO}#{number}'

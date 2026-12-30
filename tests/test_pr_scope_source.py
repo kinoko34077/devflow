@@ -12,7 +12,7 @@ from io import StringIO
 from contextlib import redirect_stdout
 
 from tools.pr_scope_source import collect_scope_candidate, locate_scope_event, ScopeSourceError, SCOPE_EVENT_MARKER
-from tools import review_readiness
+from tools import review_readiness, kaep_mailbox_codec
 from tools.review_readiness import ReadinessResult
 
 REPO = "kinoko34077/example"
@@ -229,6 +229,49 @@ class ScopeSourceTests(unittest.TestCase):
         self.append_comment(data,"```json\n"+json.dumps(source)+"\n```")
         self.append_comment(data,"Unknown untrusted content",actor=100,number=11)
         self.assertEqual(self.run_fixture(pr,data)["decision"]["transition"],"MERGE_PR")
+
+    def test_newer_canonical_evidence_only_progress_not_owner_decision(self):
+        for variant in ("exact", "stop", "edited", "foreign", "missing_parent",
+                        "write_parent", "duplicate_parent", "edited_parent", "untrusted_parent",
+                        "surrounding", "non_report",
+                        "cancel"):
+            with self.subTest(variant=variant):
+                pr, _, data = self.fixture()
+                parent = {"schema_version":"kaep.message.v0.2", "exchange_id":"ex_progress",
+                          "message_id":"msg_progress_request", "in_reply_to":None,
+                          "task_ref":f"{OWNER}#{ISSUE}", "recipient":"coordinator", "kind":"REQUEST",
+                          "intent":"ANALYZE", "idempotency_key":"progress-request",
+                          "scope":{"repository":OWNER,"expected_head":None,"effect":"READ_ONLY"},
+                          "payload":{"text":"Observe current source."}, "evidence_refs":[]}
+                refs=[f"{WEB}{OWNER}/actions/runs/456"]
+                report = {**parent,"message_id":"msg_progress_report","in_reply_to":parent["message_id"],
+                          "recipient":"chatgpt","kind":"PROGRESS","intent":"REPORT",
+                          "idempotency_key":"progress-report","payload":{"text":"\n".join(refs)},
+                          "evidence_refs":refs}
+                if variant=="foreign": report["exchange_id"]="ex_other"
+                if variant=="missing_parent": report["in_reply_to"]="msg_missing"
+                if variant=="write_parent": parent["scope"]={**parent["scope"],"effect":"WRITE_INTENT"}
+                if variant=="stop": report["payload"]={"text":"STOP. Cancel the merge."}
+                if variant=="non_report": report["intent"]="ANALYZE"
+                if variant=="cancel": report["kind"]="CANCEL_ACK";report["intent"]="CANCEL"
+                self.append_comment(data,kaep_mailbox_codec.encode_comment(parent),number=6)
+                rows=data[f"{API}{OWNER}/issues/{ISSUE}/comments?per_page=100&page=1"]
+                rows[-1]["created_at"]=rows[-1]["updated_at"]="2026-12-30T04:18:00Z"
+                if variant=="edited_parent": rows[-1]["updated_at"]="2026-12-30T04:18:01Z"
+                if variant=="untrusted_parent": rows[-1]["user"]["id"]=100
+                if variant=="duplicate_parent":
+                    self.append_comment(data,kaep_mailbox_codec.encode_comment(parent),number=4)
+                    rows[-1]["created_at"]=rows[-1]["updated_at"]="2026-12-30T04:18:00Z"
+                body=kaep_mailbox_codec.encode_comment(report)
+                if variant=="surrounding": body+="\nSTOP"
+                self.append_comment(data,body,number=10)
+                if variant=="edited": rows[-1]["updated_at"]="2026-12-30T04:19:40Z"
+                result=self.run_fixture(pr,data)
+                if variant=="exact":
+                    self.assertEqual(result["status"],"OBSERVED")
+                    self.assertFalse(result["can_authorize_execution"])
+                else:
+                    self.assertEqual(result["status"],"NEEDS_EVIDENCE")
 
     def test_bound_ref_body_changed_or_incomplete_mailbox_hold(self):
         pr,source,data=self.fixture()
