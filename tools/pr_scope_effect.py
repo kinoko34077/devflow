@@ -20,7 +20,7 @@ from pathlib import Path
 from tools.ci_github_evidence import read_pr_verification
 from tools.development_reconciler import Decision, execute_merge
 from tools.devflow_mcp_core import GitHubReader, DevflowMCPError
-from tools.pr_scope_source import collect_scope_candidate
+from tools.pr_scope_source import collect_scope_candidate, locate_manager_scope_marker, ScopeSourceError
 from tools.marker_json import _reject_duplicate_json_keys
 from tools.review_readiness import (_github_review_packet_with_reader,
                                     _github_source_readers, _yes_no_field, evaluate)
@@ -187,8 +187,7 @@ def authority_context(get_json, digest):
             'MANAGER_POLICY_REVISION_CHANGED')
 
 
-def native_pr(get_json, number, head, base):
-    pr = get_json(f'{API}/pulls/{number}')
+def verify_native_pr(pr, number, head, base):
     base_obj = pr.get('base') or {}
     require(pr.get('number') == number and pr.get('html_url') == f'{WEB}/pull/{number}'
             and (base_obj.get('repo') or {}).get('full_name') == REPO
@@ -198,6 +197,10 @@ def native_pr(get_json, number, head, base):
         require(pr.get('state') == 'open' and pr.get('draft') is False and base_obj.get('sha') == base,
                 'PR_STATE_OR_BASE_CHANGED')
     return pr
+
+
+def native_pr(get_json, number, head, base):
+    return verify_native_pr(get_json(f'{API}/pulls/{number}'), number, head, base)
 
 
 def native_no_closures(get_graphql, number, head):
@@ -227,6 +230,19 @@ def candidate_tree(get_json, number, head, base):
     return tree
 
 
+def verify_effect_branch(get_json, base):
+    branch = get_json(f'{API}/branches/main')
+    protection = branch.get('protection') or {}
+    checks = protection.get('required_status_checks') or {}
+    require(branch.get('name') == 'main' and (branch.get('commit') or {}).get('sha') == base
+            and branch.get('protected') is True and protection.get('enabled') is True
+            and checks.get('enforcement_level') == 'everyone'
+            and set(checks.get('contexts') or []) == {'verify', 'pr-owner-metadata'}
+            and sorted((c.get('context'), c.get('app_id')) for c in checks.get('checks', []))
+            == [('pr-owner-metadata', 15368), ('verify', 15368)],
+            'CURRENT_BASE_OR_NON_BYPASS_CI_UNVERIFIED')
+
+
 class Transport:
     def __init__(self, get_json, get_graphql, number, head, base, tree, digest, owner_ref, path, sender=gh):
         self.read, self.graph = get_json, get_graphql
@@ -248,16 +264,7 @@ class Transport:
                 and not self.attempted, 'TRANSPORT_TARGET_OR_ATTEMPT_MISMATCH')
         authority_context(self.read, self.digest)
         native_no_closures(self.graph, number, self.head)
-        branch = self.read(f'{API}/branches/main')
-        protection = branch.get('protection') or {}
-        checks = protection.get('required_status_checks') or {}
-        require(branch.get('name') == 'main' and (branch.get('commit') or {}).get('sha') == self.base
-                and branch.get('protected') is True and protection.get('enabled') is True
-                and checks.get('enforcement_level') == 'everyone'
-                and set(checks.get('contexts') or []) == {'verify', 'pr-owner-metadata'}
-                and sorted((c.get('context'), c.get('app_id')) for c in checks.get('checks', []))
-                == [('pr-owner-metadata', 15368), ('verify', 15368)],
-                'CURRENT_BASE_OR_NON_BYPASS_CI_UNVERIFIED')
+        verify_effect_branch(self.read, self.base)
         reserve_intent(self.path, {'repository': REPO, 'pr_number': number, 'head_sha': self.head,
                                    'base_sha': self.base, 'tree_sha': self.tree, 'owner_ref': self.owner_ref,
                                    'policy_sha256': self.digest, 'intent_created_at': datetime.now(timezone.utc).isoformat(),
@@ -278,21 +285,8 @@ class Transport:
         return True
 
 
-def run(number, head, base, comment, digest, *, readers, root, sender=gh):
+def fresh_candidate(number, head, base, comment, *, readers):
     get_json, get_graphql = readers
-    if any(os.environ.get(k) for k in ('GITHUB_ACTIONS', 'GITHUB_EVENT_PATH', 'GITHUB_EVENT_NAME')):
-        raise Hold('MANAGER_EVENT_CONTEXT_FORBIDDEN')
-    require(type(number) is int and number > 0 and type(comment) is int and comment > 0
-            and SHA.fullmatch(head) and SHA.fullmatch(base) and DIGEST.fullmatch(digest), 'MANAGER_TARGET_INVALID')
-    current_release(get_json, root)
-    authority_context(get_json, digest)
-    prior = native_pr(get_json, number, head, base)
-    path = intent_path(number, head)
-    if os.path.lexists(path):
-        return reconcile_intent(get_json, path, number, prior)
-    if prior.get('merged') is True:
-        return {'status': 'ALREADY_MERGED_OBSERVED', 'applied': False, 'attempted': False,
-                'canonical_pr_ref': f'{REPO}#{number}', 'head_sha': head}
     tree = candidate_tree(get_json, number, head, base)
     packet, _, _ = _github_review_packet_with_reader(REPO, number, readers=readers)
     pr, reviews, comments, verified = packet
@@ -314,6 +308,55 @@ def run(number, head, base, comment, digest, *, readers, root, sender=gh):
             and decision.get('task_ref') == obs.get('owner_ref') and isinstance(obs.get('owner_ref'), str)
             and re.fullmatch(r'kinoko34077/devflow#[1-9][0-9]*', obs['owner_ref']),
             'FRESH_SCOPED_CANDIDATE_NOT_ELIGIBLE')
+    return tree, obs, decision
+
+
+def manager_context(get_json, root, digest):
+    if any(os.environ.get(k) for k in ('GITHUB_ACTIONS', 'GITHUB_EVENT_PATH', 'GITHUB_EVENT_NAME')):
+        raise Hold('MANAGER_EVENT_CONTEXT_FORBIDDEN')
+    require(isinstance(digest, str) and DIGEST.fullmatch(digest), 'MANAGER_TARGET_INVALID')
+    current_release(get_json, root)
+    authority_context(get_json, digest)
+
+
+def observe_marker(locator, digest, *, readers, root):
+    """Existing manager intake observation only; no writer or scheduler here."""
+    get_json, get_graphql = readers
+    manager_context(get_json, root, digest)
+    number, comment, head = locate_manager_scope_marker(locator, get_json)
+    prior = get_json(f'{API}/pulls/{number}')
+    base = (prior.get('base') or {}).get('sha')
+    require(isinstance(base, str) and SHA.fullmatch(base), 'PR_BASE_STALE')
+    verify_native_pr(prior, number, head, base)
+    require(prior.get('merged') is False and prior.get('state') == 'open', 'PR_SCOPE_ALREADY_TERMINAL')
+    require(not os.path.lexists(intent_path(number, head)), 'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY')
+    tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers)
+    require(obs.get("scope_source") == locator, "MANAGER_SCOPE_SOURCE_LOCATOR_CHANGED")
+    native_no_closures(get_graphql, number, head)
+    verify_effect_branch(get_json, base)
+    return {'status': 'OBSERVED_MANAGER_INPUT', 'read_only': True, 'can_authorize_execution': False,
+            'attempted': False, 'applied': False, 'canonical_pr_ref': decision['pr_ref'],
+            'owner_ref': obs['owner_ref'], 'scope_source': obs['scope_source'],
+            'source_observed_at': obs['source_observed_at'], 'tree_sha': tree,
+            'manager_inputs': {'pr_number': number, 'expected_head': head, 'expected_base': base,
+                               'scope_acceptance_comment': comment, 'current_policy_body_sha256': digest},
+            'authority_boundary': 'SEPARATE_ORDINARY_MANAGER_AUTHORITY_AND_FRESH_EFFECT_REOBSERVATION_REQUIRED'}
+
+
+def run(number, head, base, comment, digest, *, readers, root, sender=gh):
+    get_json, get_graphql = readers
+    require(type(number) is int and number > 0 and type(comment) is int and comment > 0
+            and isinstance(head, str) and SHA.fullmatch(head) and isinstance(base, str) and SHA.fullmatch(base),
+            'MANAGER_TARGET_INVALID')
+    manager_context(get_json, root, digest)
+    prior = native_pr(get_json, number, head, base)
+    path = intent_path(number, head)
+    if os.path.lexists(path):
+        return reconcile_intent(get_json, path, number, prior)
+    if prior.get('merged') is True:
+        return {'status': 'ALREADY_MERGED_OBSERVED', 'applied': False, 'attempted': False,
+                'canonical_pr_ref': f'{REPO}#{number}', 'head_sha': head}
+    tree, obs, decision = fresh_candidate(number, head, base, comment, readers=readers)
     transport = Transport(get_json, get_graphql, number, head, base, tree, digest, obs['owner_ref'], path, sender)
     try:
         outcome = execute_merge(Decision(**decision), transport, REPO)
@@ -327,24 +370,39 @@ def run(number, head, base, comment, digest, *, readers, root, sender=gh):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--apply', action='store_true', required=True)
-    parser.add_argument('--pr-number', type=int, required=True)
-    parser.add_argument('--expected-head', required=True)
-    parser.add_argument('--expected-base', required=True)
-    parser.add_argument('--scope-acceptance-comment', type=int, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--apply', action='store_true')
+    mode.add_argument('--observe-marker', help='Canonical current Owner issue-comment URL; read-only manager intake.')
+    parser.add_argument('--pr-number', type=int)
+    parser.add_argument('--expected-head')
+    parser.add_argument('--expected-base')
+    parser.add_argument('--scope-acceptance-comment', type=int)
     parser.add_argument('--current-policy-body-sha256', required=True)
     args = parser.parse_args()
+    explicit = (args.pr_number, args.expected_head, args.expected_base, args.scope_acceptance_comment)
+    if args.apply and any(value is None for value in explicit):
+        parser.error('apply requires explicit PR number, exact head/base and scope comment')
+    if args.observe_marker is not None and any(value is not None for value in explicit):
+        parser.error('observe-marker cannot accept effect target inputs')
     try:
-        result = run(args.pr_number, args.expected_head, args.expected_base,
-                     args.scope_acceptance_comment, args.current_policy_body_sha256,
-                     readers=_github_source_readers(), root=Path(__file__).resolve().parents[1])
-    except Hold as exc:
+        readers = _github_source_readers()
+        root = Path(__file__).resolve().parents[1]
+        if args.observe_marker is not None:
+            result = observe_marker(args.observe_marker, args.current_policy_body_sha256,
+                                    readers=readers, root=root)
+        else:
+            result = run(args.pr_number, args.expected_head, args.expected_base,
+                         args.scope_acceptance_comment, args.current_policy_body_sha256,
+                         readers=readers, root=root)
+    except (Hold, ScopeSourceError) as exc:
         result = {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False, 'reason': str(exc)}
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, DevflowMCPError):
         result = {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False,
                   'reason': 'MANAGER_SOURCE_UNAVAILABLE_OR_INVALID'}
+    if args.observe_marker is not None:
+        result.update(read_only=True, can_authorize_execution=False, attempted=False, applied=False)
     print(json.dumps(result, ensure_ascii=True, separators=(',', ':')))
-    return 0 if result['status'] in ('MERGE_CONFIRMED', 'ALREADY_MERGED_OBSERVED', 'EXPECTED_MERGED_STATE_OBSERVED') else 2
+    return 0 if result['status'] in ('MERGE_CONFIRMED', 'ALREADY_MERGED_OBSERVED', 'EXPECTED_MERGED_STATE_OBSERVED', 'OBSERVED_MANAGER_INPUT') else 2
 
 
 if __name__ == '__main__':

@@ -13,6 +13,7 @@ DIGEST = hashlib.sha256(b'current policy').hexdigest()
 N, COMMENT = 123, 456
 REF = f'{effect.REPO}#{N}'
 OWNER = f'{effect.REPO}#1416'
+LOCATOR = f'{effect.WEB}/issues/1416#issuecomment-{COMMENT}'
 
 
 class EffectTests(unittest.TestCase):
@@ -45,9 +46,78 @@ class EffectTests(unittest.TestCase):
             'closingIssuesReferences':{'totalCount':0,'nodes':[],'pageInfo':{'hasNextPage':False}}}}}}
         self.sender = Mock(side_effect=self.merge)
         self.observation = {'status':'OBSERVED','read_only':True,'can_authorize_execution':False,
-                            'canonical_pr_ref':REF,'owner_ref':OWNER,'decision':{
+                            'canonical_pr_ref':REF,'owner_ref':OWNER,'scope_source':LOCATOR,
+                            'source_observed_at':{'owner_revision':'2026-12-30T05:00:00Z'}, 'decision':{
                             'disposition':'AUTO_ADVANCE','transition':'MERGE_PR','reason_codes':(),
                             'pr_ref':REF,'pr_number':N,'expected_head_sha':HEAD,'actions':(), 'task_ref':OWNER}}
+
+    def marker_source(self):
+        packet={'task_ref':OWNER,'pr_ref':REF,'pr_head_sha':HEAD,'issue_body_sha256':DIGEST,
+                'acceptance_scope':'fixture','status':'SATISFIED','evidence_refs':[], 'excluded_scopes':[],
+                'evidence_ref_sha256':{},'reconciliation_facts':{}}
+        body='<!-- devflow-pr-scope-acceptance -->\n```json\n'+json.dumps(packet)+'\n```'
+        source={'id':COMMENT,'issue_url':f'{effect.API}/issues/1416','html_url':LOCATOR,
+                'body':body,'created_at':'2026-12-30T04:00:00Z','updated_at':'2026-12-30T04:00:00Z',
+                'user':{'id':effect.ACTOR,'login':'kinoko34077'}}
+        self.records[f'{effect.API}/issues/comments/{COMMENT}']=source
+        return source
+
+    def observe(self, locator=LOCATOR):
+        with patch.object(effect,'current_release'), patch.object(effect,'candidate_tree',return_value=TREE), \
+             patch.object(effect,'_github_review_packet_with_reader',return_value=((self.pr,[],[],set()),self.get,self.graph)), \
+             patch.object(effect,'evaluate'), patch.object(effect,'collect_scope_candidate',return_value=self.observation), \
+             patch.object(effect,'execute_merge') as writer, patch.object(effect,'reserve_intent') as reserve:
+            try:
+                return effect.observe_marker(locator,DIGEST,readers=(self.get,lambda *_:self.graph),root=Path('.'))
+            finally:
+                writer.assert_not_called(); reserve.assert_not_called()
+                self.sender.assert_not_called()
+
+    def test_marker_intake_genuine_original_to_read_only_effect_inputs(self):
+        self.marker_source()
+        result=self.observe()
+        self.assertEqual(result['status'],'OBSERVED_MANAGER_INPUT')
+        self.assertEqual(result['manager_inputs'],{'pr_number':N,'expected_head':HEAD,'expected_base':BASE,
+                                                 'scope_acceptance_comment':COMMENT,'current_policy_body_sha256':DIGEST})
+        self.assertTrue(result['read_only']);self.assertFalse(result['can_authorize_execution'])
+        self.assertFalse(result['attempted']);self.assertFalse(result['applied'])
+        self.assertFalse(effect.os.path.lexists(effect.intent_path(N,HEAD)))
+
+    def test_marker_intake_rejects_locator_actor_edit_or_marker(self):
+        source=self.marker_source()
+        for bad in ('http://github.com/kinoko34077/devflow/issues/1416#issuecomment-456',
+                    LOCATOR+'?x=1',LOCATOR.replace('devflow','other')):
+            with self.subTest(locator=bad),self.assertRaises(effect.ScopeSourceError): self.observe(bad)
+        source['updated_at']='2026-12-30T04:01:00Z'
+        with self.assertRaises(effect.ScopeSourceError): self.observe()
+        source['updated_at']=source['created_at'];source['user']['id']=999
+        with self.assertRaises(effect.ScopeSourceError): self.observe()
+        source['user']['id']=effect.ACTOR;source['body']=source['body'].replace('<!-- devflow-pr-scope-acceptance -->','other')
+        with self.assertRaises(effect.ScopeSourceError): self.observe()
+
+    def test_marker_intake_rejects_head_source_or_terminal(self):
+        self.marker_source();self.pr['head']['sha']='e'*40
+        with self.assertRaisesRegex(effect.Hold,'PR_TARGET_IDENTITY_CHANGED'): self.observe()
+        self.pr['head']['sha']=HEAD;self.merge()
+        with self.assertRaisesRegex(effect.Hold,'PR_SCOPE_ALREADY_TERMINAL'): self.observe()
+
+    def test_marker_intake_existing_intent_or_cancellation_or_closure_blocks(self):
+        self.marker_source();path=effect.intent_path(N,HEAD); path.touch()
+        with self.assertRaisesRegex(effect.Hold,'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY'): self.observe()
+        self.assertTrue(path.exists());path.unlink()  # fixture only
+        self.observation['status']='NEEDS_EVIDENCE'
+        with self.assertRaisesRegex(effect.Hold,'FRESH_SCOPED_CANDIDATE_NOT_ELIGIBLE'): self.observe()
+        self.observation['status']='OBSERVED';self.observation['scope_source']=LOCATOR+'x'
+        with self.assertRaisesRegex(effect.Hold,'MANAGER_SCOPE_SOURCE_LOCATOR_CHANGED'): self.observe()
+        self.observation['scope_source']=LOCATOR
+        self.graph['data']['repository']['pullRequest']['closingIssuesReferences']['totalCount']=1
+        with self.assertRaisesRegex(effect.Hold,'NATIVE_CLOSING_OWNER_RELATION'): self.observe()
+
+    def test_marker_intake_context_and_protection_holds(self):
+        self.marker_source()
+        with patch.dict(effect.os.environ,{'GITHUB_EVENT_NAME':'issue_comment'}),self.assertRaises(effect.Hold): self.observe()
+        self.records[f'{effect.API}/branches/main']['protection']['required_status_checks']['enforcement_level']='non_admins'
+        with self.assertRaisesRegex(effect.Hold,'CURRENT_BASE_OR_NON_BYPASS_CI_UNVERIFIED'): self.observe()
 
     def get(self,url):
         return self.records[url]
