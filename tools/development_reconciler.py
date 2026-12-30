@@ -119,6 +119,40 @@ def evaluate_pr(
         return Decision("NEEDS_EVIDENCE", ("INCOMPLETE_EVIDENCE",))
 
     task_ref = str(evidence["task_ref"])
+    # Strict boolean evidence, fail-closed: every native boolean fact must be
+    # a genuine bool. Non-bool truthy/falsy values (e.g. "false", 1, 0, None)
+    # are rejected here before any truthy/falsy use further down.
+    strict_bool_fields = (
+        "task_open",
+        "acceptance_satisfied",
+        "human_gate",
+        "external_wait",
+        "request_changes",
+        "blocking_finding",
+        "different_reviewer_required",
+        "owning_blocker",
+        "revertible",
+        "current_state_changed",
+        "control_changed",
+        "mergeable",
+        "evidence_complete",
+    )
+    invalid_flags = []
+    for field in strict_bool_fields:
+        if field == "mergeable":
+            if evidence.get("mergeable") is None:
+                continue
+            if type(evidence["mergeable"]) is not bool:
+                invalid_flags.append("mergeable_invalid")
+        else:
+            if type(evidence[field]) is not bool:
+                invalid_flags.append(f"{field}_invalid")
+    if invalid_flags:
+        return Decision(
+            "NEEDS_EVIDENCE",
+            ("BOOLEAN_FACT_INVALID",) + tuple(invalid_flags),
+            task_ref=task_ref,
+        )
     # Legacy callers supplied one acceptance observation for both transitions.
     # A separately verified, bounded PR scope may be accepted while the owning
     # task still has unfinished acceptance. Never infer scope acceptance from
