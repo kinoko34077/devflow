@@ -6,7 +6,7 @@ from tools.acceptance_evidence_preflight import (
     acceptance_preflight,
     outcome_observation_preflight,
 )
-from tools.development_reconciler import evaluate_pr
+from tools.development_reconciler import evaluate_pr, execute_merge
 from tests.test_development_reconciler import base
 
 TASK = "kinoko34077/devflow#798"
@@ -115,6 +115,29 @@ class PRScopeEvidenceTests(unittest.TestCase):
         return evaluate_pr(evidence, scope_acceptance_evidence=packet,
                            observed_issue_body_sha256=SHA,
                            observed_pr_ref=self.PR_REF, now=self.NOW)
+
+    def test_typed_merge_is_bound_to_exact_repository_before_transport(self):
+        decision = self.decision(self.typed())
+        self.assertEqual(decision.pr_ref, self.PR_REF)
+
+        class Transport:
+            def __init__(self):
+                self.reads, self.merges = [], []
+            def get_pr(inner, repo, number):
+                inner.reads.append((repo, number))
+                return {"state": "open", "head_sha": self.HEAD, "merged": bool(inner.merges)}
+            def merge_pr(inner, repo, number, head):
+                inner.merges.append((repo, number, head))
+                return True
+
+        wrong = Transport()
+        result = execute_merge(decision, wrong, "kinoko34077/other")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.disposition, "NEEDS_EVIDENCE")
+        self.assertEqual((wrong.reads, wrong.merges), ([], []))
+        right = Transport()
+        self.assertTrue(execute_merge(decision, right, "kinoko34077/devflow").applied)
+        self.assertEqual(right.merges, [("kinoko34077/devflow", 799, self.HEAD)])
 
     def test_exact_typed_scope_projects_only_pr_acceptance(self):
         result = self.assess(self.typed())
