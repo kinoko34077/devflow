@@ -67,7 +67,6 @@ from tools.maintenance_ledger import (  # noqa: E402
     extract_active_run,
     ledger_work_status,
     render_run_comment,
-    replace_active,
     replace_active_run,
 )
 
@@ -1975,6 +1974,48 @@ def _catalog_ledger_snapshot(
     }
 
 
+class StrictMaintenanceAdmissionError(MaintenanceSupplyError):
+    """Verified strict publication pre-effect refusal, not unknown outcome."""
+
+
+def _maintenance_plan_sha256(selection: dict[str, object]) -> str:
+    fields = ("repository", "control_ref", "ledger_ref", "code_sha", "catalog_digest")
+    selected_fields = ("run_id", "slot_id", "generation", "lens", "depth", "coverage_key", "fingerprint")
+    selected = selection.get("selected")
+    if not isinstance(selected, dict) or selection.get("status") != "SELECTED":
+        raise StrictMaintenanceAdmissionError("STRICT_PLAN_NOT_SELECTED")
+    try:
+        value = {key: selection[key] for key in fields}
+        value["selected"] = {key: selected[key] for key in selected_fields}
+    except KeyError as exc:
+        raise StrictMaintenanceAdmissionError("STRICT_PLAN_FIELDS_MISSING") from exc
+    if not isinstance(value["code_sha"], str) or re.fullmatch(r"[0-9a-f]{40}", value["code_sha"]) is None:
+        raise StrictMaintenanceAdmissionError("STRICT_PLAN_HEAD_INVALID")
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def _strict_plan_control(transport, selection, expected_plan_sha256):
+    if (not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_plan_sha256) is None
+            or _maintenance_plan_sha256(selection) != expected_plan_sha256):
+        raise StrictMaintenanceAdmissionError("STRICT_PLAN_CHANGED")
+    repo, control_ref = selection["repository"], selection["control_ref"]
+    control = transport.get_control(repo, control_ref)
+    if (control.get("repository") != repo or control.get("control_ref") != control_ref
+            or type(control.get("candidate_tasks")) is not list
+            or control["candidate_tasks"]
+            or any(control.get(key) is not False for key in
+                   ("producer_active", "human_gate", "reviewer_gate", "external_wait", "security_gate"))
+            or not isinstance(control.get("body"), str)
+            or control.get("body_sha256") != canonical_body_sha256(control["body"])):
+        raise StrictMaintenanceAdmissionError("STRICT_ORDINARY_SUPPLY_NOT_EMPTY_OR_UNVERIFIED")
+    branch = transport.get_default_branch(repo)
+    commit = branch.get("commit") if isinstance(branch, dict) else None
+    if not isinstance(commit, dict) or commit.get("sha") != selection["code_sha"]:
+        raise StrictMaintenanceAdmissionError("STRICT_PLAN_HEAD_CHANGED")
+    return control["body"]
+
+
 def execute_catalog_maintenance_publication(
     transport: _SyncCheckGitHubTransport,
     selection: dict[str, object],
@@ -1982,6 +2023,7 @@ def execute_catalog_maintenance_publication(
     attempt_id: str,
     observed_at: str,
     apply: bool,
+    expected_plan_sha256: str | None = None,
 ) -> dict[str, object]:
     repository = selection.get("repository")
     control_ref = selection.get("control_ref")
@@ -2019,6 +2061,11 @@ def execute_catalog_maintenance_publication(
         observed_at,
     )
     current_active = extract_active_run(ledger_body, repository)
+    strict_control_body = None
+    if expected_plan_sha256 is not None:
+        if current_active is not None:
+            raise StrictMaintenanceAdmissionError("STRICT_ACTIVE_RUN_EXISTS")
+        strict_control_body = _strict_plan_control(transport, selection, expected_plan_sha256)
     if current_active is not None:
         stable_fields = (
             "repository",
@@ -2037,10 +2084,15 @@ def execute_catalog_maintenance_publication(
             raise MaintenanceSupplyError(
                 "a different maintenance run is already active"
             )
-        desired_active = replace_active(
-            current_active,
-            publisher_attempt_id=attempt_id,
-        )
+        if current_active.publisher_attempt_id != attempt_id:
+            # The original publisher is the durable 3C exclusion identity.
+            # A successor may consume the existing candidate, not republish it
+            # under another attempt while the same run remains active.
+            raise MaintenanceSupplyError(
+                "active maintenance run belongs to a different publisher attempt; "
+                "reconcile using the original publisher attempt or resolve the active Ledger through its existing lifecycle"
+            )
+        desired_active = current_active
 
     edited_ledger, ledger_changed = replace_active_run(
         ledger_body,
@@ -2079,6 +2131,10 @@ def execute_catalog_maintenance_publication(
             attempt_id=attempt_id,
         )
     )
+    if strict_control_body is not None and control_body != strict_control_body:
+        # The Ledger may already have been written. Preserve the original
+        # publisher and require existing reconciliation; never claim no effect.
+        raise MaintenanceSupplyError("strict Control changed after Ledger preparation; active Ledger reconciliation required")
     control_snapshot.pop("expected_owner_body_sha256", None)
     ledger_snapshot = _catalog_ledger_snapshot(
         issue,
@@ -2118,6 +2174,9 @@ def execute_catalog_maintenance_publication(
         "reconciliation_required": False,
         "reason_code": None,
     }
+    if expected_plan_sha256 is not None:
+        payload["expected_maintenance_plan_sha256"] = expected_plan_sha256
+        payload["publisher_attempt_id"] = attempt_id
     if not apply:
         return payload
 
@@ -2180,12 +2239,30 @@ def _publish_maintenance(args: argparse.Namespace) -> int:
     transport = _SyncCheckGitHubTransport(token)
     observed_at = args.observed_at or _utc_now()
     control_ref = f"{DEVFLOW_REPOSITORY}#{args.control}"
+    expected = getattr(args, "expected_plan_sha256", None)
+
+    def strict_hold(reason_code, run_id=None):
+        payload = {"schema_version": "maintenance-catalog-publication.v1",
+                   "repository": args.repository, "control_ref": control_ref,
+                   "status": "NEEDS_EVIDENCE", "reason_code": reason_code,
+                   "applied": False, "reconciliation_required": False,
+                   "expected_maintenance_plan_sha256": expected,
+                   "publisher_attempt_id": args.attempt_id}
+        if run_id is not None:
+            payload["run_id"] = run_id
+        _write(payload, args.output)
+        return 2
+
+    if expected is not None and re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        return strict_hold("STRICT_PLAN_DIGEST_INVALID")
 
     ledger, ledger_error = find_maintenance_ledger(
         transport,
         args.repository,
     )
     if ledger_error is not None or ledger is None:
+        if expected is not None:
+            return strict_hold(ledger_error or "LEDGER_NOT_FOUND")
         payload = {
             "schema_version": "maintenance-catalog-publication.v1",
             "repository": args.repository,
@@ -2205,6 +2282,8 @@ def _publish_maintenance(args: argparse.Namespace) -> int:
     ledger_body = str(exact.get("body") or "")
     active = extract_active_run(ledger_body, args.repository)
     if active is not None:
+        if expected is not None:
+            return strict_hold("STRICT_ACTIVE_RUN_EXISTS", active.run_id)
         selection = _selection_from_active_run(
             args.repository,
             control_ref,
@@ -2219,6 +2298,8 @@ def _publish_maintenance(args: argparse.Namespace) -> int:
             observed_at,
         )
         if selection.get("status") != "SELECTED":
+            if expected is not None:
+                return strict_hold(selection.get("reason_code") or "STRICT_PLAN_NOT_SELECTED")
             if selection.get("reason_code") == LEDGER_SOURCE_UNAVAILABLE:
                 _write({
                     **selection,
@@ -2229,13 +2310,18 @@ def _publish_maintenance(args: argparse.Namespace) -> int:
             _write(selection, args.output)
             return 0
 
-    payload = execute_catalog_maintenance_publication(
-        transport,
-        selection,
-        attempt_id=args.attempt_id,
-        observed_at=observed_at,
-        apply=args.apply,
-    )
+    try:
+        payload = execute_catalog_maintenance_publication(
+            transport,
+            selection,
+            attempt_id=args.attempt_id,
+            observed_at=observed_at,
+            apply=args.apply,
+            expected_plan_sha256=expected,
+        )
+    except StrictMaintenanceAdmissionError as exc:
+        selected = selection.get("selected")
+        return strict_hold(str(exc), selected.get("run_id") if isinstance(selected, dict) else None)
     _write(payload, args.output)
     return 2 if (
         payload.get("reporting_error")
@@ -2801,6 +2887,7 @@ def _parser() -> argparse.ArgumentParser:
     publish_maintenance.add_argument("--repository", required=True)
     publish_maintenance.add_argument("--control", required=True, type=int)
     publish_maintenance.add_argument("--attempt-id", required=True)
+    publish_maintenance.add_argument("--expected-plan-sha256")
     publish_maintenance.add_argument(
         "--token-env",
         default="MAINTENANCE_SUPPLY_TOKEN",
@@ -2890,6 +2977,10 @@ def main(argv: list[str] | None = None) -> int:
             "error": type(exc).__name__,
             "message": str(exc),
         }
+        expected = getattr(args, "expected_plan_sha256", None)
+        if expected is not None:
+            error["expected_maintenance_plan_sha256"] = expected
+            error["publisher_attempt_id"] = getattr(args, "attempt_id", None)
         output = getattr(args, "output", None)
         _write(error, output)
         return 2

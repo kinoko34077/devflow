@@ -1790,11 +1790,22 @@ class CatalogMaintenancePublicationApplyTests(unittest.TestCase):
             return True
 
         def get_control(self, repository, control_ref):
+            from scripts import maintenance_audit as cli
             return {
                 "repository": repository,
                 "control_ref": control_ref,
                 "body": self.control_body,
+                "body_sha256": cli.canonical_body_sha256(self.control_body),
+                "candidate_tasks": getattr(self, "ordinary_candidates", []),
+                "producer_active": False,
+                "human_gate": False,
+                "reviewer_gate": False,
+                "external_wait": False,
+                "security_gate": False,
             }
+
+        def get_default_branch(self, repository):
+            return {"commit": {"sha": getattr(self, "current_head", "f" * 40)}}
 
         def post_supply_transition(self, body):
             self.transitions.append(body)
@@ -1844,6 +1855,140 @@ class CatalogMaintenancePublicationApplyTests(unittest.TestCase):
             transport.control_body.count('"task": "o/r#7"'),
             "one admission + one portfolio entry, never duplicate candidates",
         )
+
+    def test_different_publisher_cannot_rebind_an_active_catalog_run(self):
+        from scripts import maintenance_audit as cli
+        from tools.maintenance_ledger import extract_active_run
+
+        for partial_publication in (False, True):
+            with self.subTest(partial_publication=partial_publication):
+                transport = self.FakeTransport(fail_control_once=partial_publication)
+                selection = catalog_selection()
+                original = dict(
+                    attempt_id="attempt-p5",
+                    observed_at="2026-10-01T00:00:00Z",
+                    apply=True,
+                )
+                if partial_publication:
+                    with self.assertRaisesRegex(
+                        ms.MaintenanceSupplyError,
+                        "Control changed before catalog maintenance publication",
+                    ):
+                        cli.execute_catalog_maintenance_publication(
+                            transport, selection, **original,
+                        )
+                else:
+                    cli.execute_catalog_maintenance_publication(
+                        transport, selection, **original,
+                    )
+                snapshot = (
+                    transport.ledger_body, transport.control_body,
+                    list(transport.ledger_attempts), list(transport.control_attempts),
+                    list(transport.transitions),
+                )
+                for apply in (False, True):
+                    with self.assertRaisesRegex(
+                        ms.MaintenanceSupplyError, "different publisher attempt",
+                    ):
+                        cli.execute_catalog_maintenance_publication(
+                            transport, selection, attempt_id="attempt-p6",
+                            observed_at="2026-10-01T00:01:00Z", apply=apply,
+                        )
+                    self.assertEqual(snapshot, (
+                        transport.ledger_body, transport.control_body,
+                        list(transport.ledger_attempts), list(transport.control_attempts),
+                        list(transport.transitions),
+                    ))
+                    self.assertEqual(
+                        "attempt-p5",
+                        extract_active_run(transport.ledger_body, "o/r").publisher_attempt_id,
+                    )
+
+    def test_strict_publication_exact_plan_and_empty_ordinary_supply(self):
+        from scripts import maintenance_audit as cli
+        import hashlib, json
+
+        selection = catalog_selection()
+        # Independently reproduce the manager's fixed canonical digest contract.
+        value = {key: selection[key] for key in ("repository", "control_ref", "ledger_ref", "code_sha", "catalog_digest")}
+        value["selected"] = {key: selection["selected"][key] for key in ("run_id", "slot_id", "generation", "lens", "depth", "coverage_key", "fingerprint")}
+        expected = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+        transport = self.FakeTransport()
+        result = cli.execute_catalog_maintenance_publication(
+            transport, selection, attempt_id="attempt-p5", observed_at="2026-10-01T00:00:00Z", apply=True, expected_plan_sha256=expected,
+        )
+        self.assertTrue(result["applied"])
+        self.assertEqual(expected, result["expected_maintenance_plan_sha256"])
+        self.assertEqual("attempt-p5", result["publisher_attempt_id"])
+        self.assertEqual(1, len(transport.ledger_attempts))
+        self.assertEqual(1, len(transport.control_attempts))
+        # Strict unattended one-use cannot republish or recover an active run.
+        with self.assertRaisesRegex(cli.StrictMaintenanceAdmissionError, "STRICT_ACTIVE_RUN_EXISTS"):
+            cli.execute_catalog_maintenance_publication(
+                transport, selection, attempt_id="attempt-p5", observed_at="2026-10-01T00:00:00Z", apply=True, expected_plan_sha256=expected,
+            )
+        self.assertEqual(1, len(transport.ledger_attempts))
+        self.assertEqual(1, len(transport.control_attempts))
+
+    def test_strict_plan_drift_head_or_ordinary_supply_refuses_before_write(self):
+        from scripts import maintenance_audit as cli
+
+        selection = catalog_selection()
+        expected = cli._maintenance_plan_sha256(selection)
+        for change, reason in (("digest", "STRICT_PLAN_CHANGED"), ("head", "STRICT_PLAN_HEAD_CHANGED"), ("ordinary", "STRICT_ORDINARY_SUPPLY_NOT_EMPTY_OR_UNVERIFIED")):
+            with self.subTest(change=change):
+                transport = self.FakeTransport()
+                digest = expected
+                if change == "digest": digest = "a" * 64
+                if change == "head": transport.current_head = "b" * 40
+                if change == "ordinary": transport.ordinary_candidates = ["o/r#8"]
+                before = (transport.ledger_body, transport.control_body)
+                with self.assertRaisesRegex(cli.StrictMaintenanceAdmissionError, reason):
+                    cli.execute_catalog_maintenance_publication(
+                        transport, selection, attempt_id="attempt-p5", observed_at="2026-10-01T00:00:00Z", apply=True, expected_plan_sha256=digest,
+                    )
+                self.assertEqual(before, (transport.ledger_body, transport.control_body))
+                self.assertEqual([], transport.ledger_attempts + transport.control_attempts + transport.transitions)
+
+    def test_strict_cli_refusal_artifact_binds_expected_digest_without_effect(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+        from scripts import maintenance_audit as cli
+
+        selection = catalog_selection()
+        expected = "a" * 64
+        transport = self.FakeTransport()
+        args = Namespace(repository="o/r", control=1, attempt_id="attempt-p5", observed_at="2026-10-01T00:00:00Z", apply=True, token_env="fixture", output=None, expected_plan_sha256=expected)
+        with patch.object(cli, "_token_from_env", return_value="fixture"), patch.object(cli, "_SyncCheckGitHubTransport", return_value=transport), patch.object(cli, "find_maintenance_ledger", return_value=({"number":7}, None)), patch.object(cli, "collect_maintenance_selection", return_value=selection), patch.object(cli, "_write") as write:
+            self.assertEqual(2, cli._publish_maintenance(args))
+        payload = write.call_args.args[0]
+        self.assertEqual("maintenance-catalog-publication.v1", payload["schema_version"])
+        self.assertEqual("STRICT_PLAN_CHANGED", payload["reason_code"])
+        self.assertIs(payload["applied"], False)
+        self.assertEqual(expected, payload["expected_maintenance_plan_sha256"])
+        self.assertEqual("attempt-p5", payload["publisher_attempt_id"])
+        self.assertIs(payload["reconciliation_required"], False)
+        self.assertEqual(selection["selected"]["run_id"], payload["run_id"])
+        self.assertEqual([], transport.ledger_attempts + transport.control_attempts + transport.transitions)
+
+    def test_strict_control_drift_after_ledger_preserves_reconciliation_boundary(self):
+        from scripts import maintenance_audit as cli
+        from tools.maintenance_ledger import extract_active_run
+
+        class Drift(self.FakeTransport):
+            def update_issue_body(self, *args):
+                result = super().update_issue_body(*args)
+                self.control_body += "\nconcurrent ordinary supply change\n"
+                return result
+        transport = Drift()
+        selection = catalog_selection()
+        with self.assertRaisesRegex(ms.MaintenanceSupplyError, "active Ledger reconciliation required") as caught:
+            cli.execute_catalog_maintenance_publication(
+                transport, selection, attempt_id="attempt-p5", observed_at="2026-10-01T00:00:00Z", apply=True, expected_plan_sha256=cli._maintenance_plan_sha256(selection),
+            )
+        self.assertNotIsInstance(caught.exception, cli.StrictMaintenanceAdmissionError)
+        self.assertEqual("attempt-p5", extract_active_run(transport.ledger_body, "o/r").publisher_attempt_id)
+        self.assertEqual([], transport.control_attempts + transport.transitions)
 
     def test_ledger_drift_after_control_publication_returns_reconciliation_required(self):
         from scripts import maintenance_audit as cli

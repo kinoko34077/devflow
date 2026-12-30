@@ -152,6 +152,9 @@ class MaintenanceAuditWorkflowScheduleTests(unittest.TestCase):
         self.assertIn("MAINTENANCE_SUPPLY_TOKEN", job)
         self.assertIn("publish-maintenance", job)
         self.assertIn("withdraw-maintenance", job)
+        self.assertIn("expected_maintenance_plan_sha256:", self.text)
+        self.assertIn('--expected-plan-sha256 "$EXPECTED_MAINTENANCE_PLAN_SHA256"', job)
+        self.assertIn('expected maintenance plan digest is only valid for maintenance-publish', job)
         self.assertIn("--apply", job)
         self.assertNotIn("schedule:", job)
         self.assertNotIn("issues: write", job)
@@ -278,7 +281,7 @@ class MaintenanceAuditWorkflowScheduleTests(unittest.TestCase):
         section = self.text.split('  workflow_dispatch:\n    inputs:\n', 1)[1].split('\npermissions:', 1)[0]
         keys = [line for line in section.splitlines() if line.startswith('      ') and line.rstrip().endswith(':') and not line.startswith('        ')]
         self.assertLessEqual(len(keys), 25)
-        self.assertEqual(len(keys), 14)  # exact initial review, transition and reconcile IDs
+        self.assertEqual(len(keys), 15)  # existing IDs plus optional exact maintenance plan digest
         self.assertIn("      initial_review_comment:", keys)
         self.assertIn("      initial_transition_comment:", keys)
         self.assertIn("      initial_reconcile_operation_id:", keys)
