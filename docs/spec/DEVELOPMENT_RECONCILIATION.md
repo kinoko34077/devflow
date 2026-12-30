@@ -54,7 +54,16 @@ The reconciler MUST reject an input whose `observed_identity` is not the request
 - typed route: 既存 #761 `acceptance_preflight` のpacketに `pr_ref`（厳密な `kinoko34077/<repo>#<PR番号>`）・`pr_head_sha`（40桁SHA）を両方追加する場合、collectorは同一の現行Owner body SHA、完全な当該scope受入、元証拠・decision authorityと、別途取得した同一PR ref・headを照合する。旧Owner-only packetは旧入口で従来通り、PR用に流用しない。current Owner body digest/読取時刻/証拠参照/除外scope等の既存preflightもすべて成立が必要。
 - `evaluate_pr` の任意keyword `scope_acceptance_evidence`、`observed_issue_body_sha256`、`observed_pr_ref`、`now` を使うtyped routeは既存preflightを同じ判定内で呼ぶ。生の `pr_scope_acceptance_satisfied` と同時指定は曖昧なため拒否。typed出力はscopeだけを供給、Owner受入は別fact。独立した既存CI、正式Review/readiness、head、既存gatesは変更しない。packetのboolean自己申告はGitHub source verificationの代用ではない。
 - typed route の遷移判定は検証済み `pr_ref` を保持する。merge は指定repository/番号との一致を作用前に確認し、post-merge は再観測した `pr_ref` の一致を確認する。欠落・不一致時は作用しない。
-- 現Work Viewはreview/recovery publication読取だけでPR受入collector/merge dispatcherを持たない。typed routeの純粋判定成立は実運用の資格・source collectorや無人統合完遂を証明しない。既存実行経路へ接続する時は正本の明示typed scope evidence、現在版/証拠/decision authority/Review/CIの実取得を満たし、既存effect側の独立再観測・権限を維持する。
+- 現Work Viewはreview/recovery publication読取だけで実merge dispatcherを持たない。既存認証済み管理CLIで明示された真正Owner部分受入を観測する場合は、既存 `review_readiness` の任意入口を使用する（既定のadvisory/CIは変更なし）:
+
+  ```sh
+  python -B -m tools.review_readiness --repository kinoko34077/<repo> --pr-number <PR> --scope-acceptance-comment <Ownerのcomment ID>
+  ```
+
+  当該sourceはcanonical non-closing Owner Issueの信頼済み未編集コメント内に単一の fenced JSON として置く。#1424で実証した既存scope source fields（`task_ref`, `issue_body_sha256`, `acceptance_scope`, `status`, `evidence_refs`, `excluded_scopes`, `pr_ref`, `pr_head_sha`）に、既存reconcilerの明示 `reconciliation_facts`（`task_kind`, `acceptance_satisfied`: false, `owning_blocker`, `human_gate`, `external_wait`, `revertible`）だけを加える。sourceにcollectorの検証フラグや人間の最終受入を自己申告しない。今回のbounded routeは現在Ownerへのtrusted証拠comment refs、PRのexact ref/head/current base、既存formal readiness、native required check-runの正規app ID・conclusionを同じ認証readerで別取得する。未分類・欠落・改訂・不正・権限不足・未対応のCI sourceはHOLD/NEEDS_EVIDENCEとし、旧本文やCIだけからscope完了を推定しない。typed gate factsは信頼済みOwnerによる明示申告であり、利用者自身の承認の証明ではない。
+
+  出力はfull canonical PR ref、Owner revision、source/Review/check evidenceと既存純粋Decisionのread-only JSON（`can_authorize_execution: false`）。観測できた結果はexit 0、証拠不足はexit 2。現段階で実merge/close・新規権限・自動event dispatcherなし。effect側は別途canonical PR repo/ref・headと当該権限/安全境界を独立再観測する。
+- 現Work Viewの限界とtyped routeの純粋判定/観測呼出成立は実運用の資格・無人統合完遂を証明しない。既存実行経路へ接続する時は正本の明示typed scope evidence、現在版/証拠/decision authority/Review/CIの実取得を満たし、既存effect側の独立再観測・権限を維持する。
 - 実例: [Micro-Chordbot PR #127](https://github.com/kinoko34077/Micro-Chordbot/pull/127) はAudioClock部分回帰・exact-head CI・正式review成功後に通常統合されたが、[Owner #84](https://github.com/kinoko34077/Micro-Chordbot/issues/84#issuecomment-8209251538) の全実機・聴感などは未受入でOPEN。両者を単一の真偽値に偽装しない。
 
 No global time-to-live is invented here. A producer must provide the applicable freshness policy or the result is `NEEDS_EVIDENCE`. For Manual Execution Sessions, `CLAIMED`/`RUNNING` becomes stale only after one hour with neither a trusted record update nor linked branch/PR/check activity after the recorded checkpoint; `WAITING` remains active while its named blocker exists, then follows the same rule.

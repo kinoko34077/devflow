@@ -431,7 +431,7 @@ def _parse_owner_issue(value: str, caller_repository: str) -> tuple[str, int] | 
 
 
 def validate_pr_owner_metadata_event(
-    event: Any, repository_env: str,
+    event: Any, repository_env: str, *, include_subject: bool = False,
 ) -> dict[str, str]:
     """Require one canonical PR-to-Issue relation using the shared parser."""
     if type(event) is not dict or type(repository_env) is not str:
@@ -490,10 +490,13 @@ def validate_pr_owner_metadata_event(
             return _result(
                 "INVALID", "CONTRADICTORY_OWNER_AND_CLOSING_MARKER",
             )
-        return _result("VALID", "OWNER_AND_CLOSING_DECLARATION_AGREE")
+        return _result("VALID", "OWNER_AND_CLOSING_DECLARATION_AGREE",
+                       owner[1] if include_subject else None, owner[0])
     if owner is not None:
-        return _result("VALID", "OWNER_DECLARATION_PRESENT")
-    return _result("VALID", "CLOSING_DECLARATION_PRESENT")
+        return _result("VALID", "OWNER_DECLARATION_PRESENT",
+                       owner[1] if include_subject else None, owner[0])
+    return _result("VALID", "CLOSING_DECLARATION_PRESENT",
+                   closing_owner[1] if include_subject else None, closing_owner[0])
 
 
 def _owner_reconciliation_candidate(

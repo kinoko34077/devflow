@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, Callable
 import urllib.parse
 import urllib.request
 
@@ -283,10 +284,11 @@ def _latest_codex_summary(comments: list[dict[str, Any]]) -> dict[str, Any] | No
                                       int(c.get("id") or 0)))
 
 
-def _github_review_packet(repository: str, pr_number: int) -> tuple[
-    dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]
+def _github_review_packet_with_reader(repository: str, pr_number: int) -> tuple[
+    tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]],
+    Callable[[str], Any],
 ]:
-    """Read only native REST source records; reusable outside GitHub Actions."""
+    """Return native review records and the same authenticated GET reader."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("repository must be owner/name")
     if type(pr_number) is not int or pr_number < 1:
@@ -419,7 +421,15 @@ def _github_review_packet(repository: str, pr_number: int) -> tuple[
             and _verified_codex_summary(summary, head_sha)
             and trusted_bot_edit_history(summary)):
         verified_bot_ids.add(summary["id"])
-    return pr, reviews, comments, verified_bot_ids
+    return (pr, reviews, comments, verified_bot_ids), get_json
+
+
+def _github_review_packet(repository: str, pr_number: int) -> tuple[
+    dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]
+]:
+    """Read only native REST source records; reusable outside GitHub Actions."""
+    packet, _ = _github_review_packet_with_reader(repository, pr_number)
+    return packet
 
 
 def evaluate(
@@ -589,9 +599,39 @@ def main() -> int:
     parser.add_argument("--comments-json", type=Path)
     parser.add_argument("--repository", help="GitHub owner/name for authenticated read-only REST mode")
     parser.add_argument("--pr-number", type=int, help="PR number for REST mode")
+    parser.add_argument("--scope-acceptance-comment", type=int,
+                        help="Optional live read-only typed Owner scope decision comment ID; never authorizes a merge.")
     args = parser.parse_args()
 
     try:
+        if args.scope_acceptance_comment is not None:
+            if (args.repository is None or args.pr_number is None
+                    or args.pr_json or args.reviews_json or args.comments_json
+                    or args.scope_acceptance_comment < 1):
+                parser.error("scope observation requires live repository, PR number and positive Owner comment ID")
+            # Only the explicit management observation path imports the existing
+            # reconciler; ordinary advisory workflow behavior is unchanged.
+            try:
+                from tools.pr_scope_source import collect_scope_candidate
+            except ImportError:
+                print(json.dumps({"status": "NEEDS_EVIDENCE", "read_only": True,
+                                  "can_authorize_execution": False,
+                                  "reason": "SCOPE_COLLECTOR_UNAVAILABLE"}))
+                return 2
+            packet, get_json = _github_review_packet_with_reader(args.repository, args.pr_number)
+            pr, reviews, comments, verified = packet
+            result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
+            body = str(pr.get("body") or "")
+            formal, _ = _yes_no_field(body, "Formal review required")
+            different, _ = _yes_no_field(body, "Different reviewer required")
+            observation = collect_scope_candidate(
+                repository=args.repository, pr_number=args.pr_number,
+                comment_id=args.scope_acceptance_comment, pr=pr, readiness=result,
+                formal_required=formal, different_required=different,
+                get_json=get_json, now=datetime.now(timezone.utc),
+            )
+            print(json.dumps(observation, ensure_ascii=True, separators=(",", ":")))
+            return 0 if observation["status"] == "OBSERVED" else 2
         if args.repository is not None or args.pr_number is not None:
             if (args.repository is None or args.pr_number is None
                     or args.pr_json or args.reviews_json or args.comments_json):
@@ -617,6 +657,11 @@ def main() -> int:
             raise ValueError("PR/reviews/comments source JSON has invalid structure")
         result = evaluate(pr, reviews, comments, verified_codex_ids=verified_bot_ids)
     except (ValueError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        if args.scope_acceptance_comment is not None:
+            print(json.dumps({"status": "NEEDS_EVIDENCE", "read_only": True,
+                              "can_authorize_execution": False,
+                              "reason": "SCOPE_SOURCE_UNAVAILABLE_OR_INVALID"}))
+            return 2
         print(f"review-readiness: FAIL — source unavailable or invalid: {type(exc).__name__}")
         return 1
     status = "PASS" if result.ready else "FAIL"
