@@ -44,3 +44,34 @@ jobs:
           python tools/review_readiness.py \
             --repository "$GH_REPOSITORY" \
             --pr-number "$PR_NUMBER"
+
+
+  scope-source-observation:
+    # A trusted, explicit new Owner decision is a read-only observation
+    # trigger, not a command gateway or permission to act on the PR.
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.action == 'created' &&
+      github.repository == 'kinoko34077/devflow' &&
+      github.event.repository.private == false &&
+      github.event.issue.pull_request == null &&
+      github.event.issue.user.id == 79015263 &&
+      github.event.comment.user.id == 79015263 &&
+      github.event.sender.id == 79015263 &&
+      github.actor_id == '79015263' &&
+      startsWith(github.event.comment.body, '<!-- devflow-pr-scope-acceptance -->')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.x"
+
+      - name: Observe current typed Owner scope evidence (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_API_URL: ${{ github.api_url }}
+        run: python -B -m tools.review_readiness --scope-acceptance-event

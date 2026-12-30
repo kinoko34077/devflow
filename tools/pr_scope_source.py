@@ -23,6 +23,8 @@ _REPO = re.compile(r"kinoko34077/[A-Za-z0-9_.-]+\Z")
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _BODY_SHA = re.compile(r"[0-9a-f]{64}\Z")
 _PR_REF = re.compile(r"kinoko34077/[A-Za-z0-9_.-]+#[1-9][0-9]*\Z")
+SCOPE_EVENT_MARKER = "<!-- devflow-pr-scope-acceptance -->"
+_EVENT_REPOSITORY = "kinoko34077/devflow"
 _SOURCE_FIELDS = {
     "task_ref", "issue_body_sha256", "acceptance_scope", "status",
     "evidence_refs", "excluded_scopes", "pr_ref", "pr_head_sha",
@@ -66,6 +68,49 @@ def _time(value: Any) -> datetime:
 def _typed_source(comment: dict) -> dict | None:
     return parse_json_object_block("\n" + str(comment.get("body") or "") + "\n",
                                    "\n```json\n", "\n```\n", label="PR scope decision")
+
+
+def locate_scope_event(event: Any, env: dict[str, str],
+                       get_json: Callable[[str], Any]) -> tuple[str, int, int, dict]:
+    """Locate only a trusted explicit newly-created public same-repo decision.
+
+    The event does not grant source authority; re-read the actual original
+    comment, then the normal collector verifies the canonical Owner relation.
+    """
+    _require(isinstance(event, dict) and env.get("GITHUB_EVENT_NAME") == "issue_comment"
+             and env.get("GITHUB_REPOSITORY") == _EVENT_REPOSITORY
+             and env.get("GITHUB_ACTOR_ID") == "79015263"
+             and env.get("GITHUB_ACTOR") == "kinoko34077"
+             and env.get("GITHUB_TRIGGERING_ACTOR") == "kinoko34077"
+             and event.get("action") == "created", "SCOPE_EVENT_ACTOR_OR_ACTION_UNVERIFIED")
+    repo = event.get("repository") or {}
+    issue, comment = event.get("issue") or {}, event.get("comment") or {}
+    _require(isinstance(repo, dict) and repo.get("full_name") == _EVENT_REPOSITORY
+             and repo.get("private") is False
+             and isinstance(issue, dict) and isinstance(comment, dict)
+             and issue.get("pull_request") is None
+             and github_issue_trust.is_trusted_issue_author(issue)
+             and github_issue_trust.is_trusted_issue_author(comment)
+             and github_issue_trust.is_trusted_issue_author({"user": event.get("sender")})
+             and type(issue.get("number")) is int and issue["number"] > 0
+             and issue.get("html_url") == f"{_WEB}{_EVENT_REPOSITORY}/issues/{issue['number']}"
+             and type(comment.get("id")) is int and comment["id"] > 0
+             and isinstance(comment.get("body"), str)
+             and comment["body"].startswith(SCOPE_EVENT_MARKER + "\n"),
+             "SCOPE_EVENT_IDENTITY_OR_MARKER_UNVERIFIED")
+    issue_number, comment_id = issue["number"], comment["id"]
+    _comment_identity(comment, _EVENT_REPOSITORY, issue_number, comment_id)
+    current = _comment(get_json, _EVENT_REPOSITORY, issue_number, comment_id)
+    _require(current.get("body") == comment["body"]
+             and current.get("created_at") == current.get("updated_at"),
+             "SCOPE_EVENT_ORIGINAL_CHANGED")
+    source = _typed_source(current)
+    _require(isinstance(source, dict) and set(source) == _SOURCE_FIELDS
+             and source["task_ref"] == f"{_EVENT_REPOSITORY}#{issue_number}"
+             and isinstance(source["pr_ref"], str)
+             and re.fullmatch(re.escape(_EVENT_REPOSITORY) + r"#[1-9][0-9]*", source["pr_ref"]) is not None,
+             "SCOPE_EVENT_SOURCE_REF_UNVERIFIED")
+    return _EVENT_REPOSITORY, int(source["pr_ref"].rsplit("#", 1)[1]), comment_id, current
 
 
 def _valid_gates(gates: Any) -> bool:
@@ -159,10 +204,15 @@ def _pr_identity(pr: dict, repository: str, number: int) -> tuple:
     return head["sha"], base["sha"], base["ref"], pr["body"]
 
 
-def _required_checks(get_json, repository: str, branch: str, head: str) -> tuple[str, list[str]]:
-    branch_url = f"{_API}{repository}/branches/{quote(branch, safe='')}"
-    protection = get_json(branch_url + "/protection")
-    required = (protection.get("required_status_checks") or {})
+def _required_checks(get_json, repository: str, branch_snapshot: dict, head: str) -> tuple[str, list[str]]:
+    # The ordinary Contents-read branch endpoint supplies current base and
+    # native protection contexts/app IDs in the same response. Do not demand
+    # a separate Administration-read protection endpoint.
+    protection = branch_snapshot.get("protection") or {}
+    required = protection.get("required_status_checks") or {}
+    _require(branch_snapshot.get("protected") is True and protection.get("enabled") is True
+             and required.get("enforcement_level") in ("everyone", "non_admins"),
+             "REQUIRED_BRANCH_PROTECTION_UNVERIFIED")
     contexts, checks = required.get("contexts"), required.get("checks")
     _require(isinstance(contexts, list) and contexts
              and all(isinstance(x, str) and x for x in contexts)
@@ -288,7 +338,8 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
                             pr: dict[str, Any], readiness: Any, formal_required: bool,
                             different_required: bool, get_json: Callable[[str], Any],
                             native_reviews: list[dict], get_graphql: Callable[[str, dict[str, Any]], Any],
-                            now: datetime, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
+                            now: datetime, clock: Callable[[], datetime] | None = None,
+                            selected_comment: dict | None = None) -> dict[str, Any]:
     """Observe explicit scoped decision and native evidence, never execute a transition.
 
     Trust is limited to the canonical Owner account's declared scoped facts;
@@ -326,7 +377,13 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
         # than invent a non-blocking finding.
         _require(not unresolved_threads, "UNRESOLVED_REVIEW_THREADS_NEED_ASSESSMENT")
         thread_observed_at = clock()
-        decision_comment = _comment(get_json, owner_repo, owner_number, comment_id)
+        if selected_comment is None:
+            decision_comment = _comment(get_json, owner_repo, owner_number, comment_id)
+        else:
+            _comment_identity(selected_comment, owner_repo, owner_number, comment_id)
+            _require(github_issue_trust.is_trusted_issue_author(selected_comment),
+                     "SCOPE_COMMENT_ACTOR_UNVERIFIED")
+            decision_comment = selected_comment
         created = decision_comment.get("created_at")
         _require(isinstance(created, str) and created == decision_comment.get("updated_at")
                  and _time(created) <= now,
@@ -358,11 +415,12 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
             _require(ref.startswith(prefix) and re.fullmatch(r"[1-9][0-9]*", ref[len(prefix):]) is not None
                      and int(ref[len(prefix):]) != comment_id, "SCOPE_EVIDENCE_REF_NOT_OWNER")
             bound_refs[int(ref[len(prefix):])] = (ref, ref_hashes[ref])
-        checks, required_checks = _required_checks(get_json, repository, branch, head)
-        checks_at = clock()
         live_base = get_json(f"{_API}{repository}/branches/{quote(branch, safe='')}")
         _require(live_base.get("name") == branch and (live_base.get("commit") or {}).get("sha") == base,
                  "PR_BASE_STALE")
+        branch_at = clock()
+        checks, required_checks = _required_checks(get_json, repository, live_base, head)
+        checks_at = clock()
         fresh_pr = get_json(f"{_API}{repository}/pulls/{pr_number}")
         _require(_pr_identity(fresh_pr, repository, pr_number) == (head, base, branch, body),
                  "PR_EVIDENCE_CHANGED_DURING_READ")
@@ -397,7 +455,7 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
                 "owner_ref": task_ref, "owner_body_sha256": digest,
                 "scope_source": decision_comment["html_url"], "observed_at": owner_at.isoformat(),
                 "source_observed_at": {"review": now.isoformat(), "native_review_threads": thread_observed_at.isoformat(),
-                                       "checks": checks_at.isoformat(),
+                                       "branch_protection": branch_at.isoformat(), "checks": checks_at.isoformat(),
                                        "pr": pr_at.isoformat(), "owner_mailbox": mailbox_at.isoformat(),
                                        "owner_revision": owner_at.isoformat()},
                 "review_id": readiness.matched_review_id, "required_checks": required_checks,
