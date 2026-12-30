@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -47,8 +48,49 @@ def require(ok, reason):
         raise Hold(reason)
 
 
-def gh(*args):
-    return subprocess.run(['gh', *args], capture_output=True, text=True, check=True, timeout=45)
+def gh(*args, input=None):
+    return subprocess.run(['gh', *args], input=input, capture_output=True, text=True, check=True, timeout=45)
+
+
+def intent_dir():
+    # Existing private manager staging on the one designated Loft manager.
+    # No caller-specified path, no public receipt, no new queue or DB.
+    return Path.home() / '.local/state/kinotch-openclaw-workboard/reviewed-candidates'
+
+
+def intent_path(number, head):
+    path = intent_dir()
+    try:
+        info = path.lstat()
+        require(path.is_absolute() and path.resolve(strict=True) == path
+                and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not (stat.S_IMODE(info.st_mode) & 0o077), 'MANAGER_PRIVATE_INTENT_DIR_UNVERIFIED')
+    except OSError:
+        raise Hold('MANAGER_PRIVATE_INTENT_DIR_UNAVAILABLE') from None
+    # One durable tombstone per canonical PR also excludes concurrent new
+    # heads; the receipt body binds the exact head and base. A later head
+    # needs independent reconciliation of the old attempt, not a new ID.
+    return path / f'pr-scope-merge-intent-{number}.json'
+
+
+def reserve_intent(path, payload):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Hold('PR_EFFECT_INTENT_EXISTS_READBACK_ONLY') from None
+    # Even incomplete intent is a tombstone. Never unlink or overwrite on
+    # crash/error; an unresolved attempt requires a separate manager decision.
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        json.dump(payload, stream, sort_keys=True)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
 
 
 def current_release(get_json, root: Path):
@@ -117,10 +159,11 @@ def candidate_tree(get_json, number, head, base):
 
 
 class Transport:
-    def __init__(self, get_json, get_graphql, number, head, base, tree, digest, owner_ref, sender=gh):
+    def __init__(self, get_json, get_graphql, number, head, base, tree, digest, owner_ref, path, sender=gh):
         self.read, self.graph = get_json, get_graphql
         self.number, self.head, self.base, self.tree, self.digest, self.owner_ref = number, head, base, tree, digest, owner_ref
         self.sender = sender
+        self.path = path
         self.attempted = False
         self.merge_receipt = None
 
@@ -152,11 +195,19 @@ class Transport:
                 and sorted((c.get('context'), c.get('app_id')) for c in checks.get('checks', []))
                 == [('pr-owner-metadata', 15368), ('verify', 15368)],
                 'CURRENT_BASE_OR_NON_BYPASS_CI_UNVERIFIED')
+        reserve_intent(self.path, {'repository': REPO, 'pr_number': number, 'head_sha': self.head,
+                                   'base_sha': self.base, 'tree_sha': self.tree, 'owner_ref': self.owner_ref,
+                                   'policy_sha256': self.digest, 'intent_created_at': datetime.now(timezone.utc).isoformat(),
+                                   'status': 'ONE_USE_INTENT_NOT_PROOF_OF_EFFECT'})
         self.attempted = True
         try:
-            self.sender('pr', 'merge', str(number), '-R', f'github.com/{REPO}', '--squash',
-                        '--match-head-commit', self.head, '--subject', f'検証済み限定scope統合 (#{number})',
-                        '--body', f'Refs {self.owner_ref}; PR #{number}')
+            # Fixed native merge endpoint. Unlike gh pr merge on a merge
+            # queue, this request cannot enqueue an automatic future merge.
+            payload = {'sha': self.head, 'merge_method': 'squash',
+                       'commit_title': f'検証済み限定scope統合 (#{number})',
+                       'commit_message': f'Refs {self.owner_ref}; PR #{number}'}
+            self.sender('api', '--hostname', 'github.com', '--method', 'PUT',
+                        f'repos/{REPO}/pulls/{number}/merge', '--input', '-', input=json.dumps(payload))
         except (OSError, subprocess.SubprocessError):
             # A lost response is not a failed effect. Let the existing effect
             # kernel perform exactly one native readback; never submit again.
@@ -176,6 +227,10 @@ def run(number, head, base, comment, digest, *, readers, root, sender=gh):
     if prior.get('merged') is True:
         return {'status': 'ALREADY_MERGED_OBSERVED', 'applied': False, 'attempted': False,
                 'canonical_pr_ref': f'{REPO}#{number}', 'head_sha': head}
+    path = intent_path(number, head)
+    if os.path.lexists(path):
+        return {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False,
+                'reason': 'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY', 'canonical_pr_ref': f'{REPO}#{number}'}
     tree = candidate_tree(get_json, number, head, base)
     packet, _, _ = _github_review_packet_with_reader(REPO, number, readers=readers)
     pr, reviews, comments, verified = packet
@@ -197,7 +252,7 @@ def run(number, head, base, comment, digest, *, readers, root, sender=gh):
             and decision.get('task_ref') == obs.get('owner_ref') and isinstance(obs.get('owner_ref'), str)
             and re.fullmatch(r'kinoko34077/devflow#[1-9][0-9]*', obs['owner_ref']),
             'FRESH_SCOPED_CANDIDATE_NOT_ELIGIBLE')
-    transport = Transport(get_json, get_graphql, number, head, base, tree, digest, obs['owner_ref'], sender)
+    transport = Transport(get_json, get_graphql, number, head, base, tree, digest, obs['owner_ref'], path, sender)
     try:
         outcome = execute_merge(Decision(**decision), transport, REPO)
     except (Hold, OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, DevflowMCPError):

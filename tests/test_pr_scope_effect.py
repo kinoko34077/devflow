@@ -1,5 +1,7 @@
 """Manager bridge fixtures, no native GitHub writes or model calls."""
 import hashlib
+import json
+import tempfile
 import subprocess
 import unittest
 from unittest.mock import Mock, patch
@@ -15,6 +17,10 @@ OWNER = f'{effect.REPO}#1416'
 
 class EffectTests(unittest.TestCase):
     def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = patch.object(effect, "intent_dir", return_value=Path(self.tmp.name))
+        p.start(); self.addCleanup(p.stop)
         self.pr = {'number': N, 'html_url': f'{effect.WEB}/pull/{N}', 'state':'open', 'merged':False,
                    'draft':False, 'head':{'sha':HEAD}, 'body':'',
                    'base':{'sha':BASE,'ref':'main','repo':{'full_name':effect.REPO}}}
@@ -40,7 +46,7 @@ class EffectTests(unittest.TestCase):
     def get(self,url):
         return self.records[url]
 
-    def merge(self,*args):
+    def merge(self,*args,**kwargs):
         self.pr.update(state='closed', merged=True, merge_commit_sha=MERGE)
 
     def run_effect(self):
@@ -55,7 +61,11 @@ class EffectTests(unittest.TestCase):
         self.assertEqual(result['receipt']['tree_sha'],TREE)
         self.sender.assert_called_once()
         args=self.sender.call_args.args
-        self.assertIn('--match-head-commit',args)
+        self.assertIn('PUT',args)
+        self.assertIn(f'repos/{effect.REPO}/pulls/{N}/merge',args)
+        body=json.loads(self.sender.call_args.kwargs['input'])
+        self.assertEqual(body['sha'],HEAD)
+        self.assertEqual(body['merge_method'],'squash')
         for flag in ('--admin','--auto','--delete-branch'):
             self.assertNotIn(flag,args)
         self.assertEqual(self.run_effect()['status'],'ALREADY_MERGED_OBSERVED')
@@ -82,8 +92,8 @@ class EffectTests(unittest.TestCase):
         self.sender.assert_not_called()
 
     def test_lost_response_actual_readback(self):
-        def lost(*args):
-            self.merge(*args)
+        def lost(*args,**kwargs):
+            self.merge(*args,**kwargs)
             raise subprocess.TimeoutExpired('gh', 45)
         self.sender.side_effect=lost
         self.assertEqual(self.run_effect()['status'],'MERGE_CONFIRMED')
@@ -95,6 +105,9 @@ class EffectTests(unittest.TestCase):
         self.assertEqual(result['status'],'NEEDS_EVIDENCE')
         self.assertTrue(result['attempted'])
         self.sender.assert_called_once()
+        follow=self.run_effect()
+        self.assertEqual(follow['reason'],'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY')
+        self.sender.assert_called_once()
 
     def test_postmerge_tree_mismatch(self):
         self.records[f'{effect.API}/git/commits/{MERGE}']['tree']['sha']='f'*40
@@ -102,6 +115,19 @@ class EffectTests(unittest.TestCase):
         self.assertEqual(result['status'],'NEEDS_EVIDENCE')
         self.assertTrue(result['attempted'])
         self.sender.assert_called_once()
+
+    def test_existing_empty_intent_still_holds(self):
+        effect.intent_path(N,HEAD).touch()
+        self.assertEqual(self.run_effect()["reason"],"PR_EFFECT_INTENT_EXISTS_READBACK_ONLY")
+        self.sender.assert_not_called()
+
+    def test_new_head_cannot_bypass_unreconciled_intent(self):
+        old=effect.intent_path(N,HEAD)
+        effect.reserve_intent(old,{"head_sha":HEAD})
+        self.assertEqual(old,effect.intent_path(N,"e"*40))
+        with self.assertRaises(effect.Hold):
+            effect.reserve_intent(effect.intent_path(N,"e"*40),{"head_sha":"e"*40})
+        self.assertEqual(json.loads(old.read_text())["head_sha"],HEAD)
 
     def test_event_context_forbidden(self):
         with patch.dict(effect.os.environ,{'GITHUB_EVENT_PATH':'fake'}):
