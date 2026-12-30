@@ -74,7 +74,11 @@ class EffectTests(unittest.TestCase):
         self.assertEqual(body['merge_method'],'squash')
         for flag in ('--admin','--auto','--delete-branch'):
             self.assertNotIn(flag,args)
-        self.assertEqual(self.run_effect()['status'],'ALREADY_MERGED_OBSERVED')
+        recovered=self.run_effect()
+        self.assertEqual(recovered['status'],'EXPECTED_MERGED_STATE_OBSERVED')
+        self.assertFalse(recovered['applied']); self.assertFalse(recovered['attempted'])
+        self.assertEqual(recovered['prior_effect_attribution'],'UNPROVEN')
+        self.assertEqual(recovered['receipt']['merge_sha'],MERGE)
         self.sender.assert_called_once()
 
     def test_observation_without_candidate_holds(self):
@@ -124,7 +128,7 @@ class EffectTests(unittest.TestCase):
 
     def test_existing_empty_intent_still_holds(self):
         effect.intent_path(N,HEAD).touch()
-        self.assertEqual(self.run_effect()["reason"],"PR_EFFECT_INTENT_EXISTS_READBACK_ONLY")
+        self.assertEqual(self.run_effect()["reason"],"PR_EFFECT_INTENT_INVALID")
         self.sender.assert_not_called()
 
     def test_new_head_cannot_bypass_unreconciled_intent(self):
@@ -134,6 +138,47 @@ class EffectTests(unittest.TestCase):
         with self.assertRaises(effect.Hold):
             effect.reserve_intent(effect.intent_path(N,"e"*40),{"head_sha":"e"*40})
         self.assertEqual(json.loads(old.read_text())["head_sha"],HEAD)
+
+    def test_already_merged_without_intent_is_generic(self):
+        self.merge()
+        result=self.run_effect()
+        self.assertEqual(result['status'],'ALREADY_MERGED_OBSERVED')
+        self.assertNotIn('receipt',result)
+        self.sender.assert_not_called()
+
+    def test_restart_readback_mismatch_never_claims_success(self):
+        self.assertEqual(self.run_effect()['status'],'MERGE_CONFIRMED')
+        self.records[f'{effect.API}/git/commits/{MERGE}']['parents']=[{'sha':'f'*40}]
+        result=self.run_effect()
+        self.assertEqual(result['reason'],'POSTMERGE_TREE_OR_PARENT_UNCONFIRMED')
+        self.assertFalse(result['attempted']); self.assertNotIn('receipt',result)
+        self.sender.assert_called_once()
+
+    def test_restart_readback_corrupt_or_untrusted_receipt_never_claims_success(self):
+        self.assertEqual(self.run_effect()['status'],'MERGE_CONFIRMED')
+        path=effect.intent_path(N,HEAD)
+        original=path.read_bytes()
+        obj=json.loads(original)
+        for key,value in [('repository','somebody/else'),('pr_number',True),('owner_ref','wrong'),
+                          ('tree_sha','x'*40),('status','MERGE_CONFIRMED')]:
+            with self.subTest(key=key):
+                path.write_text(json.dumps({**obj,key:value}))
+                self.assertEqual(self.run_effect()['reason'],'PR_EFFECT_INTENT_INVALID')
+        path.write_text(original.decode().replace('"repository":', '"repository":"duplicate","repository":'))
+        self.assertEqual(self.run_effect()['reason'],'PR_EFFECT_INTENT_INVALID')
+        path.write_bytes(original);path.chmod(0o644)
+        self.assertEqual(self.run_effect()['reason'],'PR_EFFECT_INTENT_INVALID')
+        self.sender.assert_called_once()
+
+    def test_restarted_current_new_head_preserves_old_unreconciled_intent(self):
+        self.sender.side_effect=subprocess.TimeoutExpired('gh',45)
+        self.run_effect()
+        path=effect.intent_path(N,HEAD); original=path.read_bytes()
+        self.pr['head']['sha']='e'*40
+        result=effect.reconcile_intent(self.get,path,N,self.pr)
+        self.assertEqual(result['reason'],'PR_EFFECT_INTENT_HEAD_CHANGED_RECONCILIATION_REQUIRED')
+        self.assertEqual(path.read_bytes(),original)
+        self.sender.assert_called_once()
 
     def test_event_context_forbidden(self):
         for key in ('GITHUB_ACTIONS', 'GITHUB_EVENT_PATH', 'GITHUB_EVENT_NAME'):

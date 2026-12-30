@@ -21,6 +21,7 @@ from tools.ci_github_evidence import read_pr_verification
 from tools.development_reconciler import Decision, execute_merge
 from tools.devflow_mcp_core import GitHubReader, DevflowMCPError
 from tools.pr_scope_source import collect_scope_candidate
+from tools.marker_json import _reject_duplicate_json_keys
 from tools.review_readiness import (_github_review_packet_with_reader,
                                     _github_source_readers, _yes_no_field, evaluate)
 
@@ -91,6 +92,74 @@ def reserve_intent(path, payload):
     finally:
         os.close(dfd)
 
+
+
+INTENT_FIELDS = {'repository', 'pr_number', 'head_sha', 'base_sha', 'tree_sha',
+                 'owner_ref', 'policy_sha256', 'intent_created_at', 'status'}
+
+
+def read_intent(path, number):
+    """Read and validate the existing one-use tombstone without modifying it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                    and stat.S_IMODE(before.st_mode) == 0o600 and before.st_nlink == 1
+                    and 0 < before.st_size <= 4096, 'PR_EFFECT_INTENT_INVALID')
+            raw = stream.read(4097)
+            after = os.fstat(stream.fileno())
+            current = path.lstat()
+            signature = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                                      info.st_mode, info.st_uid, info.st_nlink)
+            require(len(raw) == before.st_size and signature(before) == signature(after) == signature(current),
+                    'PR_EFFECT_INTENT_CHANGED_DURING_READ')
+        obj = json.loads(raw, object_pairs_hook=lambda pairs:
+                         _reject_duplicate_json_keys(pairs, label='merge intent'))
+        require(type(obj) is dict and set(obj) == INTENT_FIELDS and obj['repository'] == REPO
+                and type(obj['pr_number']) is int and obj['pr_number'] == number
+                and all(isinstance(obj[key], str) and SHA.fullmatch(obj[key])
+                        for key in ('head_sha', 'base_sha', 'tree_sha'))
+                and isinstance(obj['owner_ref'], str) and re.fullmatch(r'kinoko34077/devflow#[1-9][0-9]*', obj['owner_ref'])
+                and isinstance(obj['policy_sha256'], str) and DIGEST.fullmatch(obj['policy_sha256'])
+                and obj['status'] == 'ONE_USE_INTENT_NOT_PROOF_OF_EFFECT'
+                and isinstance(obj['intent_created_at'], str)
+                and datetime.fromisoformat(obj['intent_created_at']).tzinfo is not None,
+                'PR_EFFECT_INTENT_INVALID')
+        return obj
+    except Hold:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise Hold('PR_EFFECT_INTENT_INVALID') from None
+
+
+def native_merged_receipt(get_json, pr, *, base, tree):
+    require(pr.get('state') == 'closed' and pr.get('merged') is True, 'NATIVE_MERGE_NOT_CONFIRMED')
+    commit_sha = pr.get('merge_commit_sha')
+    require(isinstance(commit_sha, str) and SHA.fullmatch(commit_sha), 'MERGED_SHA_UNKNOWN')
+    commit = get_json(f'{API}/git/commits/{commit_sha}')
+    require(commit.get('sha') == commit_sha and (commit.get('tree') or {}).get('sha') == tree
+            and [p.get('sha') for p in commit.get('parents', [])] == [base],
+            'POSTMERGE_TREE_OR_PARENT_UNCONFIRMED')
+    return {'merge_sha': commit_sha, 'tree_sha': tree, 'base_sha': base}
+
+
+def reconcile_intent(get_json, path, number, pr):
+    result = {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False,
+              'canonical_pr_ref': f'{REPO}#{number}', 'prior_effect_attribution': 'UNPROVEN'}
+    try:
+        intent = read_intent(path, number)
+        result['intent_head_sha'] = intent['head_sha']
+        require((pr.get('head') or {}).get('sha') == intent['head_sha'],
+                'PR_EFFECT_INTENT_HEAD_CHANGED_RECONCILIATION_REQUIRED')
+        require(pr.get('merged') is True, 'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY')
+        receipt = native_merged_receipt(get_json, pr, base=intent['base_sha'], tree=intent['tree_sha'])
+        return {**result, 'status': 'EXPECTED_MERGED_STATE_OBSERVED', 'receipt': receipt,
+                'head_sha': intent['head_sha'], 'owner_ref': intent['owner_ref']}
+    except Hold as exc:
+        return {**result, 'reason': str(exc)}
+    except (DevflowMCPError, OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return {**result, 'reason': 'PR_EFFECT_INTENT_READBACK_UNAVAILABLE'}
 
 
 def current_release(get_json, root: Path):
@@ -171,13 +240,7 @@ class Transport:
         require(repository == REPO and number == self.number, 'TRANSPORT_TARGET_MISMATCH')
         pr = native_pr(self.read, number, self.head, self.base)
         if pr.get('merged') is True:
-            commit_sha = pr.get('merge_commit_sha')
-            require(isinstance(commit_sha, str) and SHA.fullmatch(commit_sha), 'MERGED_SHA_UNKNOWN')
-            commit = self.read(f'{API}/git/commits/{commit_sha}')
-            require(commit.get('sha') == commit_sha and (commit.get('tree') or {}).get('sha') == self.tree
-                    and [p.get('sha') for p in commit.get('parents', [])] == [self.base],
-                    'POSTMERGE_TREE_OR_PARENT_UNCONFIRMED')
-            self.merge_receipt = {'merge_sha': commit_sha, 'tree_sha': self.tree, 'base_sha': self.base}
+            self.merge_receipt = native_merged_receipt(self.read, pr, base=self.base, tree=self.tree)
         return {'state': pr['state'], 'merged': pr.get('merged'), 'head_sha': self.head}
 
     def merge_pr(self, repository, number, expected_head_sha):
@@ -224,13 +287,12 @@ def run(number, head, base, comment, digest, *, readers, root, sender=gh):
     current_release(get_json, root)
     authority_context(get_json, digest)
     prior = native_pr(get_json, number, head, base)
+    path = intent_path(number, head)
+    if os.path.lexists(path):
+        return reconcile_intent(get_json, path, number, prior)
     if prior.get('merged') is True:
         return {'status': 'ALREADY_MERGED_OBSERVED', 'applied': False, 'attempted': False,
                 'canonical_pr_ref': f'{REPO}#{number}', 'head_sha': head}
-    path = intent_path(number, head)
-    if os.path.lexists(path):
-        return {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False,
-                'reason': 'PR_EFFECT_INTENT_EXISTS_READBACK_ONLY', 'canonical_pr_ref': f'{REPO}#{number}'}
     tree = candidate_tree(get_json, number, head, base)
     packet, _, _ = _github_review_packet_with_reader(REPO, number, readers=readers)
     pr, reviews, comments, verified = packet
@@ -282,7 +344,7 @@ def main():
         result = {'status': 'NEEDS_EVIDENCE', 'applied': False, 'attempted': False,
                   'reason': 'MANAGER_SOURCE_UNAVAILABLE_OR_INVALID'}
     print(json.dumps(result, ensure_ascii=True, separators=(',', ':')))
-    return 0 if result['status'] in ('MERGE_CONFIRMED', 'ALREADY_MERGED_OBSERVED') else 2
+    return 0 if result['status'] in ('MERGE_CONFIRMED', 'ALREADY_MERGED_OBSERVED', 'EXPECTED_MERGED_STATE_OBSERVED') else 2
 
 
 if __name__ == '__main__':
