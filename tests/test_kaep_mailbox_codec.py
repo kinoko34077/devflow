@@ -8,7 +8,7 @@ import unittest
 from tools.kaep_mailbox_codec import (
     InvalidMessage, MARKER, decode_comment, encode_comment, has_kaep_marker, fingerprint,
     read_mailbox, unique_pairs, validate, verify_reply_chain,
-    isolate_cross_exchange_replies,
+    isolate_cross_exchange_replies, read_grant_mailbox, discover_grant_requests,
 )
 
 TASK = "kinoko34077/devflow#503"
@@ -293,6 +293,103 @@ class KAEPMailboxContract(unittest.TestCase):
         d=envelope()
         reversed_keys={k:d[k] for k in reversed(list(d))}
         self.assertEqual(fingerprint(d),fingerprint(reversed_keys))
+
+class KAEPOwnerGrantDiscoveryContract(unittest.TestCase):
+    GRANT = "2026-12-30T01:24:36Z"
+    BEFORE = "2026-12-09T23:19:13Z"
+
+    def request(self, suffix, **kw):
+        data = envelope(
+            exchange_id="ex_grant_" + suffix,
+            message_id="msg_grant_" + suffix,
+            idempotency_key="kaep.grant." + suffix,
+            intent="ANALYZE",
+            scope={"repository": "kinoko34077/devflow", "expected_head": "a" * 40, "effect": "READ_ONLY"},
+        )
+        data.update(kw)
+        return data
+
+    def row(self, cid, data, *, created=None, updated=None, owner=True, raw=False):
+        stamp = created or self.GRANT
+        body = (MARKER + "\n" + chr(96) * 3 + "json\n" + json.dumps(data) + "\n" + chr(96) * 3
+                if raw else encode_comment(data))
+        return {"id": cid, "body": body, "issue_url": "https://api.github.com/repos/kinoko34077/devflow/issues/503",
+                "created_at": stamp, "updated_at": updated or stamp,
+                "user": {"id": 79015263 if owner else 1, "login": "kinoko34077" if owner else "other"},
+                "author_association": "OWNER" if owner else "NONE"}
+
+    def foreign(self):
+        data = self.request("old")
+        data["scope"]["repository"] = "kinoko34077/audio-time-frequency-lab"
+        return data
+
+    def authority(self, rows):
+        return read_grant_mailbox(rows, task_ref=TASK, not_before=self.GRANT,
+                                  owner_id=79015263, owner_login="kinoko34077")
+
+    def discovery(self, rows):
+        return discover_grant_requests(rows, task_ref=TASK, not_before=self.GRANT,
+                                       owner_id=79015263, owner_login="kinoko34077",
+                                       recipient="claude-code", intents=("ANALYZE", "REPORT"))
+
+    def test_old_foreign_root_isolated_without_repairing_or_admitting_it(self):
+        original = self.row(1, self.foreign(), created=self.BEFORE, raw=True)
+        current = self.request("new")
+        rows = [original, self.row(2, current)]
+        with self.assertRaisesRegex(InvalidMessage, "REPOSITORY_TASK_MISMATCH"):
+            read_mailbox(rows, task_ref=TASK)
+        accepted, quarantined = self.authority(rows)
+        self.assertEqual(accepted, [(2, current)])
+        self.assertEqual(quarantined, [1])
+        with self.assertRaisesRegex(InvalidMessage, "REPOSITORY_TASK_MISMATCH"):
+            decode_comment(original["body"], task_ref=TASK)
+
+    def test_only_immutable_pregrant_owner_root_is_eligible_for_quarantine(self):
+        for kwargs in ({"created": self.GRANT}, {"created": self.BEFORE, "updated": self.GRANT},
+                       {"created": self.BEFORE, "owner": False}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(InvalidMessage):
+                self.authority([self.row(1, self.foreign(), raw=True, **kwargs)])
+        malformed = self.foreign()
+        malformed["payload"] = {"text": ""}
+        with self.assertRaisesRegex(InvalidMessage, "INVALID_TEXT"):
+            self.authority([self.row(1, malformed, created=self.BEFORE, raw=True)])
+
+    def test_foreign_identity_and_descendant_cannot_be_hidden(self):
+        invalid = self.foreign()
+        original = self.row(1, invalid, created=self.BEFORE, raw=True)
+        for name in ("message_id", "idempotency_key", "exchange_id"):
+            current = self.request("new", **{name: invalid[name]})
+            with self.subTest(name=name), self.assertRaisesRegex(InvalidMessage, "QUARANTINED_FOREIGN_IDENTITY_CONFLICT"):
+                self.authority([original, self.row(2, current)])
+        reply = self.request("reply", kind="ANSWER", in_reply_to=invalid["message_id"])
+        with self.assertRaisesRegex(InvalidMessage, "QUARANTINED_FOREIGN_IDENTITY_CONFLICT"):
+            self.authority([original, self.row(2, reply)])
+
+    def test_discovery_inclusive_current_owner_only_and_edited_old_is_partial(self):
+        current = self.request("new")
+        old = self.row(1, self.request("old"), created=self.BEFORE)
+        edited_old = self.row(2, self.request("edited"), created=self.BEFORE, updated=self.GRANT)
+        current_row = self.row(3, current)
+        wrong_actor = self.row(4, self.request("wrong"), owner=False)
+        edited_current = self.row(5, self.request("editnew"), updated="2026-12-30T01:24:37Z")
+        foreign = self.row(6, self.foreign(), raw=True)
+        result, partial = self.discovery([old, edited_old, current_row, wrong_actor, edited_current, foreign])
+        self.assertEqual(result, [(3, current)])
+        self.assertTrue(partial)
+        self.assertEqual(self.discovery([old]), ([], False))
+
+    def test_discovery_is_locator_not_reply_or_collision_authority(self):
+        request = self.request("new")
+        reply = self.request("reply", kind="ANSWER", in_reply_to=request["message_id"], exchange_id=request["exchange_id"])
+        rows = [self.row(1, request), self.row(2, reply)]
+        self.assertEqual(self.discovery(rows), ([(1, request)], False))
+        accepted, quarantined = self.authority(rows)
+        self.assertEqual(len(accepted), 2)
+        self.assertEqual(quarantined, [])
+        conflict = self.request("other", idempotency_key=request["idempotency_key"])
+        with self.assertRaises(InvalidMessage):
+            self.authority(rows + [self.row(3, conflict)])
+
 
 if __name__ == "__main__":
     unittest.main()

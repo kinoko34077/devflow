@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from tools.kaep_repository_validation import REPOSITORY, TASK_REF
@@ -136,7 +137,7 @@ def encode_comment(data: dict[str, Any]) -> str:
     if len(body.encode("utf-8")) > 8192: fail("COMMENT_TOO_LARGE")
     return body
 
-def decode_comment(body: str, *, task_ref: str | None = None) -> dict[str, Any]:
+def _decode_wire(body: str) -> dict[str, Any]:
     if type(body) is not str or len(body.encode("utf-8")) > 8192: fail("COMMENT_TOO_LARGE")
     # One exact Claude footer is presentation only and cannot identify a model.
     wire = body[:-len(CLAUDE_CODE_FOOTER)] if body.endswith(CLAUDE_CODE_FOOTER) else body
@@ -162,7 +163,11 @@ def decode_comment(body: str, *, task_ref: str | None = None) -> dict[str, Any]:
     except (json.JSONDecodeError, UnicodeError, RecursionError, ValueError) as exc:
         if isinstance(exc, InvalidMessage): raise
         fail("MALFORMED_JSON")
-    return validate(data, task_ref=task_ref)
+    return data
+
+
+def decode_comment(body: str, *, task_ref: str | None = None) -> dict[str, Any]:
+    return validate(_decode_wire(body), task_ref=task_ref)
 
 FIXED_ACK = "Received the referenced KAEP message. This acknowledges receipt only; no task execution, provider run, or authorization is asserted."
 IMPLEMENTATION_RECIPIENTS = frozenset({"claude-code", "codex"})
@@ -238,6 +243,153 @@ def read_mailbox(comments: Sequence[Mapping[str, Any]], *, task_ref: str, after_
         if c["id"] > after_id and (recipient is None or recipient == d["recipient"]):
             out.append((c["id"], d))
     return out
+
+def _grant_time(value: object) -> datetime:
+    if type(value) is not str or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value) is None:
+        fail("INVALID_GRANT_DISCOVERY_TIME")
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        fail("INVALID_GRANT_DISCOVERY_TIME")
+
+
+def _owner_row(row: Mapping[str, Any], task_ref: str, owner_id: int, owner_login: str) -> bool:
+    repository, number = task_ref.split("#", 1)
+    user = row.get("user")
+    return (type(user) is dict and type(user.get("id")) is int and user["id"] == owner_id
+            and user.get("login") == owner_login and row.get("author_association") == "OWNER"
+            and row.get("issue_url") == f"https://api.github.com/repos/{repository}/issues/{number}")
+
+
+def _grant_scope(task_ref: str, owner_id: int, owner_login: str, not_before: str) -> datetime:
+    if (type(task_ref) is not str or TASK_REF.fullmatch(task_ref) is None
+            or type(owner_id) is not int or owner_id <= 0 or type(owner_login) is not str
+            or task_ref.split("/", 1)[0] != owner_login):
+        fail("INVALID_GRANT_DISCOVERY_SCOPE")
+    return _grant_time(not_before)
+
+
+def discover_grant_requests(
+    comments: Sequence[Mapping[str, Any]], *, task_ref: str, not_before: str,
+    owner_id: int, owner_login: str, recipient: str, intents: Sequence[str],
+) -> tuple[list[tuple[int, dict[str, Any]]], bool]:
+    """Candidate-only prefilter of complete recent *updated* rows. No authority.
+
+    Caller must establish the exact native since cutoff/complete pagination
+    and independently perform full live admission of every selected source.
+    No reply, cancellation, duplicate or source authority is inferred here.
+    """
+    cutoff = _grant_scope(task_ref, owner_id, owner_login, not_before)
+    if recipient not in RECIPIENTS or not intents or any(v not in INTENTS for v in intents):
+        fail("INVALID_GRANT_DISCOVERY_SCOPE")
+    seen: set[int] = set()
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    partial = False
+    for c in comments:
+        if type(c.get("id")) is not int or c["id"] <= 0 or c["id"] in seen:
+            fail("INVALID_COMMENT_ID")
+        seen.add(c["id"])
+        created, updated = _grant_time(c.get("created_at")), _grant_time(c.get("updated_at"))
+        if created > updated:
+            fail("INVALID_GRANT_DISCOVERY_TIME")
+        repository, number = task_ref.split("#", 1)
+        if c.get("issue_url") != f"https://api.github.com/repos/{repository}/issues/{number}":
+            fail("TASK_MISMATCH")
+        body = c.get("body")
+        if not has_kaep_marker(body):
+            continue
+        if created < cutoff:
+            # Old edited rows are surfaced by the updated-at query; they
+            # may be relevant to full current history, not new authority.
+            if created != updated:
+                partial = True
+            continue
+        try:
+            d = decode_comment(body, task_ref=task_ref)
+        except InvalidMessage:
+            partial = True
+            continue
+        if d["kind"] != "REQUEST" or d["in_reply_to"] is not None or d["recipient"] != recipient:
+            continue
+        if d["intent"] not in intents or d["scope"]["effect"] != "READ_ONLY" or d["scope"]["expected_head"] is None:
+            continue
+        if not _owner_row(c, task_ref, owner_id, owner_login):
+            continue
+        if created != updated:
+            partial = True
+            continue
+        candidates.append((c["id"], d))
+    return sorted(candidates, key=lambda pair: pair[0]), partial
+
+
+def read_grant_mailbox(
+    comments: Sequence[Mapping[str, Any]], *, task_ref: str, not_before: str,
+    owner_id: int, owner_login: str,
+) -> tuple[list[tuple[int, dict[str, Any]]], list[int]]:
+    """Strict mailbox, with a narrow immutable pregrant foreign-root exception.
+
+    A malformed old owner root in the wrong repository is never repaired,
+    returned, or admitted. Its identities are reserved: any valid message
+    sharing its message/key/exchange or referring to it is still ambiguous.
+    Every other invalid envelope remains fatal. Caller still verifies current
+    grant/source/owner/head/replies/board; this helper grants nothing.
+    """
+    cutoff = _grant_scope(task_ref, owner_id, owner_login, not_before)
+    try:
+        accepted = read_mailbox(comments, task_ref=task_ref)
+        verify_reply_chain([d for _, d in accepted])
+        return accepted, []
+    except InvalidMessage as exc:
+        if str(exc) != "REPOSITORY_TASK_MISMATCH":
+            raise
+
+    kept: list[Mapping[str, Any]] = []
+    valid: list[dict[str, Any]] = []
+    quarantined: list[tuple[int, dict[str, Any]]] = []
+    seen_ids: set[int] = set()
+    for c in comments:
+        if type(c.get("id")) is not int or c["id"] <= 0 or c["id"] in seen_ids:
+            fail("INVALID_COMMENT_ID")
+        seen_ids.add(c["id"])
+        body = c.get("body")
+        if not has_kaep_marker(body):
+            kept.append(c)
+            continue
+        try:
+            d = decode_comment(body, task_ref=task_ref)
+        except InvalidMessage as exc:
+            if str(exc) != "REPOSITORY_TASK_MISMATCH":
+                raise
+            if not _owner_row(c, task_ref, owner_id, owner_login):
+                raise
+            created, updated = _grant_time(c.get("created_at")), _grant_time(c.get("updated_at"))
+            if not created == updated < cutoff:
+                raise
+            d = _decode_wire(body)
+            if d["kind"] != "REQUEST" or d["in_reply_to"] is not None or d["task_ref"] != task_ref:
+                raise
+            # Check all otherwise valid fields without ever admitting or
+            # returning the diagnostic copy. The original scope stays wrong.
+            repository = task_ref.partition("#")[0]
+            if d["scope"]["repository"] == repository:
+                raise
+            validate({**d, "scope": {**d["scope"], "repository": repository}}, task_ref=task_ref)
+            quarantined.append((c["id"], d))
+            continue
+        kept.append(c)
+        valid.append(d)
+
+    for field in ("message_id", "idempotency_key", "exchange_id"):
+        reserved = {d[field] for _, d in quarantined}
+        if len(reserved) != len(quarantined) or any(d[field] in reserved for d in valid):
+            fail("QUARANTINED_FOREIGN_IDENTITY_CONFLICT")
+    invalid_mids = {d["message_id"] for _, d in quarantined}
+    if any(d["in_reply_to"] in invalid_mids for d in valid):
+        fail("QUARANTINED_FOREIGN_IDENTITY_CONFLICT")
+    accepted = read_mailbox(kept, task_ref=task_ref)
+    verify_reply_chain([d for _, d in accepted])
+    return accepted, sorted(cid for cid, _ in quarantined)
+
 
 def verify_reply_chain(messages: Sequence[Mapping[str, Any]]) -> None:
     """Reference matching only: no auth, actor, Review or Claim proof."""
