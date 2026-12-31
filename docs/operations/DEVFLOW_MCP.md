@@ -719,10 +719,10 @@ Connecting an MCP server does not guarantee that an agent will call it. Client i
 Use this rule in Codex/Claude global instructions:
 
 ```text
-For KiNoTch managed repositories, before answering or acting on current state, resume,
-audit, implementation, review, Issue/PR/Work Order or cross-repository work, call the
-KiNoTch Devflow MCP `bootstrap_repository` for the current repository.
-Follow its returned canonical references and the tool routing in devflow/AGENTS.md §4.
+For KiNoTch managed work, call Devflow MCP `bootstrap_repository` at session start
+or when the repository, task scope or governing sources change. Reuse its returned
+canonical references within that scope. Follow devflow/AGENTS.md for current
+task-specific evidence and action-time checks.
 ```
 
 ## Codex
