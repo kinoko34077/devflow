@@ -16,7 +16,9 @@ from typing import Any, Callable
 
 from tools.acceptance_evidence_preflight import acceptance_preflight
 from tools.generated_artifact_contract import manifest_digest, validate_payload_and_plan
-from tools.generated_artifact_packager import package_generated_bytes
+from tools.generated_artifact_packager import (
+    materialize_source_replacements, package_generated_bytes,
+)
 from tools.generated_artifact_writer import (
     WritebackRejected, _build_verified_commit, _extract_again, _mapping,
     _read_files, _sha,
@@ -238,6 +240,37 @@ def _native_json(raw: bytes) -> dict:
 
 def _native_digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def materialize_retained_text_candidate(
+    paths: list[str], limits: dict[str, int], base_bytes: dict[str, bytes],
+    retained: bytes, *, prompt_sha256: str, result_sha256: str,
+) -> dict:
+    """Turn retained structured text into unaccepted in-memory candidate bytes.
+
+    The trusted caller owns W, the original bytes and both digests.
+    prompt_sha256 is only a correlation value: this function cannot prove that
+    the retained result came from that prompt. It does not accept, execute or
+    write anything.
+    """
+    if any(type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest)
+           for digest in (prompt_sha256, result_sha256)):
+        raise WritebackRejected("invalid retained text digest")
+    if type(retained) is not bytes or _native_digest(retained) != result_sha256:
+        raise WritebackRejected("retained result digest mismatch")
+    if b"\x00" in retained:
+        raise WritebackRejected("retained result is not UTF-8 JSON text")
+    changed = materialize_source_replacements(
+        paths, limits, base_bytes, _native_json(retained))
+    candidates = {**base_bytes, **changed}
+    # Existing bounds/type check over all of W; the archive is not retained.
+    package_generated_bytes(paths, limits, candidates)
+    return {
+        "candidate_bytes": candidates,
+        "changed_paths": tuple(sorted(changed)),
+        "prompt_sha256": prompt_sha256,
+        "result_sha256": result_sha256,
+    }
 
 
 def read_accepted_native_result(
