@@ -1,12 +1,15 @@
 """No-network first-PR lifecycle, using the existing immutable writer core."""
 import copy
 import hashlib
+import json
+from datetime import datetime, timezone
 import unittest
 from dataclasses import replace
 
 from tools.generated_artifact_packager import package_generated_bytes
 from tools.generated_artifact_pr_bootstrap import (
-    AcceptedNativeResult, BootstrapRecipe, plan_accepted_native_pr, plan_new_pr,
+    AcceptedNativeResult, BootstrapRecipe, NativeEvidenceBinding, NativeOwnerObservation,
+    read_accepted_native_result, plan_accepted_native_pr, plan_new_pr,
     _execute_admitted_new_pr,
 )
 from tools.generated_artifact_writer import WritebackRejected
@@ -123,6 +126,95 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(got["writer_authorized"])
         self.assertFalse(got["writes_performed"])
         self.assertEqual(self.api.mutation_count, 0)
+
+    def owner_observation(self):
+        # These are no-network fixtures, not a native acceptance record.
+        base = {p: b"old source" for p in self.recipe.paths}
+        retained = dict(self.api.files)
+        base["immutable.py"] = retained["immutable.py"] = b"fixed support"
+        hashes = {p: hashlib.sha256(b).hexdigest() for p, b in retained.items()}
+        original_hashes = {p: hashlib.sha256(b).hexdigest() for p, b in base.items()}
+        attempt = self.native_result().attempt_id
+        key = "sha256:" + "a"*64
+        terminal = {"attempt_id": attempt, "status": "done", "execution_status": "succeeded",
+                    "attempt_status": "succeeded", "card_id": "card", "run_id": "run", "session": "session"}
+        snapshot = {"key": key, "head": HEAD, "source_hashes": hashes, "receipt": {
+            "status": "RETAINED_NATIVE_SOURCE_SNAPSHOT_ONLY", "identity": terminal,
+            "effects": 0, "can_authorize_execution": False, "changed_paths": sorted(self.recipe.paths),
+            "source_hashes": hashes, "prior_receipt_sha256": {"attempt": "c"*64}}}
+        snapraw = json.dumps(snapshot).encode()
+        accepted = tuple(sorted((p, hashes[p]) for p in self.recipe.paths))
+        binding = NativeEvidenceBinding(self.recipe.repository, self.recipe.repository_id,
+            self.recipe.owning_issue, self.recipe.recipe_id, HEAD, attempt,
+            hashlib.sha256(snapraw).hexdigest(), accepted)
+        image = "localhost/example@sha256:" + "d"*64
+        oracle = json.dumps({"passed": True, "test_count": 12, "exit": 0,
+            "output_sha256": "e"*64, "image": image, "network_none": True,
+            "read_only": True, "credential_mounts": False}).encode()
+        now = datetime(2026, 12, 31, 0, 0, tzinfo=timezone.utc)
+        acceptance = json.dumps({"task_ref": f"{self.recipe.repository}#{self.recipe.owning_issue}",
+            "issue_body_sha256": "f"*64, "issue_read_at": "2026-12-31T00:00:00Z",
+            "acceptance_scope": "exact verified attempt and recipe files",
+            "status": "SATISFIED", "source_verified": True, "source_complete": True,
+            "decision_authorized": True, "evidence_refs": [
+            f"https://github.com/{self.recipe.repository}/issues/{self.recipe.owning_issue}#issuecomment-1"],
+            "excluded_scopes": ["writer authority"]}).encode()
+        return NativeOwnerObservation(
+            key, original_hashes, terminal, snapraw, retained,
+            binding, oracle, image, binding, acceptance, hashlib.sha256(oracle).hexdigest(),
+            "f"*64, binding, "ABSENT"), now
+
+    def test_owner_adapter_validates_exact_bytes_then_reuses_existing_planner(self):
+        observed, now = self.owner_observation()
+        result = read_accepted_native_result(self.recipe, HEAD, self.native_result().attempt_id,
+                    read_verified_owner=lambda _: observed, now=now)
+        self.assertEqual(result.changed_bytes, self.api.files)
+        self.assertEqual(result.oracle_receipt_sha256, hashlib.sha256(observed.oracle_bytes).hexdigest())
+        self.assertEqual(result.acceptance_receipt_sha256, hashlib.sha256(observed.acceptance_bytes).hexdigest())
+        plan = self.native_plan(result)
+        self.assertEqual(plan["status"], "CREATE_BRANCH")
+        self.assertFalse(plan["writer_authorized"])
+        self.assertEqual(self.api.mutation_count, 0)
+
+    def test_owner_adapter_rejects_unbound_or_changed_evidence(self):
+        observed, now = self.owner_observation()
+        attempt = self.native_result().attempt_id
+        oracle = json.loads(observed.oracle_bytes)
+        oracle["passed"] = False
+        bad_oracle = json.dumps(oracle).encode()
+        rejected = [
+            None, True, {"accepted": True},
+            replace(observed, terminal_identity={**observed.terminal_identity, "status": "blocked"}),
+            replace(observed, retained_bytes={**observed.retained_bytes, "immutable.py": b"changed"}),
+            replace(observed, retained_bytes={**observed.retained_bytes, self.recipe.paths[0]: b"tampered"}),
+            replace(observed, snapshot_bytes=observed.snapshot_bytes + b" "),
+            replace(observed, oracle_binding=replace(observed.oracle_binding, attempt_id="wrong")),
+            replace(observed, acceptance_binding=replace(observed.acceptance_binding, source_head="9"*40)),
+            replace(observed, prior_binding=replace(observed.prior_binding, recipe_id="wrong")),
+            replace(observed, oracle_bytes=bad_oracle,
+                    acceptance_oracle_sha256=hashlib.sha256(bad_oracle).hexdigest()),
+            replace(observed, acceptance_oracle_sha256="0"*64),
+            replace(observed, expected_oracle_image="other@sha256:" + "0"*64),
+            replace(observed, acceptance_bytes=b'{"status":"SATISFIED"}'),
+            replace(observed, observed_issue_body_sha256="9"*64),
+            replace(observed, prior_observation="UNKNOWN"),
+            replace(observed, snapshot_bytes=b'{"head":"a","head":"b"}'),
+        ]
+        for v in rejected:
+            with self.subTest(type=type(v).__name__), self.assertRaises(WritebackRejected):
+                read_accepted_native_result(self.recipe, HEAD, attempt,
+                         read_verified_owner=lambda _: v, now=now)
+        self.assertEqual(self.api.mutation_count, 0)
+
+    def test_owner_adapter_preserves_exact_prior_pr_observation(self):
+        observed, now = self.owner_observation()
+        self.execute()
+        n = self.api.mutation_count
+        accepted = read_accepted_native_result(self.recipe, HEAD, self.native_result().attempt_id,
+                    read_verified_owner=lambda _: replace(observed, prior_observation="VERIFIED_REPLAY", prior_pr_number=1),
+                    now=now)
+        self.assertEqual(self.native_plan(accepted)["status"], "NO_OP_REPLAY")
+        self.assertEqual(self.api.mutation_count, n)
 
     def test_invalid_native_base_rejected_before_owner_or_api_reads(self):
         def unexpected_read(locator):

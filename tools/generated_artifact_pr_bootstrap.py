@@ -7,11 +7,14 @@ scheduler or production activation. The public entry is READ ONLY.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import urllib.parse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 
+from tools.acceptance_evidence_preflight import acceptance_preflight
 from tools.generated_artifact_contract import manifest_digest, validate_payload_and_plan
 from tools.generated_artifact_packager import package_generated_bytes
 from tools.generated_artifact_writer import (
@@ -173,6 +176,178 @@ class AcceptedNativeResult:
     acceptance_receipt_sha256: str
     prior_observation: str
     prior_pr_number: int | None = None
+
+
+@dataclass(frozen=True)
+class NativeEvidenceBinding:
+    """In-memory correlation from the independently authenticated Owner."""
+    repository: str
+    repository_id: int
+    owning_issue: int
+    recipe_id: str
+    source_head: str
+    attempt_id: str
+    snapshot_sha256: str
+    accepted_sha256: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class NativeOwnerObservation:
+    """Fixed trusted reader output, never a wire format or producer claim.
+
+    The Owner must independently authenticate the source scope, native released
+    terminal observation, actual fixed oracle and current acceptance decision,
+    and prior-effect readback. Bindings are the Owner's verified correlations
+    to those specific raw receipts, not synthesized from the model output.
+    """
+    stable_key: str
+    source_sha256: dict[str, str]
+    terminal_identity: dict[str, Any]
+    snapshot_bytes: bytes
+    retained_bytes: dict[str, bytes]
+    oracle_binding: NativeEvidenceBinding
+    oracle_bytes: bytes
+    expected_oracle_image: str
+    acceptance_binding: NativeEvidenceBinding
+    acceptance_bytes: bytes
+    acceptance_oracle_sha256: str
+    observed_issue_body_sha256: str
+    prior_binding: NativeEvidenceBinding
+    prior_observation: str
+    prior_pr_number: int | None = None
+
+
+def _native_json(raw: bytes) -> dict:
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+    try:
+        if type(raw) is not bytes:
+            raise ValueError("receipt not bytes")
+        value = json.loads(raw, object_pairs_hook=unique)
+        if type(value) is not dict:
+            raise ValueError("receipt not object")
+        return value
+    except (ValueError, UnicodeError, RecursionError):
+        raise WritebackRejected("invalid native receipt bytes") from None
+
+
+def _native_digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_accepted_native_result(
+    recipe: BootstrapRecipe, base: str, attempt_id: str, *,
+    read_verified_owner: Callable[[str], NativeOwnerObservation | None],
+    now: datetime | None = None,
+) -> AcceptedNativeResult:
+    """Validate a fixed Owner's retained evidence and return the existing type.
+
+    The reader owns authentication, freshness, authoritative current source
+    and release/idle checks; this adapter only checks consistency and exact
+    bytes. It does not turn an advisory preflight into Owner acceptance.
+    """
+    _sha(base, "native source base SHA")
+    if type(attempt_id) is not str or not re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", attempt_id
+    ):
+        raise WritebackRejected("invalid native attempt locator")
+    observed = read_verified_owner(attempt_id)
+    if type(observed) is not NativeOwnerObservation:
+        raise WritebackRejected("independent native Owner evidence unavailable")
+    if (type(observed.stable_key) is not str
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", observed.stable_key)
+            or type(observed.source_sha256) is not dict
+            or type(observed.retained_bytes) is not dict
+            or not observed.source_sha256
+            or set(observed.source_sha256) != set(observed.retained_bytes)
+            or not set(recipe.paths).issubset(observed.source_sha256)
+            or any(type(k) is not str or type(v) is not str
+                   or not re.fullmatch(r"[0-9a-f]{64}", v)
+                   for k, v in observed.source_sha256.items())
+            or any(type(raw) is not bytes for raw in observed.retained_bytes.values())):
+        raise WritebackRejected("native source closure mismatch")
+    snapshot = _native_json(observed.snapshot_bytes)
+    actual_hashes = {p: _native_digest(raw) for p, raw in observed.retained_bytes.items()}
+    changed = sorted(p for p, digest in actual_hashes.items()
+                     if digest != observed.source_sha256[p])
+    if (set(snapshot) != {"key", "head", "receipt", "source_hashes"}
+            or snapshot["key"] != observed.stable_key or snapshot["head"] != base
+            or snapshot["source_hashes"] != actual_hashes
+            or not changed or not set(changed).issubset(recipe.paths)):
+        raise WritebackRejected("native retained snapshot mismatch")
+    receipt = snapshot["receipt"]
+    identity = observed.terminal_identity
+    if (type(receipt) is not dict or type(identity) is not dict
+            or receipt.get("status") != "RETAINED_NATIVE_SOURCE_SNAPSHOT_ONLY"
+            or receipt.get("identity") != identity
+            or identity.get("attempt_id") != attempt_id
+            or identity.get("status") != "done"
+            or identity.get("execution_status") not in ("done", "succeeded")
+            or identity.get("attempt_status") != "succeeded"
+            or not all(type(identity.get(k)) is str and identity[k]
+                       for k in ("card_id", "run_id", "session"))
+            or type(receipt.get("effects")) is not int or receipt["effects"] != 0
+            or receipt.get("can_authorize_execution") is not False
+            or receipt.get("changed_paths") != changed
+            or receipt.get("source_hashes") != actual_hashes):
+        raise WritebackRejected("native terminal or retained receipt mismatch")
+    pins = receipt.get("prior_receipt_sha256")
+    if (type(pins) is not dict or not pins
+            or any(type(v) is not str or not re.fullmatch(r"[0-9a-f]{64}", v)
+                   for v in pins.values())):
+        raise WritebackRejected("native retained receipt pins unavailable")
+    # All exact approved recipe bytes are packaged (including unchanged paths),
+    # while the actual non-empty changed set was independently checked above.
+    accepted = {p: actual_hashes[p] for p in recipe.paths}
+    binding = NativeEvidenceBinding(
+        recipe.repository, recipe.repository_id, recipe.owning_issue, recipe.recipe_id,
+        base, attempt_id, _native_digest(observed.snapshot_bytes), tuple(sorted(accepted.items())),
+    )
+    for item in (observed.oracle_binding, observed.acceptance_binding, observed.prior_binding):
+        if (type(item) is not NativeEvidenceBinding or type(item.repository_id) is not int
+                or type(item.owning_issue) is not int or item != binding):
+            raise WritebackRejected("independent native evidence binding mismatch")
+    oracle = _native_json(observed.oracle_bytes)
+    if (oracle.get("passed") is not True
+            or type(oracle.get("test_count")) is not int or oracle["test_count"] <= 0
+            or type(oracle.get("exit")) is not int or oracle["exit"] != 0
+            or type(oracle.get("output_sha256")) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", oracle["output_sha256"])
+            or type(observed.expected_oracle_image) is not str
+            or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", observed.expected_oracle_image)
+            or oracle.get("image") != observed.expected_oracle_image
+            or oracle.get("network_none") is not True or oracle.get("read_only") is not True
+            or oracle.get("credential_mounts") is not False):
+        raise WritebackRejected("independent fixed oracle not established")
+    oracle_digest = _native_digest(observed.oracle_bytes)
+    if observed.acceptance_oracle_sha256 != oracle_digest:
+        raise WritebackRejected("independent acceptance oracle mismatch")
+    decision = acceptance_preflight(
+        _native_json(observed.acceptance_bytes),
+        task_ref=f"{recipe.repository}#{recipe.owning_issue}",
+        observed_issue_body_sha256=observed.observed_issue_body_sha256,
+        now=datetime.now(timezone.utc) if now is None else now,
+    )
+    # The trusted Owner's independent source-bound decision is required above;
+    # this preflight is only a consistency check, never authority on its own.
+    if (decision.get("status") != "VERIFIED_SCOPE_DECISION"
+            or decision.get("scope_acceptance_satisfied") is not True):
+        raise WritebackRejected("independent native acceptance not established")
+    if not ((observed.prior_observation == "ABSENT" and observed.prior_pr_number is None)
+            or (observed.prior_observation == "VERIFIED_REPLAY"
+                and type(observed.prior_pr_number) is int and observed.prior_pr_number > 0)):
+        raise WritebackRejected("native prior effect observation unavailable")
+    return AcceptedNativeResult(
+        recipe.repository, recipe.repository_id, recipe.owning_issue, base, attempt_id,
+        "done", "succeeded", {p: observed.retained_bytes[p] for p in recipe.paths},
+        accepted, oracle_digest, _native_digest(observed.acceptance_bytes),
+        observed.prior_observation, observed.prior_pr_number,
+    )
 
 
 def plan_accepted_native_pr(
