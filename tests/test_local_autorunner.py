@@ -200,6 +200,29 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"once schedule"):
                 runner.jobs_from(root/"jobs.json")
 
+    def test_missing_path_holds_only_its_own_job_through_the_real_cli(self):
+        import subprocess
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            healthy = {"id": "healthy", "enabled": True, "timeout_minutes": 1,
+                       "schedule": {"type": "interval", "minutes": 3},
+                       "argv": [sys.executable, "-c", "pass"], "cwd": str(root)}
+            gone = dict(healthy, id="gone", cwd=str(root/"removed"))
+            done = dict(gone, id="done", schedule={"type": "once"})
+            runner.save(root/"jobs.json", {"schema_version": 1, "jobs": [done, gone, healthy]})
+            runner.save(root/"state.json", {"done": {"status": "SUCCESS"}})
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "tools.local_autorunner", "tick", "--state-dir", td],
+                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("HOLD gone CWD_UNAVAILABLE", result.stdout)
+            self.assertNotIn("done", result.stdout)
+            state = runner.load(root/"state.json", {})
+            self.assertEqual(state["healthy"]["status"], "SUCCESS")
+            self.assertNotIn("gone", state)
+            with self.assertRaises(ValueError):
+                runner.jobs_from(root/"jobs.json")
+
 class AutonomyCycleTests(unittest.TestCase):
     def test_verified_comment_receipt_consumed_once_across_instances_and_restart(self):
         with TemporaryDirectory() as td:
