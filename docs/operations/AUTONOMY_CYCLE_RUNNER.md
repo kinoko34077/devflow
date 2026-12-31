@@ -35,6 +35,18 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 
 3. The existing launcher calls `python -B -m tools.local_autorunner tick --state-dir <state>`.
 
+The fixed-job example deliberately runs one turn. AutoRunner's timeout can
+kill a running turn and leave its reservation unknown. Its dispatch lock also
+covers the job's lifetime. Do not configure `--continuous` in a timed fixed
+job.
+
+For an already authorized launcher that does not impose a terminating timeout
+or hold the shared runner lock, `--continuous` starts the next turn immediately
+after success and stops on failure, unknown outcome, or manual/stopped mode
+after the current turn. No such launcher is installed by this procedure.
+`--max-runs N` remains available for bounded runs. Check any interrupted
+reservation before reporting its outcome.
+
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 

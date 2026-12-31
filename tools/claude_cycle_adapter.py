@@ -24,6 +24,7 @@ manual or stopped ends the loop before the next run.
 """
 import argparse
 import json
+import itertools
 import os
 from pathlib import Path
 import subprocess
@@ -158,7 +159,7 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
 
 def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
     status = "NOT_STARTED"
-    for _ in range(max_runs):
+    for _ in (itertools.count() if max_runs is None else range(max_runs)):
         observed = _command(state_dir, instance, "status")
         if observed["status"] != "OBSERVED":
             return observed["status"]
@@ -196,7 +197,9 @@ def main(argv=None):
     p.add_argument("--instance", required=True)
     p.add_argument("--claude", required=True, help="Absolute path of the claude executable")
     p.add_argument("--cwd", type=Path, required=True, help="Checkout the turn works in")
-    p.add_argument("--max-runs", type=int, default=1)
+    limit = p.add_mutually_exclusive_group()
+    limit.add_argument("--max-runs", type=int, default=1)
+    limit.add_argument("--continuous", action="store_true", help="Continue after each success until stopped or blocked")
     args = p.parse_args(argv)
     state_dir = args.state_dir
     if not state_dir.is_absolute() or not state_dir.is_dir():
@@ -207,7 +210,7 @@ def main(argv=None):
     if not Path(args.claude).is_absolute() or not args.cwd.is_dir() or args.max_runs < 1:
         p.error("invalid --claude, --cwd or --max-runs")
     status = run_cycle(state_dir, args.instance, args.claude, str(args.cwd),
-                       max_runs=args.max_runs)
+                       max_runs=None if args.continuous else args.max_runs)
     print(json.dumps({"status": status}))
     return 0 if status in ("SUCCESS", "PAUSED", "BUSY") else 1
 

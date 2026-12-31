@@ -1,4 +1,6 @@
 import json
+from contextlib import redirect_stdout, redirect_stderr
+from io import StringIO
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -42,6 +44,36 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertIsNone(self.state()["active"])
         self.assertEqual(self.calls[0], ["/bin/claude", "-p",
                          runner._CYCLE_INSTRUCTIONS["LINEAR"], "--output-format", "json"])
+
+    def test_continuous_cli_is_explicit(self):
+        args = ["--state-dir", str(self.root), "--instance", "claude",
+                "--claude", "/bin/claude", "--cwd", str(self.root)]
+        with patch.object(adapter, "run_cycle", return_value="SUCCESS") as run, redirect_stdout(StringIO()):
+            self.assertEqual(adapter.main(args + ["--continuous"]), 0)
+            self.assertIsNone(run.call_args.kwargs["max_runs"])
+            self.assertEqual(adapter.main(args), 0)
+            self.assertEqual(run.call_args.kwargs["max_runs"], 1)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            adapter.main(args + ["--continuous", "--max-runs", "2"])
+
+    def test_continuous_runs_immediately_until_stopped(self):
+        def stop():
+            runner.cycle_command(self.root, "claude", "mode", participation="stopped")
+            return OK
+
+        self.assertEqual(self.run_cycle(OK, stop, max_runs=None), "PAUSED")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.state()["linear_completed"], 2)
+
+    def test_continuous_stops_on_unknown_or_failure(self):
+        for result, expected in ((ERROR, "FAILURE"), ((0, OK[1], "Background tasks still running"), "UNKNOWN")):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.run_cycle(OK, result, max_runs=None), expected)
+                active = self.state()["active"]
+                if active:
+                    runner.cycle_command(self.root, "claude", "failure",
+                                         run_id=active["run_id"], generation=active["generation"])
+        self.assertEqual(len(self.calls), 4)
 
     def test_successive_runs_reach_reassessment(self):
         self.assertEqual(self.run_cycle(*[OK] * 9, max_runs=9), "SUCCESS")
