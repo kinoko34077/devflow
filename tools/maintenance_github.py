@@ -1241,13 +1241,13 @@ def collect_maintenance_control(
     }
 
 
-def collect_maintenance_catalog(
+def _collect_maintenance_catalog(
     transport: Any,
     repository: str,
     control_ref: str,
-) -> dict[str, object]:
+) -> tuple[dict[str, object], tuple | None]:
     try:
-        baseline, catalog, slots, digest, head, baseline_file, catalog_file = _catalog_bundle(
+        bundle = _catalog_bundle(
             transport,
             repository,
         )
@@ -1258,7 +1258,7 @@ def collect_maintenance_catalog(
             "control_ref": control_ref,
             "status": "NO_CATALOG",
             "reason_code": "CATALOG_NOT_FOUND",
-        }
+        }, None
     except (MaintenanceCatalogError, GitHubReadError, ValueError) as exc:
         return {
             "schema_version": MAINTENANCE_SELECTION_SCHEMA,
@@ -1267,8 +1267,9 @@ def collect_maintenance_catalog(
             "status": "NEEDS_EVIDENCE",
             "reason_code": "CATALOG_INVALID",
             "detail": str(exc),
-        }
+        }, None
 
+    _baseline, catalog, slots, digest, head, baseline_file, catalog_file = bundle
     return {
         "schema_version": MAINTENANCE_SELECTION_SCHEMA,
         "repository": repository,
@@ -1287,7 +1288,16 @@ def collect_maintenance_catalog(
             f"{repository}:{MAINTENANCE_CATALOG_PATH}@{catalog_file.get('sha')}",
             control_ref,
         ],
-    }
+    }, bundle
+
+
+def collect_maintenance_catalog(
+    transport: Any,
+    repository: str,
+    control_ref: str,
+) -> dict[str, object]:
+    observation, _bundle = _collect_maintenance_catalog(transport, repository, control_ref)
+    return observation
 
 
 def _trusted_issue(issue: Mapping[str, object]) -> bool:
@@ -1416,7 +1426,7 @@ def collect_maintenance_selection(
             **control,
         }
 
-    public = collect_maintenance_catalog(
+    public, bundle = _collect_maintenance_catalog(
         transport,
         repository,
         control_ref,
@@ -1424,20 +1434,10 @@ def collect_maintenance_selection(
     if public.get("status") != "OK":
         return public
 
-    try:
-        baseline, catalog, slots, digest, head, _baseline_file, _catalog_file = _catalog_bundle(
-            transport,
-            repository,
-        )
-    except (MaintenanceCatalogError, GitHubReadError, FileNotFoundError, ValueError) as exc:
-        return {
-            "schema_version": MAINTENANCE_SELECTION_SCHEMA,
-            "repository": repository,
-            "control_ref": control_ref,
-            "status": "NEEDS_EVIDENCE",
-            "reason_code": "CATALOG_DRIFT",
-            "detail": str(exc),
-        }
+    # The public evidence and selection must describe one SHA-bound bundle.
+    # Later effect boundaries retain their independent freshness checks.
+    assert bundle is not None
+    baseline, catalog, slots, digest, head, _baseline_file, _catalog_file = bundle
 
     ledger, ledger_error = find_maintenance_ledger(
         transport,
