@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -97,6 +98,28 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(previous=previous):
                 self.assertFalse(runner.eligible(j,{"slot":previous,"status":"SUCCESS"},T))
         self.assertTrue(runner.eligible(j,{},T))
+
+    def test_three_minute_interval_registry_and_slots(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "jobs.json"
+            j = {"id": "periodic", "enabled": True,
+                 "schedule": {"type": "interval", "minutes": 3},
+                 "argv": [sys.executable], "cwd": str(root),
+                 "timeout_minutes": 1}
+            runner.save(path, {"schema_version": 1, "jobs": [j]})
+            self.assertEqual(runner.jobs_from(path), [j])
+            seen = []
+            def run(job):
+                seen.append(job["id"])
+                return 0
+            for at in (T, T + dt.timedelta(seconds=1), T + dt.timedelta(minutes=3)):
+                self.assertEqual(runner.dispatch([j], root, clock=lambda: at, run=run), 0)
+            self.assertEqual(seen, ["periodic", "periodic"])
+            j["schedule"]["minutes"] = 2
+            runner.save(path, {"schema_version": 1, "jobs": [j]})
+            with self.assertRaises(ValueError):
+                runner.jobs_from(path)
 
     def test_interval_slot(self):
         self.assertEqual(runner.slot_for({"type":"interval","minutes":60},T),"2026-11-24T01:00:00+00:00")
