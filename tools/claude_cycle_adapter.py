@@ -197,10 +197,11 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
             outcome = "failure"
         if outcome is None:
             return "UNKNOWN"
-        recorded = _command(state_dir, instance, outcome, run_id=run_id, generation=generation)
+        recorded = _command(state_dir, instance, "idle" if idle else outcome,
+                            run_id=run_id, generation=generation)
         if recorded["status"] != "RECORDED":
             return "UNKNOWN"
-        # Record the normal CLI terminal under the existing cycle contract.
+        # An explicit hold ends this reservation without advancing the cycle.
         if idle:
             return "IDLE"
         status = outcome.upper()
