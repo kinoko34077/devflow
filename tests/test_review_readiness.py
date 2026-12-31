@@ -203,6 +203,64 @@ class ReviewReadinessTests(unittest.TestCase):
         self.assertFalse(result.ready)
         self.assertIn("inconsistent", result.reason.lower())
 
+    def test_live_advisory_skips_only_explicit_no_review_evidence(self):
+        cases = [
+            (pr_body(formal_required="no", different_required="no"), 1, 0),
+            (pr_body(formal_required="no", different_required="yes"), 3, 1),
+            (pr_body(formal_required="yes", different_required="no"), 3, 1),
+            (pr_body(formal_required="maybe", different_required="no"), 3, 1),
+            (pr_body(formal_required="no", different_required="no")
+             + "- Formal review required: no\n", 3, 1),
+        ]
+        for body, expected_gets, expected_exit in cases:
+            with self.subTest(body=body):
+                source = pr(body=body)
+
+                def native(url):
+                    if url.endswith("/pulls/42"):
+                        return source
+                    if "/reviews?" in url or "/comments?" in url:
+                        return []
+                    self.fail("unexpected API: " + url)
+
+                with mock.patch.object(review_readiness,
+                                       "_github_source_readers",
+                                       return_value=(mock.Mock(side_effect=native),
+                                                     mock.Mock())) as factory:
+                    with mock.patch("sys.argv", ["review_readiness.py",
+                                                "--repository", "kinoko34077/devflow",
+                                                "--pr-number", "42"]):
+                        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                            self.assertEqual(review_readiness.main(), expected_exit)
+                    get_json, get_graphql = factory.return_value
+                    self.assertEqual(get_json.call_count, expected_gets)
+                    get_graphql.assert_not_called()
+                    if expected_gets == 1:
+                        self.assertIn("codex-summary=not-required", out.getvalue())
+
+    def test_full_packet_still_reads_native_records_for_no_review(self):
+        source = pr(formal_required="no", different_required="no")
+        reviews = [{"id": 101, "state": "CHANGES_REQUESTED"}]
+        comments = [{"id": 102, "body": "owner evidence"}]
+
+        def native(url):
+            if url.endswith("/pulls/42"):
+                return source
+            if "/reviews?" in url:
+                return reviews
+            if "/comments?" in url:
+                return comments
+            self.fail("unexpected API: " + url)
+
+        get_json = mock.Mock(side_effect=native)
+        get_graphql = mock.Mock()
+        packet, _, _ = review_readiness._github_review_packet_with_reader(
+            "kinoko34077/devflow", 42, readers=(get_json, get_graphql)
+        )
+        self.assertEqual(packet, (source, reviews, comments, set()))
+        self.assertEqual(get_json.call_count, 3)
+        get_graphql.assert_not_called()
+
     def test_no_formal_review_required_passes_without_review(self):
         result = review_readiness.evaluate(
             pr(formal_required="no", different_required="no"),
