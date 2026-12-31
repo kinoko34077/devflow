@@ -341,6 +341,7 @@ def _github_source_readers() -> tuple[Callable[[str], Any], Callable[[str, dict[
 def _github_review_packet_with_reader(
     repository: str, pr_number: int, *,
     readers: tuple[Callable[[str], Any], Callable[[str, dict[str, Any]], Any]] | None = None,
+    advisory_only: bool = False,
 ) -> tuple[
     tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]],
     Callable[[str], Any], Callable[[str, dict[str, Any]], Any],
@@ -423,6 +424,10 @@ def _github_review_packet_with_reader(
     pr = get_json(f"{base}/pulls/{pr_number}")
     if not isinstance(pr, dict):
         raise ValueError("Unexpected GitHub PR response")
+    # The advisory decision is independent of review records when both gates
+    # explicitly say no. Scope/effect callers still require the full packet.
+    if advisory_only and _no_formal_review(str(pr.get("body") or "")):
+        return (pr, [], [], set()), get_json, get_graphql
     reviews = pages(f"pulls/{pr_number}/reviews")
     comments = pages(f"issues/{pr_number}/comments")
     verified_bot_ids: set[int] = set()
@@ -437,11 +442,17 @@ def _github_review_packet_with_reader(
     return (pr, reviews, comments, verified_bot_ids), get_json, get_graphql
 
 
-def _github_review_packet(repository: str, pr_number: int) -> tuple[
+def _no_formal_review(body: str) -> bool:
+    return (_yes_no_field(body, "Formal review required") == (False, True)
+            and _yes_no_field(body, "Different reviewer required") == (False, True))
+
+
+def _github_review_packet(repository: str, pr_number: int, *,
+                          advisory_only: bool = False) -> tuple[
     dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[int]
 ]:
     """Read only native REST source records; reusable outside GitHub Actions."""
-    packet, _, _ = _github_review_packet_with_reader(repository, pr_number)
+    packet, _, _ = _github_review_packet_with_reader(repository, pr_number, advisory_only=advisory_only)
     return packet
 
 
@@ -683,9 +694,10 @@ def main() -> int:
             if (args.repository is None or args.pr_number is None
                     or args.pr_json or args.reviews_json or args.comments_json):
                 parser.error("live mode requires --repository and --pr-number only")
-            pr, reviews, comments, verified_bot_ids = _github_review_packet(args.repository, args.pr_number)
+            pr, reviews, comments, verified_bot_ids = _github_review_packet(args.repository, args.pr_number, advisory_only=True)
             summary = _latest_codex_summary(comments)
             evidence_state = (
+                "not-required" if _no_formal_review(str(pr.get("body") or "")) else
                 "absent" if summary is None else
                 "editor-history-verified" if summary.get("id") in verified_bot_ids else
                 "editor-history-unverified"
