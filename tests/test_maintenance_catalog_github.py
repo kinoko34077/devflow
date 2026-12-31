@@ -147,6 +147,32 @@ class CatalogCollectionTests(unittest.TestCase):
         self.assertRegex(observation["catalog_digest"], r"^sha256:[0-9a-f]{64}$")
         self.assertIn((REPO, CATALOG_PATH, HEAD), transport.file_reads)
 
+    def test_selection_cli_reads_one_catalog_bundle(self):
+        from scripts import maintenance_audit as cli
+
+        transport = FakeTransport(
+            baseline=self.baseline,
+            catalog={"content": self.catalog, "sha": "d" * 40},
+            issues=[issue(7, "[MAINTENANCE] Audit Ledger")],
+        )
+        with patch.object(transport, "get_default_branch",
+                          wraps=transport.get_default_branch) as heads, \
+                patch.object(cli, "_token_from_env", return_value="fixture"), \
+                patch.object(cli, "GitHubReadTransport", return_value=transport), \
+                redirect_stdout(io.StringIO()) as out:
+            rc = cli.main(["select-maintenance", "--repository", REPO,
+                           "--control", "99", "--observed-at", "2026-10-07T00:00:00Z"])
+        result = json.loads(out.getvalue())
+        self.assertEqual(0, rc)
+        self.assertEqual("SELECTED", result["status"])
+        self.assertEqual(2, heads.call_count)
+        self.assertEqual([
+            ("kinoko34077/devflow", BASELINE_PATH, HEAD),
+            (REPO, CATALOG_PATH, HEAD),
+        ], transport.file_reads)
+        self.assertEqual(HEAD, result["code_sha"])
+        self.assertIn(f"{REPO}:{CATALOG_PATH}@" + "d" * 40, result["evidence_refs"])
+
     def test_missing_catalog_is_no_catalog_not_guessed_work(self):
         transport = FakeTransport(
             baseline=self.baseline,
