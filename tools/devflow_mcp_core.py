@@ -1763,7 +1763,7 @@ class DevflowService:
     def _agent_inbox_from_work_view(
         self, view: dict[str, Any], *, recipient: str,
         limit: int, offset: int, work_status: str | None,
-        observed_comments: dict[tuple[str, int], list[dict[str, Any]] | None] | None = None,
+        observed_comments: dict[tuple[str, int], list[dict[str, Any]] | DevflowMCPError | None] | None = None,
     ) -> dict[str, Any]:
         """Reuse the live work view and, when supplied, this call's comment reads."""
         selected = agent_inbox.select_task_records(
@@ -1778,6 +1778,8 @@ class DevflowService:
                 try:
                     key = (selected["repository"], number)
                     observed = observed_comments.get(key) if observed_comments is not None else None
+                    if isinstance(observed, DevflowMCPError):
+                        raise observed
                     if observed is not None:
                         comments_by_issue[number] = observed
                     else:
@@ -1793,7 +1795,7 @@ class DevflowService:
 
     def _workspace_recent_kaep(
         self, repository: str, recipient: str,
-        *, observed_comments: dict[tuple[str, int], list[dict[str, Any]] | None] | None = None,
+        *, observed_comments: dict[tuple[str, int], list[dict[str, Any]] | DevflowMCPError | None] | None = None,
     ) -> dict[str, Any]:
         """One selected-repository B6 union of untrusted index + fresh hints.
 
@@ -1803,17 +1805,23 @@ class DevflowService:
         report partial/unknown coverage instead of silently dropping requests.
         """
         def original_comments(repo: str, number: int) -> str:
+            key = (repo, number)
             try:
                 rows = self.reader.list_issue_comments(
                     repo, number, max_comments=agent_inbox.MAX_ISSUE_COMMENTS,
                 )
             except DevflowMCPError as exc:
+                # A known rate limit is already an observation of this exact
+                # shared read. Do not immediately repeat it through Inbox.
+                # Other transient failures retain the existing recovery path.
+                if (observed_comments is not None and key in observed_comments
+                        and exc.reason_code in {"GITHUB_HTTP_403_RATE_LIMIT", "GITHUB_HTTP_429"}):
+                    observed_comments[key] = exc
                 # B6 isolates original-source failure through InvalidMessage;
                 # do not discard unrelated verified recipient requests.
                 raise kaep_live_delta_view.InvalidMessage(
                     "SOURCE_READ_UNAVAILABLE"
                 ) from exc
-            key = (repo, number)
             if observed_comments is not None and key in observed_comments:
                 # Retain only selected Inbox mailboxes, not all B6 originals.
                 # Each consumer still validates the successful raw rows.
@@ -2188,7 +2196,7 @@ class DevflowService:
         # first so Inbox can reuse those same bounded comment rows, not an
         # older mailbox snapshot read before recent discovery. This dictionary
         # lives only for this call, and no consumer trusts another's verdict.
-        observed_comments: dict[tuple[str, int], list[dict[str, Any]] | None] | None = None
+        observed_comments: dict[tuple[str, int], list[dict[str, Any]] | DevflowMCPError | None] | None = None
         recent: dict[str, Any] | None = None
         recent_discovery: dict[str, Any] | None = None
         if include_recent_kaep:
