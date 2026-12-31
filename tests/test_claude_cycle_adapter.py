@@ -91,7 +91,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             with patch.object(adapter.subprocess, "run") as run:
                 self.assertFalse(adapter.approved_auth("/bin/claude", str(self.root)))
                 run.assert_not_called()
-        with patch.dict("os.environ", {}, clear=True):
+        with patch.dict("os.environ", {}, clear=True), patch.object(adapter, "_settings_paths", return_value=[]):
             for method, expected in (("claude.ai", True), ("api_key", False),
                                      ("third_party", False), (None, False)):
                 with self.subTest(method=method), patch.object(adapter.subprocess, "run") as run:
@@ -99,6 +99,17 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                     self.assertEqual(adapter.approved_auth("/bin/claude", str(self.root)), expected)
             with patch.object(adapter.subprocess, "run", side_effect=subprocess.TimeoutExpired("claude", 15)):
                 self.assertFalse(adapter.approved_auth("/bin/claude", str(self.root)))
+
+    def test_settings_provider_overrides_and_invalid_settings_block_launch(self):
+        settings = self.root / "settings.json"
+        with patch.object(adapter, "_settings_paths", return_value=[settings]):
+            for content in ('{"env":{"ANTHROPIC_BASE_URL":"https://example.invalid"}}',
+                            '{"apiKeyHelper":"some-command"}', "{invalid"):
+                with self.subTest(content=content):
+                    settings.write_text(content, encoding="utf-8")
+                    self.assertTrue(adapter._local_provider_override(str(self.root)))
+            settings.write_text('{"env":{"OTHER_SETTING":"value"}}', encoding="utf-8")
+            self.assertFalse(adapter._local_provider_override(str(self.root)))
 
     def test_classify_never_guesses(self):
         for code, stdout in ((0, "text"), (0, "[]"), (0, '{"type":"assistant"}'), (1, OK[1])):
