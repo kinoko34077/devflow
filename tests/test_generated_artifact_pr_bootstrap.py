@@ -279,17 +279,46 @@ class BootstrapTests(unittest.TestCase):
                        self.native_result(terminal_status="blocked"),
                        self.native_result(attempt_status="failed"),
                        self.native_result(owning_issue=55),
+                       self.native_result(repository="kinoko34077/other"),
+                       self.native_result(repository_id=8),
                        self.native_result(repository_id=True),
+                       self.native_result(owning_issue=True),
                        self.native_result(source_head="9"*40),
                        self.native_result(attempt_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
                        self.native_result(changed_bytes={}),
                        self.native_result(accepted_sha256={}),
+                       self.native_result(accepted_sha256={
+                           path: "0"*64 for path in self.api.files}),
+                       self.native_result(changed_bytes={
+                           **self.api.files, "extra/unlisted.txt": b"x"}),
+                       self.native_result(changed_bytes={
+                           path: raw for path, raw in list(self.api.files.items())[1:]}),
+                       self.native_result(changed_bytes={
+                           path: "text" for path in self.api.files}),
+                       self.native_result(prior_observation="ABSENT", prior_pr_number=1),
+                       self.native_result(prior_observation="VERIFIED_REPLAY",
+                                          prior_pr_number=0),
+                       self.native_result(prior_observation="VERIFIED_REPLAY",
+                                          prior_pr_number=True),
                        self.native_result(oracle_receipt_sha256=""),
                        self.native_result(acceptance_receipt_sha256=""),
                        self.native_result(prior_observation="UNKNOWN")):
             with self.subTest(result=type(result).__name__):
                 with self.assertRaises(WritebackRejected):
                     self.native_plan(result)
+        self.assertEqual(self.api.mutation_count, 0)
+
+    def test_native_attempt_locator_must_be_canonical_lowercase_uuid(self):
+        for locator in ("", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee",
+                        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeeg",
+                        "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", None, 1):
+            # The owner result echoes the locator, so only the format check can reject it.
+            result = self.native_result(attempt_id=locator)
+            with self.subTest(locator=locator):
+                with self.assertRaises(WritebackRejected):
+                    plan_accepted_native_pr(
+                        self.api, self.recipe, HEAD, locator,
+                        read_accepted_result=lambda _locator, r=result: r)
         self.assertEqual(self.api.mutation_count, 0)
 
     def test_native_prior_effect_requires_exact_verified_replay(self):
