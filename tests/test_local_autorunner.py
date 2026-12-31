@@ -215,6 +215,11 @@ class AutonomyCycleTests(unittest.TestCase):
             result = runner.cycle_command(root, "other", "success", run_id="two",
                                           generation=gen2, receipt=(102, 202))
             self.assertEqual(result["state"]["linear_completed"], 1)
+            saved = (root/"state.json").read_bytes()
+            replay = runner.cycle_command(root, "deepseek", "success", run_id="one",
+                                          generation=gen, receipt=(101, 201))
+            self.assertEqual(replay["status"], "DUPLICATE_RECEIPT")
+            self.assertEqual((root/"state.json").read_bytes(), saved)
 
     def test_receipt_cli_requires_both_ids_and_persists(self):
         import subprocess
