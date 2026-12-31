@@ -76,7 +76,22 @@ def save(path, value, *, validate=None):
             tmp.unlink()
 
 
-def jobs_from(path):
+def missing_resource(j):
+    """Name the job's absent executable or working directory, else None."""
+    exe = Path(j["argv"][0])
+    if not exe.is_file() or (os.name != "nt" and not os.access(exe, os.X_OK)):
+        return "EXECUTABLE_UNAVAILABLE"
+    if not Path(j["cwd"]).is_dir():
+        return "CWD_UNAVAILABLE"
+    return None
+
+
+def jobs_from(path, *, require_resources=True):
+    """Validate the whole registry.
+
+    Dispatch passes require_resources=False: a path that has since disappeared
+    holds only its own job, checked when that job is due.
+    """
     cfg = load(path, None)
     if not isinstance(cfg, dict) or cfg.get("schema_version") != 1:
         raise ValueError("invalid job registry")
@@ -113,10 +128,16 @@ def jobs_from(path):
             raise ValueError("enabled job needs a fixed argument list")
         exe = Path(argv[0])
         cwd = Path(j["cwd"])
-        if not exe.is_absolute() or not exe.is_file() or (exe.suffix.lower() != ".exe" if os.name == "nt" else not os.access(exe, os.X_OK)):
+        if not exe.is_absolute() or (os.name == "nt" and exe.suffix.lower() != ".exe"):
             raise ValueError("job must use an existing absolute executable path")
-        if not cwd.is_absolute() or not cwd.is_dir():
+        if not cwd.is_absolute():
             raise ValueError("job must use an existing absolute working directory")
+        if require_resources:
+            missing = missing_resource(j)
+            if missing == "EXECUTABLE_UNAVAILABLE":
+                raise ValueError("job must use an existing absolute executable path")
+            if missing:
+                raise ValueError("job must use an existing absolute working directory")
         if type(j["timeout_minutes"]) is not int or not 1 <= j["timeout_minutes"] <= 50:
             raise ValueError("invalid timeout")
     return jobs
@@ -255,7 +276,8 @@ def execute(j):
         p.wait(timeout=20)
         return 124
 
-def dispatch(jobs, state_dir, *, only=None, force=False, clock=now, run=execute):
+def dispatch(jobs, state_dir, *, only=None, force=False, clock=now, run=execute,
+             missing=None):
     state_dir.mkdir(parents=True, exist_ok=True)
     lock = acquire(state_dir/"runner.lock")
     if lock is None:
@@ -286,6 +308,12 @@ def dispatch(jobs, state_dir, *, only=None, force=False, clock=now, run=execute)
                     return 2
                 continue
             if not force and not eligible(j,old,t):
+                continue
+            absent = missing(j) if missing else None
+            if absent:
+                # Not reserved: the job stays runnable once the path returns.
+                print("HOLD "+ident+" "+absent)
+                failed = True
                 continue
             slot = slot_for(j["schedule"], t)
             entry = {"slot":slot, "status":"RUNNING", "started_at":stamp(t),
@@ -530,7 +558,7 @@ def main(argv=None):
     state_dir=state_dir.resolve()
     if any((parent/".git").exists() for parent in (state_dir, *state_dir.parents)):
         p.error("local jobs and state must be outside Git worktrees")
-    jobs=jobs_from(state_dir/"jobs.json")
+    jobs=jobs_from(state_dir/"jobs.json", require_resources=args.mode=="check")
     if args.mode == "cycle":
         if args.job or not args.instance or not args.event:
             p.error("cycle requires --instance and --event; --job is not supported")
@@ -556,10 +584,10 @@ def main(argv=None):
     if args.mode=="run":
         if args.job not in {j["id"] for j in jobs}:
             p.error("unknown job")
-        return dispatch(jobs,state_dir,only=args.job,force=True)
+        return dispatch(jobs,state_dir,only=args.job,force=True,missing=missing_resource)
     if args.job:
         p.error("--job applies only to run")
-    return dispatch(jobs,state_dir)
+    return dispatch(jobs,state_dir,missing=missing_resource)
 
 if __name__=="__main__":
     try:
