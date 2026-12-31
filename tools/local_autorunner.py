@@ -564,9 +564,17 @@ def main(argv=None):
     if any((parent/".git").exists() for parent in (state_dir, *state_dir.parents)):
         p.error("local jobs and state must be outside Git worktrees")
     # Recover existing lifecycle evidence independently of unrelated job definitions.
-    recover_cycle = (args.mode == "cycle" and args.event in ("status", "success", "failure", "idle")
+    # Stopping or pausing a registered instance must not depend on them either.
+    narrowing = args.event == "mode" and args.participation in ("manual", "stopped")
+    recover_cycle = (args.mode == "cycle"
+                     and (narrowing or args.event in ("status", "success", "failure", "idle"))
                      and (state_dir / "state.json").is_file()
                      and (state_dir / "state.lock").is_file())
+    if recover_cycle and narrowing:
+        # Only an instance already registered; never create one here.
+        all_state = load(state_dir / "state.json", {})
+        cycles = all_state.get(_CYCLE_KEY) if type(all_state) is dict else None
+        recover_cycle = type(cycles) is dict and args.instance in cycles
     if not recover_cycle:
         jobs=jobs_from(state_dir/"jobs.json", require_resources=args.mode=="check")
     if args.mode == "cycle":
