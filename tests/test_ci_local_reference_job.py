@@ -142,6 +142,11 @@ class ReferenceRegistrationTests(unittest.TestCase):
         with patch.object(push_module(),"observe_prestart",return_value=self.p.scope), \
                 patch.object(local.os,"geteuid",return_value=1000):
             _,spec=job.register_request(*self.args,self.inputs)
+        registry = json.loads((self.root/"jobs.json").read_text())
+        registry["jobs"].append(dict(spec, id="old-completed", cwd=str(self.root/"removed")))
+        self.write("jobs.json", registry)
+        with self.assertRaises(ValueError):
+            job.local_autorunner.jobs_from(self.root/"jobs.json")
         ident=spec["id"]
         self.write("state.json",{ident:{"slot":"once","status":"SUCCESS","attempts":1,"exit_code":0,
                    "started_at":"2026-12-06T11:00:00+00:00","finished_at":"2026-12-06T11:00:01+00:00"}})
@@ -156,6 +161,14 @@ class ReferenceRegistrationTests(unittest.TestCase):
         sha=hashlib.sha256(receipt.read_bytes()).hexdigest()
         observation=job.witnessed_observation(*self.args,ident,sha,now=self.now)
         self.assertEqual(observation.requirement,job._requirement(self.p,self.inputs))
+        target = registry["jobs"][0]
+        original_cwd = target["cwd"]
+        target["cwd"] = str(self.root/"missing-target")
+        self.write("jobs.json", registry)
+        with self.assertRaises(ValueError):
+            job.witnessed_observation(*self.args,ident,sha,now=self.now)
+        target["cwd"] = original_cwd
+        self.write("jobs.json", registry)
         with self.assertRaisesRegex(local.JobError,"WITNESS_DIGEST_MISMATCH"):
             job.witnessed_observation(*self.args,ident,"0"*64,now=self.now)
         value["measurement"]["steps"][2]["exit_code"]=1

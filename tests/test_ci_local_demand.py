@@ -92,12 +92,25 @@ class DemandTests(unittest.TestCase):
         with patch.object(job,"observe_snapshot",return_value=Snapshot(HEAD,BASE)), patch.object(
             job,"measure_input_group",return_value=digest),patch.object(job.os,"geteuid",return_value=1000):
             job.register_request(p,self.policy_path,self.root,self.root,self.root,expected_base=BASE)
+        registry = json.loads((self.root/"jobs.json").read_text())
+        registry["jobs"].append(dict(registry["jobs"][0], id="old-completed", cwd=str(self.root/"removed")))
+        write(self.root/"jobs.json", registry)
+        with self.assertRaises(ValueError):
+            demand.local_autorunner.jobs_from(self.root/"jobs.json")
         write(self.root/"state.json",{ident:{"slot":"once","status":"SUCCESS","attempts":1,
             "exit_code":0,"started_at":"2026-12-05T11:00:00+00:00","finished_at":"2026-12-05T11:00:01+00:00"}})
         write(path,value)
         sha=hashlib.sha256(path.read_bytes()).hexdigest()
         args=(p,self.policy_path,self.root,self.root,self.root,ident,sha)
         self.assertEqual(demand.witnessed_receipt(*args,now=self.now).inputs,self.inputs)
+        target = registry["jobs"][0]
+        original_cwd = target["cwd"]
+        target["cwd"] = str(self.root/"missing-target")
+        write(self.root/"jobs.json", registry)
+        with self.assertRaises(ValueError):
+            demand.witnessed_receipt(*args,now=self.now)
+        target["cwd"] = original_cwd
+        write(self.root/"jobs.json", registry)
         value["measurement"]["steps"][0]["exit_code"]=1
         write(path,value)
         with self.assertRaisesRegex(JobError,"WITNESS_DIGEST_MISMATCH"):
