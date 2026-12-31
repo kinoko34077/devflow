@@ -45,7 +45,8 @@ or hold the shared runner lock, `--continuous` starts the next turn immediately
 after success and stops on failure, unknown outcome, an explicit `CYCLE_HOLD`
 response, or manual/stopped mode
 after the current turn. No such launcher is installed by this procedure. An explicit hold returns
-`IDLE` after the normal CLI terminal is recorded; the next authorized periodic
+`IDLE` after the reservation is recorded as idle. It does not advance the
+linear count or consume a pending reassessment. The next authorized periodic
 check may discover new work. The marker is not a task acceptance receipt.
 `--max-runs N` remains available for bounded runs. Check any interrupted
 reservation before reporting its outcome.
@@ -61,7 +62,7 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 ```
 
 The job record holds only the exit code, not the adapter's status text.
-Exit 0 covers `SUCCESS`, `PAUSED`, `BUSY` and `IDLE`. Success means the turn ended
+Exit 0 covers `SUCCESS`, `PAUSED` and `BUSY`. Success means the turn ended
 normally, not that the work was accepted.
 
 `--participation manual` or `stopped` prevents the next run. It does not
