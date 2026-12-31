@@ -19,7 +19,7 @@
       "name": "KiNoTch Devflow",
       "version": "1.0.0"
     },
-    "instructions": "This server provides read-only access to KiNoTch live development control state.\nUse bootstrap_repository first when resuming, auditing, planning, implementing, reviewing,\nor asking for the current state of a managed repository. Follow its returned canonical references.\nThis server exposes no GitHub mutation tools."
+    "instructions": "This server provides read-only access to KiNoTch live development control state.\nFor managed work, use bootstrap_repository at session start or when the repository,\ntask scope or governing sources change. Follow and reuse its canonical references within that scope.\nThis server exposes no GitHub mutation tools."
   },
   "tools": [
     {
