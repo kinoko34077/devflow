@@ -22,7 +22,7 @@ Scheduled Task use and continuous operation are not verified.
   "timeout_minutes": 50,
   "argv": ["<absolute python executable>", "-B", "-m", "tools.claude_cycle_adapter",
            "--state-dir", "<absolute state directory>", "--instance", "claude-main",
-           "--claude", "<absolute claude executable>", "--cwd", "<absolute checkout the turn works in>", "--continuous"]
+           "--claude", "<absolute claude executable>", "--cwd", "<absolute checkout the turn works in>"]
 }]}
 ```
 
@@ -35,15 +35,17 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 
 3. The existing launcher calls `python -B -m tools.local_autorunner tick --state-dir <state>`.
 
-With `--continuous`, the adapter starts the next turn immediately after a
-successful turn. It stops on failure, unknown outcome, or manual/stopped
-participation after the current turn. Omit the flag for one turn, or use
-`--max-runs N` for a bounded number of turns. The existing AutoRunner job
-timeout still applies and can interrupt a turn. Its dispatch lock also covers
-the job's lifetime, so do not use an unbounded job in a registry shared with
-other work. Use an existing dedicated runner only where already authorized;
-otherwise retain bounded runs. An interrupted reservation must be checked
-before reporting its outcome.
+The fixed-job example deliberately runs one turn. AutoRunner's timeout can
+kill a running turn and leave its reservation unknown. Its dispatch lock also
+covers the job's lifetime. Do not configure `--continuous` in a timed fixed
+job.
+
+For an already authorized launcher that does not impose a terminating timeout
+or hold the shared runner lock, `--continuous` starts the next turn immediately
+after success and stops on failure, unknown outcome, or manual/stopped mode
+after the current turn. No such launcher is installed by this procedure.
+`--max-runs N` remains available for bounded runs. Check any interrupted
+reservation before reporting its outcome.
 
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
