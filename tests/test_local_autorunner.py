@@ -331,6 +331,66 @@ class AutonomyCycleTests(unittest.TestCase):
             self.assertEqual(invoke("status")["state"]["linear_completed"], 1)
             self.assertFalse((root/"activity.jsonl").exists())
 
+    def test_cycle_cli_recovers_registered_state_with_unusable_registry(self):
+        import subprocess
+        for damaged in ("missing", "malformed"):
+            with self.subTest(registry=damaged), TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                registry = root / "jobs.json"
+                runner.save(registry, {"schema_version": 1, "jobs": []})
+
+                def invoke(event, *args, instance="claude"):
+                    return subprocess.run(
+                        [sys.executable, str(Path(runner.__file__).resolve()), "cycle",
+                         "--state-dir", str(root), "--instance", instance,
+                         "--event", event, *args],
+                        capture_output=True, text=True, timeout=10)
+
+                self.assertEqual(invoke("mode", "--participation", "auto").returncode, 0)
+                start = invoke("begin", "--run-id", "one", "--generation", "0")
+                self.assertEqual(start.returncode, 0, start.stderr)
+                generation = str(json.loads(start.stdout)["state"]["active"]["generation"])
+                if damaged == "missing":
+                    registry.unlink()
+                else:
+                    registry.write_text("{broken", encoding="utf-8")
+                before = (root / "state.json").read_bytes()
+                observed = invoke("status")
+                self.assertEqual(observed.returncode, 0, observed.stderr)
+                self.assertEqual(json.loads(observed.stdout)["status"], "OBSERVED")
+                self.assertEqual(json.loads(invoke("status", instance="other").stdout)["status"],
+                                 "UNREGISTERED")
+                for event, args in (
+                    ("begin", ("--run-id", "two", "--generation", generation)),
+                    ("mode", ("--participation", "auto")),
+                    ("reassess", ()),
+                    ("success", ("--run-id", "wrong", "--generation", generation)),
+                    ("success", ("--run-id", "one", "--generation", "0")),
+                ):
+                    self.assertNotEqual(invoke(event, *args).returncode, 0)
+                    self.assertEqual((root / "state.json").read_bytes(), before)
+                terminal = invoke("success", "--run-id", "one", "--generation", generation,
+                                  "--source-comment-id", "101", "--terminal-comment-id", "201")
+                self.assertEqual(terminal.returncode, 0, terminal.stderr)
+                self.assertEqual(json.loads(terminal.stdout)["status"], "RECORDED")
+                state = runner.load(root / "state.json", {})
+                self.assertEqual(state[runner._CYCLE_RECEIPTS_KEY], {"101": 201})
+                self.assertEqual(json.loads(invoke("status").stdout)["state"]["linear_completed"], 1)
+                self.assertIsNone(json.loads(invoke("status").stdout)["state"]["active"])
+                self.assertFalse((root / "activity.jsonl").exists())
+
+    def test_missing_registry_does_not_create_uninitialized_cycle_state(self):
+        import subprocess
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            result = subprocess.run(
+                [sys.executable, str(Path(runner.__file__).resolve()), "cycle",
+                 "--state-dir", str(root), "--instance", "claude", "--event", "status"],
+                capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / "state.lock").exists())
+            self.assertFalse((root / "state.json").exists())
+
     def test_review_preserves_new_requests_and_rejects_stale_generations(self):
         state, _ = self.transition(None, "mode", participation="auto", draw=lambda: 3)
         state, _ = self.transition(state, "reassess")

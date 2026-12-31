@@ -563,7 +563,12 @@ def main(argv=None):
     state_dir=state_dir.resolve()
     if any((parent/".git").exists() for parent in (state_dir, *state_dir.parents)):
         p.error("local jobs and state must be outside Git worktrees")
-    jobs=jobs_from(state_dir/"jobs.json", require_resources=args.mode=="check")
+    # Recover existing lifecycle evidence independently of unrelated job definitions.
+    recover_cycle = (args.mode == "cycle" and args.event in ("status", "success", "failure", "idle")
+                     and (state_dir / "state.json").is_file()
+                     and (state_dir / "state.lock").is_file())
+    if not recover_cycle:
+        jobs=jobs_from(state_dir/"jobs.json", require_resources=args.mode=="check")
     if args.mode == "cycle":
         if args.job or not args.instance or not args.event:
             p.error("cycle requires --instance and --event; --job is not supported")
