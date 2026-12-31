@@ -22,6 +22,7 @@ manual or stopped ends the loop before the next run.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -42,8 +43,10 @@ def _command(state_dir, instance, event, **kwargs):
         time.sleep(0.05)
 
 
-def classify(returncode, stdout):
+def classify(returncode, stdout, stderr=""):
     """Return "success", "failure" or None (unknown) for one CLI run."""
+    if "background tasks still running" in stderr.lower():
+        return None
     try:
         result = json.loads(stdout)
     except ValueError:
@@ -61,23 +64,45 @@ def _launch(argv, cwd):
     done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, encoding="utf-8",
                           errors="replace", check=False)
-    return done.returncode, done.stdout
+    return done.returncode, done.stdout, done.stderr
 
 
-def run_cycle(state_dir, instance, claude, cwd, *, extra=(), max_runs=1, launch=_launch):
+_PROVIDER_ENV = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+
+def approved_auth(claude, cwd):
+    """Check the existing subscription login without printing credentials."""
+    if any(os.environ.get(key) for key in _PROVIDER_ENV):
+        return False
+    try:
+        result = subprocess.run([claude, "auth", "status"], cwd=cwd,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", check=False, timeout=15)
+        status = json.loads(result.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    return result.returncode == 0 and type(status) is dict and status.get("authMethod") == "claude.ai"
+
+
+def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, auth_check=approved_auth):
     """Run up to max_runs successive turns and return the last status."""
     status = "NOT_STARTED"
     for _ in range(max_runs):
         observed = _command(state_dir, instance, "status")
         if observed["status"] != "OBSERVED":
             return observed["status"]
+        if not auth_check(claude, cwd):
+            return "AUTH_BLOCKED"
         run_id = "claude-" + uuid.uuid4().hex
         reserved = _command(state_dir, instance, "begin", run_id=run_id,
                             generation=observed["state"]["generation"])
         if reserved["status"] != "RESERVED":
             return reserved["status"]
         generation = reserved["state"]["active"]["generation"]
-        argv = [claude, "-p", reserved["instruction"], "--output-format", "json", *extra]
+        argv = [claude, "-p", reserved["instruction"], "--output-format", "json"]
         try:
             outcome = classify(*launch(argv, cwd))
         except OSError:
@@ -101,7 +126,6 @@ def main(argv=None):
     p.add_argument("--claude", required=True, help="Absolute path of the claude executable")
     p.add_argument("--cwd", type=Path, required=True, help="Checkout the turn works in")
     p.add_argument("--max-runs", type=int, default=1)
-    p.add_argument("claude_args", nargs="*", help="After --, passed to claude unchanged")
     args = p.parse_args(argv)
     state_dir = args.state_dir
     if not state_dir.is_absolute() or not state_dir.is_dir():
@@ -112,7 +136,7 @@ def main(argv=None):
     if not Path(args.claude).is_absolute() or not args.cwd.is_dir() or args.max_runs < 1:
         p.error("invalid --claude, --cwd or --max-runs")
     status = run_cycle(state_dir, args.instance, args.claude, str(args.cwd),
-                       extra=args.claude_args, max_runs=args.max_runs)
+                       max_runs=args.max_runs)
     print(json.dumps({"status": status}))
     return 0 if status in ("SUCCESS", "PAUSED", "BUSY") else 1
 
