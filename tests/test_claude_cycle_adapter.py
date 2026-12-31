@@ -160,6 +160,41 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertIsNone(self.state()["active"])
         self.assertEqual(self.state()["linear_completed"], 0)
 
+    def test_paused_and_other_active_do_not_check_auth(self):
+        def unexpected(*_):
+            self.fail("checked authentication or launched")
+
+        for mode in ("manual", "stopped"):
+            with self.subTest(mode=mode):
+                runner.cycle_command(self.root, "claude", "mode", participation=mode)
+                self.assertEqual(adapter.run_cycle(
+                    self.root, "claude", "/bin/claude", str(self.root),
+                    auth_check=unexpected, launch=unexpected), "PAUSED")
+                self.assertIsNone(self.state()["active"])
+
+        runner.cycle_command(self.root, "claude", "mode", participation="auto")
+        runner.cycle_command(self.root, "claude", "begin", run_id="claude-manual",
+                             generation=self.state()["generation"])
+        active = self.state()["active"]
+        for mode in ("auto", "manual", "stopped"):
+            with self.subTest(mode=mode):
+                runner.cycle_command(self.root, "claude", "mode", participation=mode)
+                self.assertEqual(adapter.run_cycle(
+                    self.root, "claude", "/bin/claude", str(self.root),
+                    auth_check=unexpected, launch=unexpected), "BUSY")
+                self.assertEqual(self.state()["active"], active)
+
+    def test_mode_change_during_auth_prevents_launch(self):
+        def auth(*_):
+            runner.cycle_command(self.root, "claude", "mode", participation="manual")
+            return True
+
+        status = adapter.run_cycle(self.root, "claude", "/bin/claude", str(self.root),
+                                   auth_check=auth, launch=lambda *a: self.fail("launched"))
+        self.assertEqual(status, "STALE")
+        self.assertIsNone(self.state()["active"])
+        self.assertEqual(self.state()["linear_completed"], 0)
+
     def test_auth_requires_subscription_and_rejects_provider_overrides(self):
         with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test"}, clear=True):
             with patch.object(adapter.subprocess, "run") as run:
