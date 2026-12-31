@@ -72,6 +72,21 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertIn("CYCLE_HOLD", self.calls[0][2])
         self.assertIsNone(self.state()["active"])
+        self.assertEqual(self.state()["linear_completed"], 1)
+        self.assertEqual(self.state()["last"]["outcome"], "IDLE")
+
+    def test_idle_reassessment_remains_due_and_is_idempotent(self):
+        runner.cycle_command(self.root, "claude", "reassess")
+        hold = (0, json.dumps({"type": "result", "subtype": "success",
+                               "is_error": False, "result": "CYCLE_HOLD"}), "")
+        self.assertEqual(self.run_cycle(hold, max_runs=None), "IDLE")
+        last = self.state()["last"]
+        self.assertEqual(last["kind"], "REASSESS")
+        self.assertEqual(self.state()["linear_completed"], 0)
+        self.assertTrue(self.state()["reassess"])
+        duplicate = runner.cycle_command(self.root, "claude", "idle",
+                                         run_id=last["run_id"], generation=last["generation"])
+        self.assertEqual(duplicate["status"], "DUPLICATE")
 
     def test_hold_is_not_inferred_from_other_or_failed_results(self):
         result = (0, json.dumps({"type": "result", "subtype": "success",
