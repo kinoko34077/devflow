@@ -58,6 +58,64 @@ class RequestSenderTests(unittest.TestCase):
         self.assertFalse(result["worker_identity_verified"])
         return result, row
 
+    def test_actual_new_request_preflight_reuses_same_mailbox_before_post(self):
+        args = dict(repository=REPO, issue=503, recipient="claude-code",
+                    intent="ANALYZE", request_key=KEY, request_text="safe analysis only",
+                    expect_existing_actor="kinoko34077")
+        source = pages([])
+        message, _ = make_request(source, **args)
+        row = comment(99, message)
+        row.update(html_url=f"https://github.com/{REPO}/issues/503#issuecomment-99",
+                   issue_url=f"https://api.github.com/repos/{REPO}/issues/503",
+                   created_at="2026-12-30T16:00:00Z", updated_at="2026-12-30T16:00:00Z")
+        seen = []
+        with patch("tools.kaep_request_sender.fetch_gh_pages",
+                   side_effect=[source, pages([row])]) as fetch, patch(
+                       "tools.kaep_request_sender.post_comment", return_value=99) as post:
+            def preflight(current):
+                self.assertIs(current, source)
+                self.assertEqual(fetch.call_count, 1)
+                post.assert_not_called()
+                seen.append(current)
+                return True
+            result = send_request(**args, do_send=True, source_preflight=preflight)
+        self.assertEqual(result["status"], "SENT_AND_READ_BACK")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(fetch.call_count, 2)
+        post.assert_called_once()
+
+    def test_source_preflight_rejection_unknown_no_effect(self):
+        args = dict(repository=REPO, issue=503, recipient="claude-code",
+                    intent="ANALYZE", request_key=KEY, request_text="safe analysis only",
+                    expect_existing_actor="kinoko34077")
+        def unknown(_source):
+            raise OSError("private unrecoverable")
+        for callback, code in ((lambda _:False,"SOURCE_PREFLIGHT_REJECTED"),
+                               (unknown,"SOURCE_PREFLIGHT_UNVERIFIED"),
+                               (lambda _:1,"SOURCE_PREFLIGHT_REJECTED")):
+            with self.subTest(code=code), patch(
+                "tools.kaep_request_sender.fetch_gh_pages", return_value=pages([])) as fetch, patch(
+                "tools.kaep_request_sender.post_comment") as post:
+                with self.assertRaisesRegex(InvalidMessage, code):
+                    send_request(**args, do_send=True, source_preflight=callback)
+                self.assertEqual(fetch.call_count, 1)
+                post.assert_not_called()
+
+    def test_source_preflight_not_used_for_preview_or_existing_source(self):
+        args = dict(repository=REPO, issue=503, recipient="claude-code",
+                    intent="ANALYZE", request_key=KEY, request_text="safe analysis only",
+                    expect_existing_actor="kinoko34077")
+        source=pages([])
+        message, _ = make_request(source, **args)
+        def forbidden(_source):
+            self.fail("preflight called outside new external effect")
+        with patch("tools.kaep_request_sender.post_comment") as post:
+            self.assertEqual(send_request(**args, offline_pages=source, source_preflight=forbidden)["status"],"PREPARED")
+            with patch("tools.kaep_request_sender.fetch_gh_pages", return_value=pages([comment(99,message)])) as fetch:
+                self.assertEqual(send_request(**args, do_send=True, source_preflight=forbidden)["status"],"ALREADY_SENT")
+                self.assertEqual(fetch.call_count,1)
+            post.assert_not_called()
+
     def test_new_owner_readonly_request_returns_exact_native_receipt(self):
         for intent in ("ANALYZE", "REPORT"):
             with self.subTest(intent=intent):
