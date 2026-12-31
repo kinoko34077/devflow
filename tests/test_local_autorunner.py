@@ -183,17 +183,37 @@ class RunnerTests(unittest.TestCase):
                 runner.jobs_from(root/"jobs.json")
 
 class AutonomyCycleTests(unittest.TestCase):
+    def transition(self, state, event, **kwargs):
+        if event in ("begin", "success", "failure"):
+            kwargs["generation"] = (
+                state["generation"] if event == "begin" else
+                next((item["generation"] for item in (state["active"], state["last"])
+                      if item and item["run_id"] == kwargs["run_id"]), state["generation"])
+            )
+        return runner.cycle_transition(state, event, **kwargs)
+
+    def command(self, root, instance, event, **kwargs):
+        if event in ("begin", "success", "failure"):
+            state = runner.cycle_command(root, instance, "status")["state"]
+            if event == "begin":
+                kwargs["generation"] = state["generation"]
+            else:
+                kwargs["generation"] = next(
+                    (item["generation"] for item in (state["active"], state["last"])
+                     if item and item["run_id"] == kwargs["run_id"]), state["generation"])
+        return runner.cycle_command(root, instance, event, **kwargs)
+
     def test_cycle_mode_can_change_during_a_running_job(self):
         with TemporaryDirectory() as td:
             root = Path(td)
-            runner.cycle_command(root, "claude", "mode", participation="auto")
+            self.command(root, "claude", "mode", participation="auto")
             def run(job):
-                runner.cycle_command(root, "claude", "mode", participation="manual")
+                self.command(root, "claude", "mode", participation="manual")
                 return 0
             self.assertEqual(runner.dispatch([job("existing")], root, clock=lambda: T, run=run), 0)
             saved = runner.load(root/"state.json", {})
             self.assertEqual(saved["existing"]["status"], "SUCCESS")
-            self.assertEqual(runner.cycle_command(root, "claude", "status")["state"]["mode"], "manual")
+            self.assertEqual(self.command(root, "claude", "status")["state"]["mode"], "manual")
 
     def test_real_cli_persists_cycle_and_does_not_launch(self):
         import subprocess
@@ -207,80 +227,106 @@ class AutonomyCycleTests(unittest.TestCase):
                     capture_output=True, text=True, check=True, timeout=10)
                 return json.loads(result.stdout)
             invoke("mode", "--participation", "auto")
-            start = invoke("begin", "--run-id", "session-1")
+            start = invoke("begin", "--run-id", "session-1", "--generation", "0")
             self.assertEqual(start["kind"], "LINEAR")
-            invoke("success", "--run-id", "session-1")
+            invoke("success", "--run-id", "session-1", "--generation", "1")
             self.assertEqual(invoke("status")["state"]["linear_completed"], 1)
             self.assertFalse((root/"activity.jsonl").exists())
+
+    def test_review_preserves_new_requests_and_rejects_stale_generations(self):
+        state, _ = self.transition(None, "mode", participation="auto", draw=lambda: 3)
+        state, _ = self.transition(state, "reassess")
+        state, start = runner.cycle_transition(state, "begin", run_id="review-1", generation=0)
+        self.assertEqual(start["kind"], "REASSESS")
+        state, _ = self.transition(state, "reassess")
+        state, _ = runner.cycle_transition(state, "success", run_id="review-1",
+                                           generation=1, draw=lambda: 5)
+        self.assertTrue(state["reassess"])
+        state, stale = runner.cycle_transition(state, "begin", run_id="review-1", generation=0)
+        self.assertEqual(stale["status"], "STALE")
+        state, next_review = runner.cycle_transition(state, "begin", run_id="review-2", generation=1)
+        self.assertEqual(next_review["kind"], "REASSESS")
+        with self.assertRaises(ValueError):
+            runner.cycle_transition(state, "success", run_id="review-2", generation=1)
+
+    def test_pause_resume_invalidates_unstarted_request_without_cancelling_active(self):
+        state, _ = self.transition(None, "mode", participation="auto", draw=lambda: 3)
+        state, _ = runner.cycle_transition(state, "begin", run_id="one", generation=0)
+        state, _ = self.transition(state, "mode", participation="manual")
+        state, _ = self.transition(state, "mode", participation="auto")
+        state, _ = runner.cycle_transition(state, "success", run_id="one", generation=1)
+        state, stale = runner.cycle_transition(state, "begin", run_id="delayed", generation=1)
+        self.assertEqual(stale["status"], "STALE")
+        self.assertEqual(state["linear_completed"], 1)
 
     def test_thresholds_are_selected_after_reassessment(self):
         for limit in range(3, 9):
             with self.subTest(limit=limit):
-                state, _ = runner.cycle_transition(None, "mode", participation="auto", draw=lambda: limit)
+                state, _ = self.transition(None, "mode", participation="auto", draw=lambda: limit)
                 for i in range(limit):
-                    state, decision = runner.cycle_transition(state, "begin", run_id=f"linear-{i}")
+                    state, decision = self.transition(state, "begin", run_id=f"linear-{i}")
                     self.assertEqual(decision["kind"], "LINEAR")
-                    state, _ = runner.cycle_transition(state, "success", run_id=f"linear-{i}")
-                state, decision = runner.cycle_transition(state, "begin", run_id="review")
+                    state, _ = self.transition(state, "success", run_id=f"linear-{i}")
+                state, decision = self.transition(state, "begin", run_id="review")
                 self.assertEqual(decision["kind"], "REASSESS")
-                state, _ = runner.cycle_transition(state, "success", run_id="review", draw=lambda: 8)
+                state, _ = self.transition(state, "success", run_id="review", draw=lambda: 8)
                 self.assertEqual((state["linear_completed"], state["threshold"]), (0, 8))
-                state, decision = runner.cycle_transition(state, "begin", run_id="next")
+                state, decision = self.transition(state, "begin", run_id="next")
                 self.assertEqual(decision["kind"], "LINEAR")
 
     def test_duplicate_failure_pause_and_early_reassessment(self):
-        state, _ = runner.cycle_transition(None, "mode", participation="auto", draw=lambda: 4)
-        state, _ = runner.cycle_transition(state, "begin", run_id="one")
-        state, decision = runner.cycle_transition(state, "begin", run_id="one")
+        state, _ = self.transition(None, "mode", participation="auto", draw=lambda: 4)
+        state, _ = self.transition(state, "begin", run_id="one")
+        state, decision = self.transition(state, "begin", run_id="one")
         self.assertEqual(decision["status"], "BUSY")
-        state, _ = runner.cycle_transition(state, "mode", participation="manual")
+        state, _ = self.transition(state, "mode", participation="manual")
         self.assertIsNotNone(state["active"])
-        state, _ = runner.cycle_transition(state, "success", run_id="one")
-        state, decision = runner.cycle_transition(state, "success", run_id="one")
+        state, _ = self.transition(state, "success", run_id="one")
+        state, decision = self.transition(state, "success", run_id="one")
         self.assertEqual((decision["status"], state["linear_completed"]), ("DUPLICATE", 1))
-        state, decision = runner.cycle_transition(state, "begin", run_id="two")
+        state, decision = self.transition(state, "begin", run_id="two")
         self.assertEqual(decision["status"], "PAUSED")
-        state, _ = runner.cycle_transition(state, "mode", participation="auto")
-        state, _ = runner.cycle_transition(state, "begin", run_id="two")
-        state, _ = runner.cycle_transition(state, "failure", run_id="two")
+        state, _ = self.transition(state, "mode", participation="auto")
+        state, _ = self.transition(state, "begin", run_id="two")
+        state, _ = self.transition(state, "failure", run_id="two")
         self.assertEqual(state["linear_completed"], 1)
-        state, decision = runner.cycle_transition(state, "begin", run_id="review")
+        state, decision = self.transition(state, "begin", run_id="review")
         self.assertEqual(decision["kind"], "REASSESS")
-        state, _ = runner.cycle_transition(state, "success", run_id="review", draw=lambda: 3)
-        state, _ = runner.cycle_transition(state, "reassess")
-        state, decision = runner.cycle_transition(state, "begin", run_id="early")
+        state, _ = self.transition(state, "success", run_id="review", draw=lambda: 3)
+        state, _ = self.transition(state, "reassess")
+        state, decision = self.transition(state, "begin", run_id="early")
         self.assertEqual(decision["kind"], "REASSESS")
         with self.assertRaises(ValueError):
-            runner.cycle_transition(state, "success", run_id="unknown")
+            self.transition(state, "success", run_id="unknown")
 
     def test_persistence_and_instances_share_existing_state_without_overwriting_jobs(self):
         with TemporaryDirectory() as td:
             root = Path(td)
             runner.save(root/"state.json", {"existing": {"status": "SUCCESS"}})
-            runner.cycle_command(root, "claude", "mode", participation="auto")
-            runner.cycle_command(root, "codex", "mode", participation="stopped")
-            start = runner.cycle_command(root, "claude", "begin", run_id="run-1")
+            self.command(root, "claude", "mode", participation="auto")
+            self.command(root, "codex", "mode", participation="stopped")
+            start = self.command(root, "claude", "begin", run_id="run-1")
             self.assertEqual(start["kind"], "LINEAR")
-            runner.cycle_command(root, "claude", "mode", participation="stopped")
-            done = runner.cycle_command(root, "claude", "success", run_id="run-1")
+            self.command(root, "claude", "mode", participation="stopped")
+            done = self.command(root, "claude", "success", run_id="run-1")
             self.assertEqual(done["state"]["linear_completed"], 1)
-            self.assertEqual(runner.cycle_command(root, "codex", "status")["state"]["mode"], "stopped")
+            self.assertEqual(self.command(root, "codex", "status")["state"]["mode"], "stopped")
             self.assertEqual(runner.load(root/"state.json", {})["existing"], {"status": "SUCCESS"})
-            self.assertEqual(runner.cycle_command(root, "claude", "status")["state"]["threshold"],
+            self.assertEqual(self.command(root, "claude", "status")["state"]["threshold"],
                              start["state"]["threshold"])
 
     def test_invalid_state_and_unknown_terminal_never_advance(self):
         with TemporaryDirectory() as td:
             root = Path(td)
-            runner.cycle_command(root, "claude", "mode", participation="auto")
-            runner.cycle_command(root, "claude", "begin", run_id="one")
+            self.command(root, "claude", "mode", participation="auto")
+            self.command(root, "claude", "begin", run_id="one")
             before = (root/"state.json").read_bytes()
             with self.assertRaises(ValueError):
-                runner.cycle_command(root, "claude", "success", run_id="other")
+                self.command(root, "claude", "success", run_id="other")
             self.assertEqual((root/"state.json").read_bytes(), before)
             lock = runner.acquire(root/"state.lock")
             try:
-                self.assertEqual(runner.cycle_command(root, "claude", "status")["status"], "BUSY")
+                self.assertEqual(self.command(root, "claude", "status")["status"], "BUSY")
             finally:
                 lock.close()
 
