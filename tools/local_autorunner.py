@@ -12,9 +12,12 @@ The historical standalone runner.py filename retains its original local default.
 
 The local `cycle` entry records lifecycle events for an existing authorized
 launcher using the same state file. Register with --event mode --participation
-auto, reserve with --event begin --run-id UNIQUE, and report only a verified
-terminal result with --event success|failure --run-id UNIQUE. Launch only on
-RESERVED, using its instruction. Unknown results remain reserved for recovery.
+auto. Read the generation from status, then use --event begin --run-id UNIQUE
+--generation CURRENT. Launch only on RESERVED, using its instruction and
+returned generation. Report only a verified terminal result with --event
+success|failure --run-id UNIQUE --generation RESERVED_GENERATION. On BUSY,
+retry the same event; never launch on STALE or an unknown result. Unknown
+results remain reserved for recovery.
 Use --event reassess for an early review. Mode changes do not interrupt work.
 This entry neither launches processes nor grants execution authority.
 """
@@ -317,7 +320,7 @@ _CYCLE_INSTRUCTIONS = {
 }
 
 
-def cycle_transition(previous, event, *, run_id=None, participation=None, draw=None):
+def cycle_transition(previous, event, *, run_id=None, generation=None, participation=None, draw=None):
     """Return (state, decision) for an explicitly local, verified lifecycle event.
 
     BEGIN reserves one launch; it does not authorize or perform it. SUCCESS and
@@ -336,6 +339,10 @@ def cycle_transition(previous, event, *, run_id=None, participation=None, draw=N
         raise ValueError("invalid cycle event")
     if (event in ("begin", "success", "failure")) != (run_id is not None):
         raise ValueError("run id required only for lifecycle events")
+    if (event in ("begin", "success", "failure")) != (generation is not None):
+        raise ValueError("generation required only for lifecycle events")
+    if generation is not None and (type(generation) is not int or generation < 0):
+        raise ValueError("invalid cycle generation")
     if run_id is not None and (type(run_id) is not str or not _CYCLE_RUN.fullmatch(run_id)):
         raise ValueError("invalid cycle run id")
     if event == "mode":
@@ -349,22 +356,24 @@ def cycle_transition(previous, event, *, run_id=None, participation=None, draw=N
         if event != "mode":
             raise ValueError("cycle not registered")
         state = {"mode": "manual", "linear_completed": 0, "threshold": threshold(),
-                 "reassess": False, "active": None, "last": None}
+                 "reassess": False, "generation": 0, "active": None, "last": None}
     else:
         if (type(previous) is not dict
-                or set(previous) != {"mode", "linear_completed", "threshold", "reassess", "active", "last"}
+                or set(previous) != {"mode", "linear_completed", "threshold", "reassess", "generation", "active", "last"}
                 or previous["mode"] not in ("auto", "manual", "stopped")
                 or type(previous["linear_completed"]) is not int
                 or not 0 <= previous["linear_completed"] <= 8
                 or type(previous["threshold"]) is not int
                 or not 3 <= previous["threshold"] <= 8
+                or type(previous["generation"]) is not int or previous["generation"] < 0
                 or type(previous["reassess"]) is not bool):
             raise ValueError("invalid stored cycle")
         for field in ("active", "last"):
             item = previous[field]
             if item is not None and (
-                type(item) is not dict or set(item) != {"run_id", "kind", "outcome"}
+                type(item) is not dict or set(item) != {"run_id", "kind", "outcome", "generation"}
                 or type(item["run_id"]) is not str or not _CYCLE_RUN.fullmatch(item["run_id"])
+                or type(item["generation"]) is not int or not 1 <= item["generation"] <= previous["generation"]
                 or item["kind"] not in _CYCLE_INSTRUCTIONS
                 or item["outcome"] not in (("RUNNING",) if field == "active" else ("SUCCESS", "FAILURE"))
             ):
@@ -375,6 +384,9 @@ def cycle_transition(previous, event, *, run_id=None, participation=None, draw=N
     if event == "status":
         return state, {"status": "OBSERVED", "next_kind": kind}
     if event == "mode":
+        if previous is not None and state["mode"] != participation:
+            # Invalidate pending begin requests without cancelling an active run.
+            state["generation"] += 1
         state["mode"] = participation
         return state, {"status": "MODE_SET", "next_kind": kind}
     if event == "reassess":
@@ -382,25 +394,33 @@ def cycle_transition(previous, event, *, run_id=None, participation=None, draw=N
         return state, {"status": "REASSESS_REQUESTED", "next_kind": "REASSESS"}
     active, last = state["active"], state["last"]
     if event == "begin":
+        if generation != state["generation"]:
+            return state, {"status": "STALE"}
         if active is not None:
             return state, {"status": "BUSY"}
         if last is not None and last["run_id"] == run_id:
             return state, {"status": "DUPLICATE"}
         if state["mode"] != "auto":
             return state, {"status": "PAUSED"}
-        state["active"] = {"run_id": run_id, "kind": kind, "outcome": "RUNNING"}
+        state["generation"] += 1
+        if kind == "REASSESS":
+            # Consume only the request observed at start. New requests remain
+            # pending even if they arrive while this review is running.
+            state["reassess"] = False
+        state["active"] = {"run_id": run_id, "kind": kind, "outcome": "RUNNING",
+                           "generation": state["generation"]}
         return state, {"status": "RESERVED", "kind": kind, "instruction": _CYCLE_INSTRUCTIONS[kind]}
     outcome = "SUCCESS" if event == "success" else "FAILURE"
-    if last is not None and last["run_id"] == run_id:
+    if last is not None and last["run_id"] == run_id and last["generation"] == generation:
         if last["outcome"] != outcome:
             raise ValueError("conflicting terminal result")
         return state, {"status": "DUPLICATE"}
-    if active is None or active["run_id"] != run_id:
+    if active is None or active["run_id"] != run_id or active["generation"] != generation:
         raise ValueError("terminal result does not match active run")
     if outcome == "FAILURE":
         state["reassess"] = True
     elif active["kind"] == "REASSESS":
-        state.update(linear_completed=0, threshold=threshold(), reassess=False)
+        state.update(linear_completed=0, threshold=threshold())
     else:
         state["linear_completed"] += 1
     state["last"] = {**active, "outcome": outcome}
@@ -408,7 +428,7 @@ def cycle_transition(previous, event, *, run_id=None, participation=None, draw=N
     return state, {"status": "RECORDED"}
 
 
-def cycle_command(state_dir, instance, event, *, run_id=None, participation=None):
+def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None):
     """Use the existing local state file and runner lock; never launch a job."""
     if type(instance) is not str or not _CYCLE_ID.fullmatch(instance):
         raise ValueError("invalid cycle instance")
@@ -424,7 +444,7 @@ def cycle_command(state_dir, instance, event, *, run_id=None, participation=None
         previous = cycles.get(instance)
         if instance in cycles and previous is None:
             raise ValueError("invalid stored cycle")
-        state, decision = cycle_transition(previous, event, run_id=run_id, participation=participation)
+        state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation, participation=participation)
         if state != previous:
             cycles[instance] = state
             all_state[_CYCLE_KEY] = cycles
@@ -446,6 +466,7 @@ def main(argv=None):
     p.add_argument("--instance")
     p.add_argument("--event", choices=["status","mode","begin","success","failure","reassess"])
     p.add_argument("--run-id")
+    p.add_argument("--generation", type=int)
     p.add_argument("--participation", choices=["auto","manual","stopped"])
     p.add_argument("--state-dir", type=Path, help="Existing absolute operator-owned directory containing jobs.json and runtime state")
     args=p.parse_args(argv)
@@ -466,10 +487,10 @@ def main(argv=None):
         if args.job or not args.instance or not args.event:
             p.error("cycle requires --instance and --event; --job is not supported")
         result = cycle_command(state_dir, args.instance, args.event,
-                               run_id=args.run_id, participation=args.participation)
+                               run_id=args.run_id, generation=args.generation, participation=args.participation)
         print(json.dumps(result, ensure_ascii=False))
         return 2 if result["status"] == "BUSY" else 0
-    if any((args.instance, args.event, args.run_id, args.participation)):
+    if any(x is not None for x in (args.instance, args.event, args.run_id, args.generation, args.participation)):
         p.error("cycle options apply only to cycle")
     if args.mode=="check":
         print("VALID registry:",len(jobs),"jobs")
