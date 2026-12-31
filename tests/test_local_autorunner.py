@@ -183,6 +183,63 @@ class RunnerTests(unittest.TestCase):
                 runner.jobs_from(root/"jobs.json")
 
 class AutonomyCycleTests(unittest.TestCase):
+    def test_verified_comment_receipt_consumed_once_across_instances_and_restart(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            for instance in ("deepseek", "other"):
+                runner.cycle_command(root, instance, "mode", participation="auto")
+            first = runner.cycle_command(root, "deepseek", "begin", run_id="one", generation=0)
+            gen = first["state"]["active"]["generation"]
+            done = runner.cycle_command(root, "deepseek", "success", run_id="one",
+                                        generation=gen, receipt=(101, 201))
+            self.assertEqual(done["state"]["linear_completed"], 1)
+            second = runner.cycle_command(root, "other", "begin", run_id="two", generation=0)
+            gen2 = second["state"]["active"]["generation"]
+            before = (root/"state.json").read_bytes()
+            duplicate = runner.cycle_command(root, "other", "success", run_id="two",
+                                             generation=gen2, receipt=(101, 201))
+            self.assertEqual(duplicate["status"], "DUPLICATE_RECEIPT")
+            self.assertEqual((root/"state.json").read_bytes(), before)
+            with self.assertRaises(ValueError):
+                runner.cycle_command(root, "other", "success", run_id="two",
+                                     generation=gen2, receipt=(101, 202))
+            with self.assertRaises(ValueError):
+                runner.cycle_command(root, "other", "success", run_id="two",
+                                     generation=gen2, receipt=(102, 201))
+            with self.assertRaises(ValueError):
+                runner.cycle_command(root, "other", "failure", run_id="two",
+                                     generation=gen2, receipt=(102, 202))
+            with self.assertRaises(ValueError):
+                runner.cycle_command(root, "other", "success", run_id="two",
+                                     generation=gen2, receipt=(202, 102))
+            result = runner.cycle_command(root, "other", "success", run_id="two",
+                                          generation=gen2, receipt=(102, 202))
+            self.assertEqual(result["state"]["linear_completed"], 1)
+            saved = (root/"state.json").read_bytes()
+            replay = runner.cycle_command(root, "deepseek", "success", run_id="one",
+                                          generation=gen, receipt=(101, 201))
+            self.assertEqual(replay["status"], "DUPLICATE_RECEIPT")
+            self.assertEqual((root/"state.json").read_bytes(), saved)
+
+    def test_receipt_cli_requires_both_ids_and_persists(self):
+        import subprocess
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            runner.save(root/"jobs.json", {"schema_version": 1, "jobs": []})
+            def invoke(event, *args):
+                return subprocess.run(
+                    [sys.executable, str(Path(runner.__file__).resolve()), "cycle",
+                     "--state-dir", str(root), "--instance", "deepseek", "--event", event, *args],
+                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(invoke("mode", "--participation", "auto").returncode, 0)
+            self.assertEqual(invoke("begin", "--run-id", "one", "--generation", "0").returncode, 0)
+            args = ("--run-id", "one", "--generation", "1", "--source-comment-id", "101")
+            self.assertNotEqual(invoke("success", *args).returncode, 0)
+            result = invoke("success", *args, "--terminal-comment-id", "201")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["status"], "RECORDED")
+            self.assertEqual(runner.load(root/"state.json", {})[runner._CYCLE_RECEIPTS_KEY], {"101": 201})
+
     def transition(self, state, event, **kwargs):
         if event in ("begin", "success", "failure"):
             kwargs["generation"] = (

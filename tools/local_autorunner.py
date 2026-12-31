@@ -17,7 +17,9 @@ auto. Read the generation from status, then use --event begin --run-id UNIQUE
 returned generation. Report only a verified terminal result with --event
 success|failure --run-id UNIQUE --generation RESERVED_GENERATION. On BUSY,
 retry the same event; never launch on STALE or an unknown result. Unknown
-results remain reserved for recovery.
+results remain reserved for recovery. For verified GitHub comment terminals,
+pass both --source-comment-id and --terminal-comment-id with success; the
+source is consumed once across instances in the existing state file.
 Use --event reassess for an early review. Mode changes do not interrupt work.
 This entry neither launches processes nor grants execution authority.
 """
@@ -309,6 +311,7 @@ def dispatch(jobs, state_dir, *, only=None, force=False, clock=now, run=execute)
 # a process or grants execution authority. Only a trusted existing launcher may
 # report a verified terminal outcome. Unknown outcomes remain reserved.
 _CYCLE_KEY = "_autonomy_cycles_v1"
+_CYCLE_RECEIPTS_KEY = "_autonomy_comment_receipts_v1"
 _CYCLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 _CYCLE_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _CYCLE_INSTRUCTIONS = {
@@ -428,8 +431,19 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
     return state, {"status": "RECORDED"}
 
 
-def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None):
-    """Use the existing local state file and runner lock; never launch a job."""
+def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None):
+    """Persist a verified lifecycle event and optional GitHub comment receipt.
+
+    The trusted adapter must verify the source and terminal independently, e.g.
+    EC successful_completion. This function does not authenticate comments.
+    Receipt consumption and the cycle update share the existing state lock/save.
+    """
+    if receipt is not None and (
+        event != "success" or type(receipt) is not tuple or len(receipt) != 2
+        or any(type(value) is not int for value in receipt)
+        or not 0 < receipt[0] < receipt[1] <= 2**63 - 1
+    ):
+        raise ValueError("invalid cycle receipt")
     if type(instance) is not str or not _CYCLE_ID.fullmatch(instance):
         raise ValueError("invalid cycle instance")
     lock = acquire(state_dir / "state.lock")
@@ -444,7 +458,33 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
         previous = cycles.get(instance)
         if instance in cycles and previous is None:
             raise ValueError("invalid stored cycle")
+        if receipt is not None:
+            # Check durable receipt identity before applying a lifecycle event.
+            # An older replay need not match the current active/last run.
+            if (previous is None or type(run_id) is not str or not _CYCLE_RUN.fullmatch(run_id)
+                    or type(generation) is not int or generation < 0 or participation is not None):
+                raise ValueError("invalid receipt lifecycle event")
+            cycle_transition(previous, "status")
+            receipts = all_state.get(_CYCLE_RECEIPTS_KEY, {})
+            if (type(receipts) is not dict or any(
+                type(key) is not str or not re.fullmatch(r"[1-9][0-9]{0,18}", key)
+                or type(value) is not int or not int(key) < value <= 2**63 - 1
+                for key, value in receipts.items()
+            )):
+                raise ValueError("invalid stored cycle receipts")
+            source, terminal = receipt
+            prior = receipts.get(str(source))
+            if prior is not None:
+                if prior != terminal:
+                    raise ValueError("conflicting cycle receipt")
+                return {"status": "DUPLICATE_RECEIPT", "state": previous}
+            if terminal in receipts.values():
+                raise ValueError("terminal already bound to another source")
         state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation, participation=participation)
+        if receipt is not None:
+            if decision["status"] != "RECORDED":
+                raise ValueError("receipt does not match a new terminal result")
+            all_state[_CYCLE_RECEIPTS_KEY] = {**receipts, str(source): terminal}
         if state != previous:
             cycles[instance] = state
             all_state[_CYCLE_KEY] = cycles
@@ -467,6 +507,8 @@ def main(argv=None):
     p.add_argument("--event", choices=["status","mode","begin","success","failure","reassess"])
     p.add_argument("--run-id")
     p.add_argument("--generation", type=int)
+    p.add_argument("--source-comment-id", type=int)
+    p.add_argument("--terminal-comment-id", type=int)
     p.add_argument("--participation", choices=["auto","manual","stopped"])
     p.add_argument("--state-dir", type=Path, help="Existing absolute operator-owned directory containing jobs.json and runtime state")
     args=p.parse_args(argv)
@@ -486,11 +528,16 @@ def main(argv=None):
     if args.mode == "cycle":
         if args.job or not args.instance or not args.event:
             p.error("cycle requires --instance and --event; --job is not supported")
+        if (args.source_comment_id is None) != (args.terminal_comment_id is None):
+            p.error("both comment IDs are required for a receipt")
+        receipt = (None if args.source_comment_id is None else
+                   (args.source_comment_id, args.terminal_comment_id))
         result = cycle_command(state_dir, args.instance, args.event,
-                               run_id=args.run_id, generation=args.generation, participation=args.participation)
+                               run_id=args.run_id, generation=args.generation,
+                               participation=args.participation, receipt=receipt)
         print(json.dumps(result, ensure_ascii=False))
         return 2 if result["status"] == "BUSY" else 0
-    if any(x is not None for x in (args.instance, args.event, args.run_id, args.generation, args.participation)):
+    if any(x is not None for x in (args.instance, args.event, args.run_id, args.generation, args.participation, args.source_comment_id, args.terminal_comment_id)):
         p.error("cycle options apply only to cycle")
     if args.mode=="check":
         print("VALID registry:",len(jobs),"jobs")
