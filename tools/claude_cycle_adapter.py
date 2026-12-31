@@ -11,6 +11,8 @@ an already authenticated `claude -p`, and reports what the CLI itself proved:
 Success means the turn ended normally, not that its work was accepted; CI and
 review stay with the owning Issue/PR. After an unknown result, check what the
 run did and report it with `local_autorunner cycle --event success|failure`.
+Until then every later invocation exits non-zero with UNKNOWN_RESERVED, so a
+fixed job keeps showing the stall; an overlapping live run is BUSY, exit 0.
 
 A `--cloud` follow-up only acknowledges queueing, so it is never proof of a
 finished turn and is not supported here.
@@ -30,6 +32,9 @@ import time
 import uuid
 
 from tools import local_autorunner as runner
+
+
+_RUN_PREFIX = "claude-adapter-"
 
 
 def _command(state_dir, instance, event, **kwargs):
@@ -131,15 +136,38 @@ def approved_auth(claude, cwd):
 
 
 def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, auth_check=approved_auth):
-    """Run up to max_runs successive turns and return the last status."""
+    """Run up to max_runs successive turns and return the last status.
+
+    One adapter per instance holds an OS lock for as long as it runs, so a
+    second one is BUSY. A reservation this adapter made that is still active
+    while the lock is free has no reporting owner: UNKNOWN_RESERVED. It is
+    left untouched for an operator to check and report.
+    """
+    # Validates the instance name before it becomes part of a file name.
+    observed = _command(state_dir, instance, "status")
+    if observed["status"] != "OBSERVED":
+        return observed["status"]
+    lock = runner.acquire(state_dir / ("claude-" + instance + ".lock"))
+    if lock is None:
+        return "BUSY"
+    try:
+        return _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check)
+    finally:
+        runner.release(lock)
+
+
+def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
     status = "NOT_STARTED"
     for _ in range(max_runs):
         observed = _command(state_dir, instance, "status")
         if observed["status"] != "OBSERVED":
             return observed["status"]
+        active = observed["state"]["active"]
+        if active is not None and active["run_id"].startswith(_RUN_PREFIX):
+            return "UNKNOWN_RESERVED"
         if not auth_check(claude, cwd):
             return "AUTH_BLOCKED"
-        run_id = "claude-" + uuid.uuid4().hex
+        run_id = _RUN_PREFIX + uuid.uuid4().hex
         reserved = _command(state_dir, instance, "begin", run_id=run_id,
                             generation=observed["state"]["generation"])
         if reserved["status"] != "RESERVED":

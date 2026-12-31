@@ -60,7 +60,8 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertEqual(self.run_cycle(result, max_runs=2), "UNKNOWN")
                 active = self.state()["active"]
                 self.assertIsNotNone(active)
-                self.assertEqual(self.run_cycle(), "BUSY")
+                self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
+                self.assertEqual(self.state()["active"], active)
                 runner.cycle_command(self.root, "claude", "failure",
                                      run_id=active["run_id"], generation=active["generation"])
         self.assertEqual(len(self.calls), 2)
@@ -121,6 +122,28 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(paths, [override])
         with patch.object(adapter, "_settings_paths", return_value=paths):
             self.assertTrue(adapter._local_provider_override(str(self.root)))
+
+    def test_overlapping_live_run_is_busy_not_unknown(self):
+        def overlap():
+            self.assertEqual(adapter.run_cycle(
+                self.root, "claude", "/bin/claude", str(self.root),
+                auth_check=lambda *_: True, launch=lambda *a: self.fail("launched")), "BUSY")
+            return OK
+
+        self.assertEqual(self.run_cycle(overlap), "SUCCESS")
+        self.assertEqual(self.state()["linear_completed"], 1)
+
+    def test_killed_adapter_is_visible_and_other_launchers_stay_busy(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_cycle(KeyboardInterrupt())
+        self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
+        active = self.state()["active"]
+        runner.cycle_command(self.root, "claude", "failure",
+                             run_id=active["run_id"], generation=active["generation"])
+        runner.cycle_command(self.root, "claude", "begin", run_id="claude-manual",
+                             generation=self.state()["generation"])
+        self.assertEqual(self.run_cycle(), "BUSY")
+        self.assertEqual(len(self.calls), 1)
 
     def test_classify_never_guesses(self):
         for code, stdout in ((0, "text"), (0, "[]"), (0, '{"type":"assistant"}'), (1, OK[1])):
