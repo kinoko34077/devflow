@@ -43,7 +43,8 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.state()["linear_completed"], 1)
         self.assertIsNone(self.state()["active"])
         self.assertEqual(self.calls[0], ["/bin/claude", "-p",
-                         runner._CYCLE_INSTRUCTIONS["LINEAR"], "--output-format", "json"])
+                         runner._CYCLE_INSTRUCTIONS["LINEAR"] + adapter._IDLE_INSTRUCTION,
+                         "--output-format", "json"])
 
     def test_continuous_cli_is_explicit(self):
         args = ["--state-dir", str(self.root), "--instance", "claude",
@@ -96,6 +97,13 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                                  "result": "CYCLE_HOLD"}), "")
         self.assertEqual(self.run_cycle(failed, max_runs=None), "FAILURE")
 
+    def test_bounded_hold_does_not_count_as_linear_progress(self):
+        hold = (0, json.dumps({"type": "result", "subtype": "success",
+                               "is_error": False, "result": "CYCLE_HOLD"}), "")
+        self.assertEqual(self.run_cycle(hold, max_runs=3), "IDLE")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.state()["linear_completed"], 0)
+        self.assertIsNone(self.state()["active"])
 
     def test_continuous_stops_on_unknown_or_failure(self):
         for result, expected in ((ERROR, "FAILURE"), ((0, OK[1], "Background tasks still running"), "UNKNOWN")):
@@ -109,7 +117,8 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
 
     def test_successive_runs_reach_reassessment(self):
         self.assertEqual(self.run_cycle(*[OK] * 9, max_runs=9), "SUCCESS")
-        self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"], [call[2] for call in self.calls])
+        self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"] + adapter._IDLE_INSTRUCTION,
+                      [call[2] for call in self.calls])
 
     def test_error_result_and_launch_failure_are_failures_and_stop(self):
         for result in (ERROR, FileNotFoundError("claude")):
