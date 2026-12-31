@@ -73,9 +73,44 @@ _PROVIDER_ENV = (
 )
 
 
+def _settings_paths(cwd):
+    """Local settings that can supply provider environment overrides."""
+    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    if not home.is_absolute():
+        raise ValueError("relative Claude config directory")
+    if sys.platform == "darwin":
+        managed = Path("/Library/Application Support/ClaudeCode/managed-settings.json")
+    elif os.name == "nt":
+        managed = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ClaudeCode/managed-settings.json"
+    else:
+        managed = Path("/etc/claude-code/managed-settings.json")
+    paths = [home / "settings.json", managed]
+    directory = Path(cwd).resolve()
+    for parent in (directory, *directory.parents):
+        paths.extend((parent / ".claude/settings.json", parent / ".claude/settings.local.json"))
+    return paths
+
+
+def _local_provider_override(cwd):
+    try:
+        for path in _settings_paths(cwd):
+            try:
+                settings = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            if type(settings) is not dict or settings.get("apiKeyHelper"):
+                return True
+            env = settings.get("env", {})
+            if type(env) is not dict or any(key in env for key in _PROVIDER_ENV):
+                return True
+    except (OSError, ValueError, RuntimeError):
+        return True
+    return False
+
+
 def approved_auth(claude, cwd):
     """Check the existing subscription login without printing credentials."""
-    if any(os.environ.get(key) for key in _PROVIDER_ENV):
+    if any(os.environ.get(key) for key in _PROVIDER_ENV) or _local_provider_override(cwd):
         return False
     try:
         result = subprocess.run([claude, "auth", "status"], cwd=cwd,
