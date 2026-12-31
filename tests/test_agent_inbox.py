@@ -838,6 +838,52 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(len(section["entries"]), 1)
         self.assertFalse(result["can_authorize_execution"])
 
+    def test_workspace_definitive_rate_limit_reuses_failed_read_only_within_call(self):
+        root = message(issue=21)
+        peer = message(issue=23)
+        self.index_mock.return_value = demo_index((21, 11, root))
+        for reason in ("GITHUB_HTTP_403_RATE_LIMIT", "GITHUB_HTTP_429"):
+            with self.subTest(reason=reason):
+                reader = fixture_reader(
+                    [task(21), task(23)],
+                    comments={(REPO, 21): [issue_comment(11, root)],
+                              (REPO, 23): [issue_comment(12, peer)]},
+                )
+                original = reader.list_issue_comments
+                attempts = []
+
+                def limited_once(repository, number, *, max_comments=None):
+                    attempts.append((repository, number, max_comments))
+                    if number == 21 and sum(n == 21 for _, n, _ in attempts) == 1:
+                        raise devflow_mcp_core.DevflowMCPError(
+                            "confirmed rate limit", reason_code=reason)
+                    return original(repository, number, max_comments=max_comments)
+
+                reader.list_issue_comments = limited_once
+                service = devflow_mcp_core.DevflowService(reader)
+                first = service.get_agent_workspace(
+                    "demo", recipient="claude-code", include_recent_kaep=True)
+                self.assertEqual(sum(n == 21 for _, n, _ in attempts), 1)
+                self.assertEqual(sum(n == 23 for _, n, _ in attempts), 1)
+                section = first["sections"]["messages"]
+                self.assertEqual(section["recent_discovery"]["status"], "PARTIAL_UNKNOWN")
+                self.assertEqual(section["task_cohort_status"], "PARTIAL")
+                self.assertEqual([row["source_message_id"] for row in section["entries"]],
+                                 [peer["message_id"]])
+                self.assertTrue(first["has_unknown_work"])
+                self.assertFalse(first["can_authorize_execution"])
+
+                # A subsequent independent call observes the recovered source.
+                second = service.get_agent_workspace(
+                    "demo", recipient="claude-code", include_recent_kaep=True)
+                self.assertEqual(sum(n == 21 for _, n, _ in attempts), 2)
+                self.assertEqual(sum(n == 23 for _, n, _ in attempts), 2)
+                self.assertEqual(second["sections"]["messages"]["task_cohort_status"],
+                                 "BOUNDED_OBSERVED")
+                self.assertEqual({row["source_message_id"] for row in
+                                  second["sections"]["messages"]["entries"]},
+                                 {root["message_id"], peer["message_id"]})
+
     def test_workspace_shared_truncated_mailbox_is_unknown_in_both_views(self):
         root = message(issue=21)
         self.index_mock.return_value = demo_index((21, 11, root))
