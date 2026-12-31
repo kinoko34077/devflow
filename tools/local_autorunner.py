@@ -86,7 +86,7 @@ def jobs_from(path):
             ):
                 raise ValueError("invalid daily time")
         elif s["type"] == "interval":
-            if type(s["minutes"]) is not int or not 5 <= s["minutes"] <= 1440:
+            if type(s["minutes"]) is not int or not 3 <= s["minutes"] <= 1440:
                 raise ValueError("invalid interval")
         elif s["type"] == "once":
             if set(s) != {"type"}:
