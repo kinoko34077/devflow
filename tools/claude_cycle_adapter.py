@@ -36,6 +36,13 @@ from tools import local_autorunner as runner
 
 
 _RUN_PREFIX = "claude-adapter-"
+_IDLE_RESULT = "CYCLE_HOLD"
+_IDLE_INSTRUCTION = (
+    "\nIf no eligible work can be selected or discovery is incomplete, record the "
+    "reason in the owning record when possible, then return exactly CYCLE_HOLD "
+    "as the final response. Do not use that response after completing work."
+)
+
 
 
 def _command(state_dir, instance, event, **kwargs):
@@ -174,9 +181,17 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
         if reserved["status"] != "RESERVED":
             return reserved["status"]
         generation = reserved["state"]["active"]["generation"]
-        argv = [claude, "-p", reserved["instruction"], "--output-format", "json"]
+        instruction = reserved["instruction"]
+        if max_runs is None:
+            instruction += _IDLE_INSTRUCTION
+        argv = [claude, "-p", instruction, "--output-format", "json"]
+        idle = False
         try:
-            outcome = classify(*launch(argv, cwd))
+            result = launch(argv, cwd)
+            outcome = classify(*result)
+            if max_runs is None and outcome == "success":
+                response = json.loads(result[1]).get("result")
+                idle = isinstance(response, str) and response.strip() == _IDLE_RESULT
         except OSError:
             # The process never started, so the failure is known.
             outcome = "failure"
@@ -185,6 +200,9 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
         recorded = _command(state_dir, instance, outcome, run_id=run_id, generation=generation)
         if recorded["status"] != "RECORDED":
             return "UNKNOWN"
+        # Record the normal CLI terminal under the existing cycle contract.
+        if idle:
+            return "IDLE"
         status = outcome.upper()
         if outcome == "failure":
             break
@@ -212,7 +230,7 @@ def main(argv=None):
     status = run_cycle(state_dir, args.instance, args.claude, str(args.cwd),
                        max_runs=None if args.continuous else args.max_runs)
     print(json.dumps({"status": status}))
-    return 0 if status in ("SUCCESS", "PAUSED", "BUSY") else 1
+    return 0 if status in ("SUCCESS", "PAUSED", "BUSY", "IDLE") else 1
 
 
 if __name__ == "__main__":
