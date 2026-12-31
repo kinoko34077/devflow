@@ -183,8 +183,13 @@ def plan_accepted_native_pr(
 
     The owner reader, not this bridge, authenticates source/attempt/acceptance
     records. It must be a fixed trusted adapter, never a callable supplied by
-    producer data. This function performs no new admission, writer or wake.
+    producer data. Prior ABSENT is an advisory observation tied to the attempt.
+    The existing planner independently reads the current branch/PR state; this
+    is not an atomic absence guarantee or admission for a later writer, which
+    must perform its existing effect-time checks. This function performs no
+    new admission, writer or wake.
     """
+    _sha(base, "native source base SHA")
     if type(attempt_id) is not str or not re.fullmatch(
         r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", attempt_id
     ):

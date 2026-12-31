@@ -124,6 +124,17 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(got["writes_performed"])
         self.assertEqual(self.api.mutation_count, 0)
 
+    def test_invalid_native_base_rejected_before_owner_or_api_reads(self):
+        def unexpected_read(locator):
+            self.fail("invalid base must not reach the trusted reader")
+        for base in (None, "main", "a"*39, "A"*40, "z"*40):
+            with self.subTest(base=base), self.assertRaises(WritebackRejected):
+                plan_accepted_native_pr(
+                    object(), self.recipe, base,
+                    "11111111-2222-4333-8444-555555555555",
+                    read_accepted_result=unexpected_read,
+                )
+
     def test_native_unverified_or_wrong_binding_has_no_plan(self):
         for result in (None, True, {"status": "done", "accepted": True},
                        self.native_result(terminal_status="blocked"),
