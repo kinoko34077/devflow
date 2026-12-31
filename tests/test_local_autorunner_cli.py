@@ -38,6 +38,26 @@ class CommonCliTests(unittest.TestCase):
             self.assertEqual(json.loads((root/"state.json").read_text())["sample"]["status"], "SUCCESS")
             self.assertEqual(len((root/"activity.jsonl").read_text().splitlines()), 1)
 
+    def test_three_minute_interval_real_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            self.registry(root)
+            cfg = json.loads((root/"jobs.json").read_text())
+            cfg["jobs"][0]["schedule"] = {"type": "interval", "minutes": 3}
+            (root/"jobs.json").write_text(json.dumps(cfg))
+            previous = runner.slot_for(cfg["jobs"][0]["schedule"],
+                                      dt.datetime.now().astimezone() - dt.timedelta(minutes=6))
+            runner.save(root/"state.json", {"sample": {"slot": previous, "status": "SUCCESS"}})
+            for _ in range(2):
+                result = self.invoke("tick", "--state-dir", str(root))
+                self.assertEqual(result.returncode, 0, result.stderr)
+            state = json.loads((root/"state.json").read_text())["sample"]
+            self.assertNotEqual(state["slot"], previous)
+            self.assertEqual(state["status"], "SUCCESS")
+            entries = [json.loads(line) for line in (root/"activity.jsonl").read_text().splitlines()]
+            self.assertEqual(len({entry["slot"] for entry in entries}), len(entries))
+            self.assertEqual((root/"effect").read_text(), "x" * len(entries))
+
     def test_once_real_cli_and_existing_periodic_job_share_registry(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
