@@ -73,6 +73,14 @@ _PROVIDER_ENV = (
 )
 
 
+def _managed_dropins(managed):
+    directory = managed.parent / "managed-settings.d"
+    try:
+        return [path for path in directory.iterdir() if path.suffix == ".json"]
+    except FileNotFoundError:
+        return []
+
+
 def _settings_paths(cwd):
     """Local settings that can supply provider environment overrides."""
     home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
@@ -84,7 +92,7 @@ def _settings_paths(cwd):
         managed = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ClaudeCode/managed-settings.json"
     else:
         managed = Path("/etc/claude-code/managed-settings.json")
-    paths = [home / "settings.json", managed]
+    paths = [home / "settings.json", managed, *_managed_dropins(managed)]
     directory = Path(cwd).resolve()
     for parent in (directory, *directory.parents):
         paths.extend((parent / ".claude/settings.json", parent / ".claude/settings.local.json"))
