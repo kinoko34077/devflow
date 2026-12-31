@@ -171,8 +171,12 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
         if observed["status"] != "OBSERVED":
             return observed["status"]
         active = observed["state"]["active"]
-        if active is not None and active["run_id"].startswith(_RUN_PREFIX):
-            return "UNKNOWN_RESERVED"
+        if active is not None:
+            if active["run_id"].startswith(_RUN_PREFIX):
+                return "UNKNOWN_RESERVED"
+            return "BUSY"
+        if observed["state"]["mode"] != "auto":
+            return "PAUSED"
         if not auth_check(claude, cwd):
             return "AUTH_BLOCKED"
         run_id = _RUN_PREFIX + uuid.uuid4().hex
