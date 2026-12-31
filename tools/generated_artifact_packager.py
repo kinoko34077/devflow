@@ -75,6 +75,109 @@ def package_generated_bytes(paths: list[str], raw_limits: Mapping,
     return files, payload
 
 
+# Existing native CLI structured-output boundary. The returned object is
+# untrusted source data, never execution provenance or acceptance.
+SOURCE_REPLACEMENT_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "before_sha256": {"type": "string"},
+                    "before": {"type": "string"},
+                    "after": {"type": "string"},
+                },
+                "required": ["path", "before_sha256", "before", "after"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["summary", "edits"],
+    "additionalProperties": False,
+}
+
+
+def materialize_source_replacements(paths: list[str], raw_limits: Mapping,
+                                    base_bytes: Mapping[str, bytes],
+                                    output: object) -> dict[str, bytes]:
+    """Convert exact structured edits into candidate bytes, never apply them.
+
+    The caller owns authenticated source HEAD, original bytes, exact writable
+    paths and policy limits. Every edit refers to a unique fragment of that
+    *original* UTF-8 file, with its full original SHA256. Include sufficient
+    unchanged surroundings for insertion/replacement; no empty before, fuzzy
+    matching, normalization, or sequential dependency between edits. Partial,
+    ambiguous, overlapping and no-op changes reject the entire response.
+
+    The result is only changed full-file bytes for the existing artifact
+    packager or isolated source/oracle path. It does not write files, establish
+    provenance, accept quality, or authorize a branch/PR.
+    """
+    limits = _validate_payload_policy(paths, raw_limits)
+    if not isinstance(base_bytes, Mapping) or set(base_bytes) != set(paths):
+        raise ArtifactRejected("source bytes differ from the exact writable paths")
+    if (type(output) is not dict or set(output) != {"summary", "edits"}
+            or type(output["summary"]) is not str
+            or type(output["edits"]) is not list or not output["edits"]):
+        raise ArtifactRejected("invalid or empty structured source response")
+
+    spans: dict[str, list[tuple[int, int, bytes]]] = {}
+    original_hashes: dict[str, str] = {}
+    for edit in output["edits"]:
+        if (type(edit) is not dict
+                or set(edit) != {"path", "before_sha256", "before", "after"}
+                or not all(type(value) is str for value in edit.values())
+                or edit["path"] not in base_bytes):
+            raise ArtifactRejected("invalid or out-of-scope source edit")
+        path = edit["path"]
+        raw = base_bytes[path]
+        try:
+            if path not in original_hashes:
+                if type(raw) is not bytes or b"\x00" in raw:
+                    raise ArtifactRejected("source is not UTF-8 text")
+                raw.decode("utf-8")
+                original_hashes[path] = hashlib.sha256(raw).hexdigest()
+            before = edit["before"].encode("utf-8")
+            after = edit["after"].encode("utf-8")
+        except UnicodeError as exc:
+            raise ArtifactRejected("source edit is not UTF-8 text") from exc
+        if edit["before_sha256"] != original_hashes[path]:
+            raise ArtifactRejected("source edit base digest mismatch")
+        if not before or before == after or b"\x00" in after:
+            raise ArtifactRejected("empty, unchanged or invalid source edit")
+        start = raw.find(before)
+        if start < 0 or raw.find(before, start + 1) != -1:
+            raise ArtifactRejected("source fragment absent or ambiguous")
+        spans.setdefault(path, []).append((start, start + len(before), after))
+
+    changed: dict[str, bytes] = {}
+    total = 0
+    for path in sorted(spans):
+        raw = base_bytes[path]
+        cursor = 0
+        parts = []
+        size = len(raw)
+        for start, end, replacement in sorted(spans[path], key=lambda item: item[:2]):
+            if start < cursor:
+                raise ArtifactRejected("overlapping source edits")
+            size += len(replacement) - (end - start)
+            parts.extend((raw[cursor:start], replacement))
+            cursor = end
+        total += size
+        if size > limits["max_file_bytes"] or total > limits["max_total_bytes"]:
+            raise ArtifactRejected("materialized source bytes exceed output limit")
+        parts.append(raw[cursor:])
+        candidate = b"".join(parts)
+        if candidate == raw:
+            raise ArtifactRejected("materialized source file is unchanged")
+        changed[path] = candidate
+    return changed
+
+
 def canonical_manifest_json(manifest: Mapping) -> bytes:
     return (json.dumps(manifest, sort_keys=True, ensure_ascii=False,
                        separators=(",", ":")) + "\n").encode("utf-8")
