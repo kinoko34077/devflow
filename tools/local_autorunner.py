@@ -314,12 +314,18 @@ _CYCLE_KEY = "_autonomy_cycles_v1"
 _CYCLE_RECEIPTS_KEY = "_autonomy_comment_receipts_v1"
 _CYCLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 _CYCLE_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_CYCLE_DISCOVERY = (
+    "If no work is selected or the current work is complete, use live AGENTS.md, "
+    "#1045, #1416 and the owning records to select the next genuine eligible task. "
+    "Check active sessions and existing PRs to avoid overlap. Distinguish incomplete "
+    "discovery from no eligible work; record the reason if blocked."
+)
 _CYCLE_INSTRUCTIONS = {
-    "LINEAR": "Continue the selected genuine work under AGENTS.md and #1045; "
-              "save results to the owning Issue/PR and proceed within existing authority.",
+    "LINEAR": "Continue the selected genuine work within existing authority; "
+              "save results to the owning Issue/PR. " + _CYCLE_DISCOVERY,
     "REASSESS": "Reassess the objective, current evidence and remaining work under "
                 "AGENTS.md and #1045. Choose continue, reroute, separate, hold or end; "
-                "save the decision and proceed with the next necessary work.",
+                "save the decision to the owning record. " + _CYCLE_DISCOVERY,
 }
 
 
