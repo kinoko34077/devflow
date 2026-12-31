@@ -463,5 +463,12 @@ class SearchListTests(unittest.TestCase):
         self.assertEqual(out["errors"][0]["reason_code"], "SEARCH_LOCATOR_MISMATCH")
 
 
+class SearchOrderTests(unittest.TestCase):
+    def test_repository_search_requests_newest_first(self):
+        with patch.object(search_view, "_gh_json", return_value={}) as gh:
+            search_view.search_repository("kinoko34077/devflow")
+        self.assertTrue(gh.call_args.kwargs["query"].endswith(" sort:updated-desc"))
+
+
 if __name__ == "__main__":
     unittest.main()

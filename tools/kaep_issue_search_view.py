@@ -72,7 +72,8 @@ def search_repository(repository: str) -> dict[str, Any]:
     if not REPOSITORY.fullmatch(repository):
         fail("INVALID_REPOSITORY")
     return _gh_json("/search/issues", query=(
-        f'repo:{repository} is:issue "kaep:message:v0.2" in:comments'
+        # Newest first, so CANDIDATE_LIMIT drops the stalest sources.
+        f'repo:{repository} is:issue "kaep:message:v0.2" in:comments sort:updated-desc'
     ))
 
 
