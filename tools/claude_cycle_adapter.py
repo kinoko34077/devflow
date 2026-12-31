@@ -182,14 +182,13 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
             return reserved["status"]
         generation = reserved["state"]["active"]["generation"]
         instruction = reserved["instruction"]
-        if max_runs is None:
-            instruction += _IDLE_INSTRUCTION
+        instruction += _IDLE_INSTRUCTION
         argv = [claude, "-p", instruction, "--output-format", "json"]
         idle = False
         try:
             result = launch(argv, cwd)
             outcome = classify(*result)
-            if max_runs is None and outcome == "success":
+            if outcome == "success":
                 response = json.loads(result[1]).get("result")
                 idle = isinstance(response, str) and response.strip() == _IDLE_RESULT
         except OSError:

@@ -40,14 +40,16 @@ kill a running turn and leave its reservation unknown. Its dispatch lock also
 covers the job's lifetime. Do not configure `--continuous` in a timed fixed
 job.
 
+Every mode asks the turn to answer exactly `CYCLE_HOLD` when no eligible work
+can be selected. The adapter then records the reservation as idle and returns
+`IDLE`: it does not advance the linear count or consume a pending reassessment,
+and it starts no further turn in that invocation. The next authorized periodic
+check may discover new work. The marker is not a task acceptance receipt.
+
 For an already authorized launcher that does not impose a terminating timeout
 or hold the shared runner lock, `--continuous` starts the next turn immediately
-after success and stops on failure, unknown outcome, an explicit `CYCLE_HOLD`
-response, or manual/stopped mode
-after the current turn. No such launcher is installed by this procedure. An explicit hold returns
-`IDLE` after the reservation is recorded as idle. It does not advance the
-linear count or consume a pending reassessment. The next authorized periodic
-check may discover new work. The marker is not a task acceptance receipt.
+after success and stops on failure, unknown outcome, `IDLE`, or manual/stopped
+mode after the current turn. No such launcher is installed by this procedure.
 `--max-runs N` remains available for bounded runs. Check any interrupted
 reservation before reporting its outcome.
 
