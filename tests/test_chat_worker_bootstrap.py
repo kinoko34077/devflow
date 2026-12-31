@@ -318,6 +318,47 @@ class PortfolioV2ContractTests(unittest.TestCase):
         self.assertEqual("CLAIM_AND_WORK", result["disposition"])
         self.assertEqual("kinoko34077/kinotch-repo-monitor#30", result["task_ref"])
 
+    def test_missing_reviewer_provenance_does_not_stop_independent_implementer(self):
+        data = self._portfolio_case()
+        reviewer, implementer = data["evidence"]["frontier"]["candidates"]
+        reviewer["different_reviewer_requirement"] = {
+            "implementer_system": "Claude Code",
+            "implementer_model": "Claude Sonnet 5",
+        }
+        for candidates in ([reviewer, implementer], [implementer, reviewer]):
+            data["evidence"]["frontier"]["candidates"] = candidates
+            result = cwb.classify(data["request"], data["evidence"])
+            cwb.validate_result(result)
+            self.assertEqual("CLAIM_AND_WORK", result["disposition"])
+            self.assertEqual(implementer["task_ref"], result["task_ref"])
+            self.assertTrue(result["claim_required"])
+            self.assertIn(
+                {"task_ref": reviewer["task_ref"], "role": "reviewer",
+                 "reason": "REVIEWER_PROVENANCE_MISSING"},
+                result["omissions"],
+            )
+
+    def test_missing_reviewer_provenance_without_independent_work_needs_evidence(self):
+        data = self._portfolio_case()
+        reviewer, _ = data["evidence"]["frontier"]["candidates"]
+        reviewer["different_reviewer_requirement"] = {
+            "implementer_system": "Claude Code",
+            "implementer_model": "Claude Sonnet 5",
+        }
+        data["evidence"]["frontier"]["candidates"] = [reviewer]
+        data["evidence"]["controls"] = data["evidence"]["controls"][:1]
+        result = cwb.classify(data["request"], data["evidence"])
+        cwb.validate_result(result)
+        self.assertEqual("NEEDS_EVIDENCE", result["disposition"])
+        self.assertEqual("EVIDENCE_INVALID", result["reason_code"])
+        self.assertIsNone(result["task_ref"])
+        self.assertFalse(result["claim_required"])
+        self.assertIn(
+            {"task_ref": reviewer["task_ref"], "role": "reviewer",
+             "reason": "REVIEWER_PROVENANCE_MISSING"},
+            result["omissions"],
+        )
+
     def test_portfolio_cannot_bypass_global_control_external_blocker(self):
         data=self._portfolio_case()
         candidate=data["evidence"]["frontier"]["candidates"][0]
