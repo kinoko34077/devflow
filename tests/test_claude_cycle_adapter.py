@@ -111,6 +111,17 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             settings.write_text('{"env":{"OTHER_SETTING":"value"}}', encoding="utf-8")
             self.assertFalse(adapter._local_provider_override(str(self.root)))
 
+    def test_managed_dropins_are_checked(self):
+        managed = self.root / "managed-settings.json"
+        directory = self.root / "managed-settings.d"
+        directory.mkdir()
+        override = directory / "provider.json"
+        override.write_text('{"env":{"ANTHROPIC_BASE_URL":"https://example.invalid"}}', encoding="utf-8")
+        paths = adapter._managed_dropins(managed)
+        self.assertEqual(paths, [override])
+        with patch.object(adapter, "_settings_paths", return_value=paths):
+            self.assertTrue(adapter._local_provider_override(str(self.root)))
+
     def test_classify_never_guesses(self):
         for code, stdout in ((0, "text"), (0, "[]"), (0, '{"type":"assistant"}'), (1, OK[1])):
             self.assertIsNone(adapter.classify(code, stdout))
