@@ -42,8 +42,11 @@ job.
 
 For an already authorized launcher that does not impose a terminating timeout
 or hold the shared runner lock, `--continuous` starts the next turn immediately
-after success and stops on failure, unknown outcome, or manual/stopped mode
-after the current turn. No such launcher is installed by this procedure.
+after success and stops on failure, unknown outcome, an explicit `CYCLE_HOLD`
+response, or manual/stopped mode
+after the current turn. No such launcher is installed by this procedure. An explicit hold returns
+`IDLE` after the normal CLI terminal is recorded; the next authorized periodic
+check may discover new work. The marker is not a task acceptance receipt.
 `--max-runs N` remains available for bounded runs. Check any interrupted
 reservation before reporting its outcome.
 
