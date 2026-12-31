@@ -2666,21 +2666,16 @@ class DevflowService:
         control = self.get_repository_control(repository)
         return {
             **control,
-            "authority": (
-                "devflow owns cross-repository operational state; the owning repository owns "
-                "detailed technical truth; GitHub Project is display-only."
-            ),
+            "authority": "https://github.com/kinoko34077/devflow/blob/main/AGENTS.md#3-ownership-and-normal-lifecycle",
             "read_order": [
                 "devflow/AGENTS.md",
+                "https://github.com/kinoko34077/devflow/issues/734 (live index and applicable originals)",
                 f"devflow Repository Control Issue #{control['issue_number']}",
                 "repository-local canonical entry points from the Control Issue",
                 "active repository-local Issue / Work Order / PR when referenced",
                 "task-relevant repository specs / Current State / code / tests",
             ],
-            "reporting": (
-                "Use Issue-first reporting for durable progress/evidence/handoff. "
-                "Keep chat to result, current state, blocker, required user action and Issue references."
-            ),
+            "reporting": "https://github.com/kinoko34077/devflow/issues/49",
         }
 
     def get_issue(self, repository: str, issue_number: int) -> dict[str, Any]:

@@ -336,14 +336,38 @@ class DevflowMCPServiceTests(unittest.TestCase):
         self.assertEqual(legacy["detailed_current_state"], "Operational.")
 
     def test_bootstrap_returns_live_control_fields_and_read_order(self):
-        service = devflow_mcp_core.DevflowService(FakeReader([self.control]))
-        result = service.bootstrap_repository("kinoko34077/devflow")
+        from tools import devflow_read_cli
+
+        repo = "kinoko34077/devflow"
+        reader = FakeReader([self.control])
+        service = devflow_mcp_core.DevflowService(reader)
+        result = service.bootstrap_repository(repo)
         self.assertEqual(result["work_status"], "AUDITED")
         self.assertEqual(result["repository_state"], "ACTIVE")
         self.assertEqual(result["audit_sha"], "abc123")
         self.assertEqual(result["canonical_entry_points"], "- Agent start: `AGENTS.md`")
-        self.assertEqual(result["read_order"][0], "devflow/AGENTS.md")
-        self.assertIn("owning repository", result["authority"])
+        self.assertEqual(result["read_order"][:3], [
+            "devflow/AGENTS.md",
+            "https://github.com/kinoko34077/devflow/issues/734 (live index and applicable originals)",
+            "devflow Repository Control Issue #16",
+        ])
+        self.assertEqual(result["authority"],
+                         "https://github.com/kinoko34077/devflow/blob/main/AGENTS.md#3-ownership-and-normal-lifecycle")
+        self.assertEqual(result["reporting"], "https://github.com/kinoko34077/devflow/issues/49")
+        control = devflow_mcp_core.DevflowService(FakeReader([self.control])).get_repository_control(repo)
+        self.assertEqual({key: value for key, value in result.items()
+                          if key not in {"authority", "read_order", "reporting"}}, control)
+        self.assertEqual(reader.calls, [(repo, "open")])
+
+        # The actual CLI forwards this same live result, without re-reading
+        # the common sources just to transmit their references.
+        cli_reader = FakeReader([self.control])
+        cli_service = devflow_mcp_core.DevflowService(cli_reader)
+        with patch("tools.devflow_read_cli.default_service", return_value=cli_service):
+            with patch("builtins.print") as out:
+                self.assertEqual(devflow_read_cli.main(["bootstrap", "--repository", repo]), 0)
+        self.assertEqual(json.loads(out.call_args.args[0]), result)
+        self.assertEqual(cli_reader.calls, [(repo, "open")])
 
     def test_list_managed_repositories_ignores_non_control_issues(self):
         service = devflow_mcp_core.DevflowService(

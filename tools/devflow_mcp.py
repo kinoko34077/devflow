@@ -31,12 +31,7 @@ SERVER_VERSION = "1.0.0"
 SERVER_INSTRUCTIONS = """
 This server provides read-only access to KiNoTch live development control state.
 Use bootstrap_repository first when resuming, auditing, planning, implementing, reviewing,
-or asking for the current state of a managed repository.
-Treat devflow as the cross-repository operational authority and the owning repository as the
-detailed technical authority. GitHub Project is display-only.
-Do not infer current Work Status, Audit SHA, Active Work, blockers or Sync Health from chat
-history or static guideline files when this server is available.
-For durable progress/evidence/handoff, follow Issue-first reporting in the returned control state.
+or asking for the current state of a managed repository. Follow its returned canonical references.
 This server exposes no GitHub mutation tools.
 """.strip()
 

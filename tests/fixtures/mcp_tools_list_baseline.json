@@ -19,7 +19,7 @@
       "name": "KiNoTch Devflow",
       "version": "1.0.0"
     },
-    "instructions": "This server provides read-only access to KiNoTch live development control state.\nUse bootstrap_repository first when resuming, auditing, planning, implementing, reviewing,\nor asking for the current state of a managed repository.\nTreat devflow as the cross-repository operational authority and the owning repository as the\ndetailed technical authority. GitHub Project is display-only.\nDo not infer current Work Status, Audit SHA, Active Work, blockers or Sync Health from chat\nhistory or static guideline files when this server is available.\nFor durable progress/evidence/handoff, follow Issue-first reporting in the returned control state.\nThis server exposes no GitHub mutation tools."
+    "instructions": "This server provides read-only access to KiNoTch live development control state.\nUse bootstrap_repository first when resuming, auditing, planning, implementing, reviewing,\nor asking for the current state of a managed repository. Follow its returned canonical references.\nThis server exposes no GitHub mutation tools."
   },
   "tools": [
     {
