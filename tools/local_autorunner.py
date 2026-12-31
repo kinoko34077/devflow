@@ -458,8 +458,13 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
         previous = cycles.get(instance)
         if instance in cycles and previous is None:
             raise ValueError("invalid stored cycle")
-        state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation, participation=participation)
         if receipt is not None:
+            # Check durable receipt identity before applying a lifecycle event.
+            # An older replay need not match the current active/last run.
+            if (previous is None or type(run_id) is not str or not _CYCLE_RUN.fullmatch(run_id)
+                    or type(generation) is not int or generation < 0 or participation is not None):
+                raise ValueError("invalid receipt lifecycle event")
+            cycle_transition(previous, "status")
             receipts = all_state.get(_CYCLE_RECEIPTS_KEY, {})
             if (type(receipts) is not dict or any(
                 type(key) is not str or not re.fullmatch(r"[1-9][0-9]{0,18}", key)
@@ -475,6 +480,8 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
                 return {"status": "DUPLICATE_RECEIPT", "state": previous}
             if terminal in receipts.values():
                 raise ValueError("terminal already bound to another source")
+        state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation, participation=participation)
+        if receipt is not None:
             if decision["status"] != "RECORDED":
                 raise ValueError("receipt does not match a new terminal result")
             all_state[_CYCLE_RECEIPTS_KEY] = {**receipts, str(source): terminal}
