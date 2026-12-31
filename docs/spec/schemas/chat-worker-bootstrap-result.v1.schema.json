@@ -196,6 +196,7 @@
               "CAPABILITY_MISMATCH",
               "ENVIRONMENT_MISMATCH",
               "REVIEWER_INDEPENDENCE_CONFLICT",
+              "REVIEWER_PROVENANCE_MISSING",
               "PUBLISHED_BY_THIS_ATTEMPT",
               "HUMAN_GATE",
               "EXTERNAL_BLOCKER",

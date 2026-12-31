@@ -74,6 +74,7 @@ OMISSION_REASONS = (
     "CAPABILITY_MISMATCH",
     "ENVIRONMENT_MISMATCH",
     "REVIEWER_INDEPENDENCE_CONFLICT",
+    "REVIEWER_PROVENANCE_MISSING",
     "PUBLISHED_BY_THIS_ATTEMPT",
     "HUMAN_GATE",
     "EXTERNAL_BLOCKER",
@@ -694,20 +695,18 @@ def _classify(request: dict[str, Any], evidence: object) -> dict[str, Any]:
                 and (accepted_work_classes is None or item["work_class"] in accepted_work_classes)
             ):
                 provenance = request["review_provenance"]
-                _require(
-                    provenance is not None,
-                    "EVIDENCE_INVALID",
-                    "explicit different-reviewer demand requires worker Review Provenance signature",
-                )
-                requirement = item["different_reviewer_requirement"]
-                if not _qualifies_as_different_reviewer(
-                    _signature(provenance["system"], provenance["model"]),
-                    _signature(
-                        requirement["implementer_system"],
-                        requirement["implementer_model"],
-                    ),
-                ):
-                    reason = "REVIEWER_INDEPENDENCE_CONFLICT"
+                if provenance is None:
+                    reason = "REVIEWER_PROVENANCE_MISSING"
+                else:
+                    requirement = item["different_reviewer_requirement"]
+                    if not _qualifies_as_different_reviewer(
+                        _signature(provenance["system"], provenance["model"]),
+                        _signature(
+                            requirement["implementer_system"],
+                            requirement["implementer_model"],
+                        ),
+                    ):
+                        reason = "REVIEWER_INDEPENDENCE_CONFLICT"
             if reason is None and not set(item["required_capabilities"]) <= capabilities:
                 reason = "CAPABILITY_MISMATCH"
             elif reason is None and not set(item["required_environment"]) <= environment:
@@ -746,6 +745,15 @@ def _classify(request: dict[str, Any], evidence: object) -> dict[str, Any]:
                 request,
                 "WAIT_EXTERNAL",
                 "EXTERNAL_BLOCKER",
+                source_refs=cycle_refs,
+                omissions=omissions,
+            )
+        if "REVIEWER_PROVENANCE_MISSING" in omitted:
+            return _result(
+                request,
+                "NEEDS_EVIDENCE",
+                "EVIDENCE_INVALID",
+                detail="explicit different-reviewer demand requires worker Review Provenance signature",
                 source_refs=cycle_refs,
                 omissions=omissions,
             )

@@ -211,7 +211,7 @@ Filters are applied in this order. The first failing filter becomes the candidat
 6. `DEPENDENCY_NOT_READY`.
 7. `LIVE_CLAIM_CONFLICT`: claimability is not `CLAIMABLE` (`BLOCKED_LIVE` / `EXPIRED_UNSWEPT`).
 8. `PUBLISHED_BY_THIS_ATTEMPT`: decision 3C; this attempt published or relaxed the candidate.
-9. `REVIEWER_INDEPENDENCE_CONFLICT`: reviewer role only; covers both live claim/session independence and an explicit durable Review Provenance signature requirement.
+9. `REVIEWER_INDEPENDENCE_CONFLICT`: reviewer role only; covers live claim/session independence and a proven same signature for an explicit durable Review Provenance requirement. `REVIEWER_PROVENANCE_MISSING` records a missing worker signature for that candidate.
 10. `CAPABILITY_MISMATCH`: `required_capabilities ⊄ capabilities`.
 11. `ENVIRONMENT_MISMATCH`: `required_environment ⊄ environment`.
 12. `WORK_CLASS_MISMATCH`: the request contains `accepted_work_classes` and the candidate's effective class is outside that set.
@@ -262,7 +262,7 @@ A worker that may consume such a candidate must provide direct request evidence:
 }
 ```
 
-`review_provenance` is the signature the worker would place in `Reviewer-System` / `Reviewer-Model`; it is not derived from `worker_system`, provider reputation or model capability. Missing or malformed required signature evidence fails closed as `NEEDS_EVIDENCE / EVIDENCE_INVALID`. A proven same signature is valid evidence but makes that candidate ineligible with `REVIEWER_INDEPENDENCE_CONFLICT`.
+`review_provenance` is the signature the worker would place in `Reviewer-System` / `Reviewer-Model`; it is not derived from `worker_system`, provider reputation or model capability. A missing required signature omits that candidate with `REVIEWER_PROVENANCE_MISSING`; if no independent eligible candidate remains, the result is `NEEDS_EVIDENCE / EVIDENCE_INVALID`, subject to existing Human gate and external blocker precedence. Other eligible candidates may still be selected. Malformed supplied signature evidence fails closed as `NEEDS_EVIDENCE / EVIDENCE_INVALID`. A proven same signature is valid evidence but makes that candidate ineligible with `REVIEWER_INDEPENDENCE_CONFLICT`.
 
 Comparison intentionally matches the merge-time Review Provenance rule in `tools/review_readiness.py`: normalize whitespace/case; an unknown reviewer system never proves difference; different known systems prove difference; when systems match, unknown model on either side does not prove difference; otherwise models must differ.
 
@@ -361,4 +361,4 @@ Phase B must define, for each of `codex`, `claude` and `chatgpt`, how a session 
 - when the session explicitly reports a Review Provenance signature, preserve that direct `system + model` value without deriving it from provider identity;
 - a confirmation that no secret, token, cookie or session material enters any field.
 
-Phase B does not require `accepted_work_classes` or `review_provenance`. Omitted work classes mean unconstrained legacy behavior. Omitted review provenance preserves ordinary review behavior but makes an otherwise-eligible explicit different-reviewer demand fail closed for missing required signature evidence.
+Phase B does not require `accepted_work_classes` or `review_provenance`. Omitted work classes mean unconstrained legacy behavior. Omitted review provenance preserves ordinary review behavior and omits an explicit different-reviewer candidate with `REVIEWER_PROVENANCE_MISSING`; only when no independent eligible candidate remains does that missing evidence block classification, with existing Human gate and external blocker precedence.
