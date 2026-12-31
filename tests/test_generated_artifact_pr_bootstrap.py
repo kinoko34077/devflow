@@ -10,7 +10,7 @@ from tools.generated_artifact_packager import package_generated_bytes
 from tools.generated_artifact_pr_bootstrap import (
     AcceptedNativeResult, BootstrapRecipe, NativeEvidenceBinding, NativeOwnerObservation,
     read_accepted_native_result, plan_accepted_native_pr, plan_new_pr,
-    _execute_admitted_new_pr,
+    _execute_admitted_new_pr, materialize_retained_text_candidate,
 )
 from tools.generated_artifact_writer import WritebackRejected
 from tools.generated_artifact_contract import ArtifactRejected
@@ -81,6 +81,53 @@ class BootstrapFake(FakeGitHub):
 
     def patch(self, path, payload):
         raise AssertionError("bootstrap may not update any ref")
+
+
+class RetainedTextCandidateTests(unittest.TestCase):
+    def setUp(self):
+        self.paths = ["a.py", "b.py"]
+        self.limits = {"max_files": 2, "max_file_bytes": 1000,
+                       "max_total_bytes": 2000, "max_archive_bytes": 4000,
+                       "max_expansion_ratio": 10}
+        self.base = {"a.py": b"x = 1\r\ny = 1\r\n", "b.py": b"keep = True\n"}
+
+    def edit(self, **changes):
+        return {"path": "a.py",
+                "before_sha256": hashlib.sha256(self.base["a.py"]).hexdigest(),
+                "before": "x = 1", "after": "x = 2", **changes}
+
+    def retained(self, *edits):
+        return json.dumps({"summary": "s", "edits": list(edits)}).encode("utf-8")
+
+    def run_adapter(self, raw, **changes):
+        digests = {"prompt_sha256": "a"*64,
+                   "result_sha256": hashlib.sha256(raw).hexdigest(), **changes}
+        return materialize_retained_text_candidate(
+            self.paths, self.limits, self.base, raw, **digests)
+
+    def test_returns_all_candidates_and_preserves_originals(self):
+        original = dict(self.base)
+        got = self.run_adapter(self.retained(self.edit()))
+        self.assertEqual(got["candidate_bytes"], {
+            "a.py": b"x = 2\r\ny = 1\r\n", "b.py": b"keep = True\n"})
+        self.assertEqual(got["changed_paths"], ("a.py",))
+        self.assertEqual(self.base, original)
+
+    def test_rejects_digest_and_non_strict_json(self):
+        good = self.retained(self.edit())
+        for changes in ({"result_sha256": "0"*64}, {"prompt_sha256": "bad"}):
+            with self.subTest(changes=changes), self.assertRaises(WritebackRejected):
+                self.run_adapter(good, **changes)
+        for raw in (b"not json", b"[]", good.decode("utf-8").encode("utf-16"),
+                    b'{"summary":"s","summary":"t","edits":[]}'):
+            with self.subTest(raw=raw), self.assertRaises(WritebackRejected):
+                self.run_adapter(raw)
+
+    def test_rejects_unknown_ambiguous_and_unchanged_edits(self):
+        for edits in ((self.edit(path="c.py"),), (self.edit(before=" = 1"),),
+                      (self.edit(after="x = 1"),), ()):
+            with self.subTest(edits=edits), self.assertRaises(ArtifactRejected):
+                self.run_adapter(self.retained(*edits))
 
 
 class BootstrapTests(unittest.TestCase):
