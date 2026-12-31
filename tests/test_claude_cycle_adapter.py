@@ -46,6 +46,14 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                          runner._CYCLE_INSTRUCTIONS["LINEAR"] + adapter._IDLE_INSTRUCTION,
                          "--output-format", "json"])
 
+    def test_launch_arguments_have_no_newline(self):
+        # cmd.exe ends a .cmd launcher's command line at a newline.
+        for kind, instruction in runner._CYCLE_INSTRUCTIONS.items():
+            with self.subTest(kind=kind):
+                argument = instruction + adapter._IDLE_INSTRUCTION
+                self.assertNotIn("\n", argument)
+                self.assertNotIn("\r", argument)
+
     def test_continuous_cli_is_explicit(self):
         args = ["--state-dir", str(self.root), "--instance", "claude",
                 "--claude", "/bin/claude", "--cwd", str(self.root)]
