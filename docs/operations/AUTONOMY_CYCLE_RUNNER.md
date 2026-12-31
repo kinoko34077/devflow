@@ -84,5 +84,6 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
   --event success --run-id <active.run_id> --generation <active.generation>
 ```
 
-Use `--event failure` for a failed turn. Never report an outcome you have not
-verified, and do not edit `state.json` to release a reservation.
+Use `--event failure` for a failed turn. Use `--event idle` only for a verified
+explicit hold; it does not advance the linear count. Never report an outcome
+you have not verified, and do not edit `state.json` to release a reservation.
