@@ -9,6 +9,14 @@ ID is reserved once, with no automatic retry, including after an interrupted
 start. An operator must resolve uncertainty before admitting a new request. This is not
 a sandbox, an execution authorization mechanism, or a durable task queue.
 The historical standalone runner.py filename retains its original local default.
+
+The local `cycle` entry records lifecycle events for an existing authorized
+launcher using the same state file. Register with --event mode --participation
+auto, reserve with --event begin --run-id UNIQUE, and report only a verified
+terminal result with --event success|failure --run-id UNIQUE. Launch only on
+RESERVED, using its instruction. Unknown results remain reserved for recovery.
+Use --event reassess for an early review. Mode changes do not interrupt work.
+This entry neither launches processes nor grants execution authority.
 """
 import argparse
 import datetime as dt
@@ -177,6 +185,35 @@ def acquire(path):
         return None
     return f
 
+def release(lock):
+    lock.seek(0)
+    if os.name == "nt":
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    lock.close()
+
+
+def save_job_state(state_dir, ident, entry):
+    """Merge a job update with cycle state under a short-lived state lock."""
+    deadline = time.monotonic() + 5
+    lock = acquire(state_dir / "state.lock")
+    while lock is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+        lock = acquire(state_dir / "state.lock")
+    if lock is None:
+        raise OSError("runner state busy")
+    try:
+        path = state_dir / "state.json"
+        current = load(path, {})
+        if type(current) is not dict:
+            raise ValueError("invalid runner state")
+        current[ident] = entry
+        save(path, current)
+    finally:
+        release(lock)
+
+
 def execute(j):
     if os.name != "nt":
         p = subprocess.Popen(j["argv"], cwd=j["cwd"], shell=False,
@@ -249,31 +286,167 @@ def dispatch(jobs, state_dir, *, only=None, force=False, clock=now, run=execute)
             entry = {"slot":slot, "status":"RUNNING", "started_at":stamp(t),
                      "attempts":(old.get("attempts",0) if compare_slots(slot, old.get("slot"))==0 else 0)+1}
             state[ident] = entry
-            save(path,state)
+            save_job_state(state_dir, ident, entry)
             try:
                 code = run(j)
             except Exception:
                 code = 125
             entry.update({"status":"SUCCESS" if code==0 else "FAILED",
                 "finished_at":stamp(clock()), "exit_code":code})
-            save(path,state)
+            save_job_state(state_dir, ident, entry)
             with (state_dir/"activity.jsonl").open("a",encoding="utf-8") as f:
                 f.write(json.dumps({"job":ident,**entry},ensure_ascii=False)+"\n")
             print(ident+" "+entry["status"]+" "+str(code))
             failed |= code != 0
         return 1 if failed else 0
     finally:
+        release(lock)
+
+# The existing local launcher owns persistence; this state machine never launches
+# a process or grants execution authority. Only a trusted existing launcher may
+# report a verified terminal outcome. Unknown outcomes remain reserved.
+_CYCLE_KEY = "_autonomy_cycles_v1"
+_CYCLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
+_CYCLE_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_CYCLE_INSTRUCTIONS = {
+    "LINEAR": "Continue the selected genuine work under AGENTS.md and #1045; "
+              "save results to the owning Issue/PR and proceed within existing authority.",
+    "REASSESS": "Reassess the objective, current evidence and remaining work under "
+                "AGENTS.md and #1045. Choose continue, reroute, separate, hold or end; "
+                "save the decision and proceed with the next necessary work.",
+}
+
+
+def cycle_transition(previous, event, *, run_id=None, participation=None, draw=None):
+    """Return (state, decision) for an explicitly local, verified lifecycle event.
+
+    BEGIN reserves one launch; it does not authorize or perform it. SUCCESS and
+    FAILURE require a known terminal result from the existing launcher. An
+    unknown result must not be reported as either. Mode changes never stop an
+    active process. Duplicate terminal notifications do not advance the count.
+    """
+    def threshold():
+        import secrets
+        value = secrets.randbelow(6) + 3 if draw is None else draw()
+        if type(value) is not int or not 3 <= value <= 8:
+            raise ValueError("invalid cycle threshold")
+        return value
+
+    if event not in ("status", "mode", "begin", "success", "failure", "reassess"):
+        raise ValueError("invalid cycle event")
+    if (event in ("begin", "success", "failure")) != (run_id is not None):
+        raise ValueError("run id required only for lifecycle events")
+    if run_id is not None and (type(run_id) is not str or not _CYCLE_RUN.fullmatch(run_id)):
+        raise ValueError("invalid cycle run id")
+    if event == "mode":
+        if participation not in ("auto", "manual", "stopped"):
+            raise ValueError("invalid participation")
+    elif participation is not None:
+        raise ValueError("participation applies only to mode")
+    if previous is None:
+        if event == "status":
+            return None, {"status": "UNREGISTERED"}
+        if event != "mode":
+            raise ValueError("cycle not registered")
+        state = {"mode": "manual", "linear_completed": 0, "threshold": threshold(),
+                 "reassess": False, "active": None, "last": None}
+    else:
+        if (type(previous) is not dict
+                or set(previous) != {"mode", "linear_completed", "threshold", "reassess", "active", "last"}
+                or previous["mode"] not in ("auto", "manual", "stopped")
+                or type(previous["linear_completed"]) is not int
+                or not 0 <= previous["linear_completed"] <= 8
+                or type(previous["threshold"]) is not int
+                or not 3 <= previous["threshold"] <= 8
+                or type(previous["reassess"]) is not bool):
+            raise ValueError("invalid stored cycle")
+        for field in ("active", "last"):
+            item = previous[field]
+            if item is not None and (
+                type(item) is not dict or set(item) != {"run_id", "kind", "outcome"}
+                or type(item["run_id"]) is not str or not _CYCLE_RUN.fullmatch(item["run_id"])
+                or item["kind"] not in _CYCLE_INSTRUCTIONS
+                or item["outcome"] not in (("RUNNING",) if field == "active" else ("SUCCESS", "FAILURE"))
+            ):
+                raise ValueError("invalid stored cycle run")
+        state = dict(previous)
+    kind = ("REASSESS" if state["reassess"] or
+            state["linear_completed"] >= state["threshold"] else "LINEAR")
+    if event == "status":
+        return state, {"status": "OBSERVED", "next_kind": kind}
+    if event == "mode":
+        state["mode"] = participation
+        return state, {"status": "MODE_SET", "next_kind": kind}
+    if event == "reassess":
+        state["reassess"] = True
+        return state, {"status": "REASSESS_REQUESTED", "next_kind": "REASSESS"}
+    active, last = state["active"], state["last"]
+    if event == "begin":
+        if active is not None:
+            return state, {"status": "BUSY"}
+        if last is not None and last["run_id"] == run_id:
+            return state, {"status": "DUPLICATE"}
+        if state["mode"] != "auto":
+            return state, {"status": "PAUSED"}
+        state["active"] = {"run_id": run_id, "kind": kind, "outcome": "RUNNING"}
+        return state, {"status": "RESERVED", "kind": kind, "instruction": _CYCLE_INSTRUCTIONS[kind]}
+    outcome = "SUCCESS" if event == "success" else "FAILURE"
+    if last is not None and last["run_id"] == run_id:
+        if last["outcome"] != outcome:
+            raise ValueError("conflicting terminal result")
+        return state, {"status": "DUPLICATE"}
+    if active is None or active["run_id"] != run_id:
+        raise ValueError("terminal result does not match active run")
+    if outcome == "FAILURE":
+        state["reassess"] = True
+    elif active["kind"] == "REASSESS":
+        state.update(linear_completed=0, threshold=threshold(), reassess=False)
+    else:
+        state["linear_completed"] += 1
+    state["last"] = {**active, "outcome": outcome}
+    state["active"] = None
+    return state, {"status": "RECORDED"}
+
+
+def cycle_command(state_dir, instance, event, *, run_id=None, participation=None):
+    """Use the existing local state file and runner lock; never launch a job."""
+    if type(instance) is not str or not _CYCLE_ID.fullmatch(instance):
+        raise ValueError("invalid cycle instance")
+    lock = acquire(state_dir / "state.lock")
+    if lock is None:
+        return {"status": "BUSY"}
+    try:
+        path = state_dir / "state.json"
+        all_state = load(path, {})
+        if type(all_state) is not dict or type(all_state.get(_CYCLE_KEY, {})) is not dict:
+            raise ValueError("invalid runner state")
+        cycles = dict(all_state.get(_CYCLE_KEY, {}))
+        previous = cycles.get(instance)
+        if instance in cycles and previous is None:
+            raise ValueError("invalid stored cycle")
+        state, decision = cycle_transition(previous, event, run_id=run_id, participation=participation)
+        if state != previous:
+            cycles[instance] = state
+            all_state[_CYCLE_KEY] = cycles
+            save(path, all_state)
+        return {**decision, "state": state}
+    finally:
         lock.seek(0)
         if os.name == "nt":
-            msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
         else:
-            fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()
+
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode",choices=["tick","status","run","check"])
+    p.add_argument("mode",choices=["tick","status","run","check","cycle"])
     p.add_argument("--job")
+    p.add_argument("--instance")
+    p.add_argument("--event", choices=["status","mode","begin","success","failure","reassess"])
+    p.add_argument("--run-id")
+    p.add_argument("--participation", choices=["auto","manual","stopped"])
     p.add_argument("--state-dir", type=Path, help="Existing absolute operator-owned directory containing jobs.json and runtime state")
     args=p.parse_args(argv)
     state_dir=args.state_dir
@@ -289,6 +462,15 @@ def main(argv=None):
     if any((parent/".git").exists() for parent in (state_dir, *state_dir.parents)):
         p.error("local jobs and state must be outside Git worktrees")
     jobs=jobs_from(state_dir/"jobs.json")
+    if args.mode == "cycle":
+        if args.job or not args.instance or not args.event:
+            p.error("cycle requires --instance and --event; --job is not supported")
+        result = cycle_command(state_dir, args.instance, args.event,
+                               run_id=args.run_id, participation=args.participation)
+        print(json.dumps(result, ensure_ascii=False))
+        return 2 if result["status"] == "BUSY" else 0
+    if any((args.instance, args.event, args.run_id, args.participation)):
+        p.error("cycle options apply only to cycle")
     if args.mode=="check":
         print("VALID registry:",len(jobs),"jobs")
         return 0
