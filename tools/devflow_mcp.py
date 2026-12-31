@@ -30,8 +30,8 @@ SERVER_NAME = "KiNoTch Devflow"
 SERVER_VERSION = "1.0.0"
 SERVER_INSTRUCTIONS = """
 This server provides read-only access to KiNoTch live development control state.
-Use bootstrap_repository first when resuming, auditing, planning, implementing, reviewing,
-or asking for the current state of a managed repository. Follow its returned canonical references.
+For managed work, use bootstrap_repository at session start or when the repository,
+task scope or governing sources change. Follow and reuse its canonical references within that scope.
 This server exposes no GitHub mutation tools.
 """.strip()
 
