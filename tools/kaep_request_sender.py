@@ -10,7 +10,7 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from tools.kaep_inbox_reader import fetch_gh_pages, InvalidMessage, REPOSITORY
@@ -147,6 +147,7 @@ def send_request(
     expected_head: str | None = None,
     do_send: bool = False, offline_pages: str | None = None,
     new_implementation: bool = False,
+    source_preflight: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     if do_send and offline_pages is not None:
         fail("OFFLINE_POST_FORBIDDEN")
@@ -198,6 +199,17 @@ def send_request(
     }
     if existing_id is not None or not do_send:
         return output
+    # Reuse exactly the authenticated complete source already validated by
+    # make_request. A caller may check its own earlier correlated source at
+    # the actual new-send boundary without another mailbox fetch. This hook
+    # grants no write permission and is not called for previews/replays.
+    if source_preflight is not None:
+        try:
+            approved_source = source_preflight(source)
+        except Exception:
+            fail("SOURCE_PREFLIGHT_UNVERIFIED")
+        if approved_source is not True:
+            fail("SOURCE_PREFLIGHT_REJECTED")
     post_args = dict(
         repository=repository, issue=issue, message=req,
         post_func=post_comment, fetch_func=fetch_gh_pages,
