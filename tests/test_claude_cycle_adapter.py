@@ -1,13 +1,15 @@
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from tools import claude_cycle_adapter as adapter
 from tools import local_autorunner as runner
 
-OK = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False}))
-ERROR = (1, json.dumps({"type": "result", "subtype": "success", "is_error": True}))
+OK = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False}), "")
+ERROR = (1, json.dumps({"type": "result", "subtype": "success", "is_error": True}), "")
 
 
 class ClaudeCycleAdapterTests(unittest.TestCase):
@@ -29,23 +31,21 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             return result() if callable(result) else result
 
         return adapter.run_cycle(self.root, "claude", "/bin/claude", str(self.root),
-                                 launch=launch, **kwargs)
+                                 launch=launch, auth_check=lambda *_: True, **kwargs)
 
     def state(self):
         return runner.cycle_command(self.root, "claude", "status")["state"]
 
-    def test_success_counts_and_passes_only_the_shared_instruction(self):
-        self.assertEqual(self.run_cycle(OK, extra=("--resume", "abc")), "SUCCESS")
+    def test_success_counts_and_passes_only_shared_instruction(self):
+        self.assertEqual(self.run_cycle(OK), "SUCCESS")
         self.assertEqual(self.state()["linear_completed"], 1)
         self.assertIsNone(self.state()["active"])
-        self.assertEqual(self.calls[0], [
-            "/bin/claude", "-p", runner._CYCLE_INSTRUCTIONS["LINEAR"],
-            "--output-format", "json", "--resume", "abc"])
+        self.assertEqual(self.calls[0], ["/bin/claude", "-p",
+                         runner._CYCLE_INSTRUCTIONS["LINEAR"], "--output-format", "json"])
 
     def test_successive_runs_reach_reassessment(self):
         self.assertEqual(self.run_cycle(*[OK] * 9, max_runs=9), "SUCCESS")
-        prompts = [call[2] for call in self.calls]
-        self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"], prompts)
+        self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"], [call[2] for call in self.calls])
 
     def test_error_result_and_launch_failure_are_failures_and_stop(self):
         for result in (ERROR, FileNotFoundError("claude")):
@@ -54,13 +54,18 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertEqual(self.state()["last"]["outcome"], "FAILURE")
         self.assertEqual(len(self.calls), 2)
 
-    def test_unproven_result_stays_reserved_and_blocks_the_next_run(self):
-        self.assertEqual(self.run_cycle((-9, ""), max_runs=2), "UNKNOWN")
-        self.assertIsNotNone(self.state()["active"])
-        self.assertEqual(self.run_cycle(), "BUSY")
-        self.assertEqual(len(self.calls), 1)
+    def test_unproven_or_background_result_stays_reserved(self):
+        for result in ((-9, "", ""), (0, OK[1], "Background tasks still running")):
+            with self.subTest(result=result):
+                self.assertEqual(self.run_cycle(result, max_runs=2), "UNKNOWN")
+                active = self.state()["active"]
+                self.assertIsNotNone(active)
+                self.assertEqual(self.run_cycle(), "BUSY")
+                runner.cycle_command(self.root, "claude", "failure",
+                                     run_id=active["run_id"], generation=active["generation"])
+        self.assertEqual(len(self.calls), 2)
 
-    def test_leaving_during_a_run_records_it_and_starts_no_other(self):
+    def test_leaving_during_run_does_not_interrupt_or_start_another(self):
         def leave():
             runner.cycle_command(self.root, "claude", "mode", participation="manual")
             return OK
@@ -74,10 +79,30 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                                    launch=lambda *a: self.fail("launched"))
         self.assertEqual(status, "UNREGISTERED")
 
+    def test_blocked_auth_does_not_reserve_or_launch(self):
+        status = adapter.run_cycle(self.root, "claude", "/bin/claude", str(self.root),
+                                   auth_check=lambda *_: False, launch=lambda *a: self.fail("launched"))
+        self.assertEqual(status, "AUTH_BLOCKED")
+        self.assertIsNone(self.state()["active"])
+        self.assertEqual(self.state()["linear_completed"], 0)
+
+    def test_auth_requires_subscription_and_rejects_provider_overrides(self):
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test"}, clear=True):
+            with patch.object(adapter.subprocess, "run") as run:
+                self.assertFalse(adapter.approved_auth("/bin/claude", str(self.root)))
+                run.assert_not_called()
+        with patch.dict("os.environ", {}, clear=True):
+            for method, expected in (("claude.ai", True), ("api_key", False),
+                                     ("third_party", False), (None, False)):
+                with self.subTest(method=method), patch.object(adapter.subprocess, "run") as run:
+                    run.return_value = subprocess.CompletedProcess([], 0, json.dumps({"authMethod": method}), "")
+                    self.assertEqual(adapter.approved_auth("/bin/claude", str(self.root)), expected)
+            with patch.object(adapter.subprocess, "run", side_effect=subprocess.TimeoutExpired("claude", 15)):
+                self.assertFalse(adapter.approved_auth("/bin/claude", str(self.root)))
+
     def test_classify_never_guesses(self):
-        for returncode, stdout in ((0, "text"), (0, "[]"), (0, '{"type":"assistant"}'),
-                                   (1, OK[1])):
-            self.assertIsNone(adapter.classify(returncode, stdout))
+        for code, stdout in ((0, "text"), (0, "[]"), (0, '{"type":"assistant"}'), (1, OK[1])):
+            self.assertIsNone(adapter.classify(code, stdout))
 
 
 if __name__ == "__main__":
