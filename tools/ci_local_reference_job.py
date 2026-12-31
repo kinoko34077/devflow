@@ -121,7 +121,7 @@ def witnessed_observation(policy,policy_path,work_root,state_dir,receipt_dir,
         value=json.loads(raw)
         state=demand._object(state_dir/"state.json").get(attempt)
         with local._private_open(state_dir/"jobs.json",local._MAX_JSON):
-            records=[x for x in local_autorunner.jobs_from(state_dir/"jobs.json") if x["id"]==attempt]
+            records=[x for x in local_autorunner.jobs_from(state_dir/"jobs.json", resource_job=attempt) if x["id"]==attempt]
     finally:
         lock.close()
     if (type(state) is not dict or state.get("slot")!="once" or state.get("status")!="SUCCESS"

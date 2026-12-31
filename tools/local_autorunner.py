@@ -86,11 +86,12 @@ def missing_resource(j):
     return None
 
 
-def jobs_from(path, *, require_resources=True):
+def jobs_from(path, *, require_resources=True, resource_job=None):
     """Validate the whole registry.
 
     Dispatch passes require_resources=False: a path that has since disappeared
     holds only its own job, checked when that job is due.
+    A scoped read may pass resource_job to check only that job's resources.
     """
     cfg = load(path, None)
     if not isinstance(cfg, dict) or cfg.get("schema_version") != 1:
@@ -132,7 +133,7 @@ def jobs_from(path, *, require_resources=True):
             raise ValueError("job must use an existing absolute executable path")
         if not cwd.is_absolute():
             raise ValueError("job must use an existing absolute working directory")
-        if require_resources:
+        if require_resources and (resource_job is None or ident == resource_job):
             missing = missing_resource(j)
             if missing == "EXECUTABLE_UNAVAILABLE":
                 raise ValueError("job must use an existing absolute executable path")

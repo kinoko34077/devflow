@@ -79,7 +79,7 @@ def _witnessed_measurement(policy: job.Policy, policy_path: Path, state_dir: Pat
         value = parse_json_object(raw.decode("utf-8"), max_bytes=job._MAX_JSON)
         state = _object(state_dir / "state.json").get(attempt)
         with job._private_open(state_dir / "jobs.json", job._MAX_JSON):
-            records = [item for item in local_autorunner.jobs_from(state_dir / "jobs.json")
+            records = [item for item in local_autorunner.jobs_from(state_dir / "jobs.json", resource_job=attempt)
                        if item["id"] == attempt]
     finally:
         lock.close()
