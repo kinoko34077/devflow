@@ -11,6 +11,24 @@ T = dt.datetime(2026, 11, 24, 10, 37, tzinfo=dt.timezone(dt.timedelta(hours=9)))
 def job(ident, enabled=True):
     return {"id":ident,"enabled":enabled,"schedule":{"type":"daily","at":"04:00"}}
 class RunnerTests(unittest.TestCase):
+    def test_cycle_instructions_include_discovery_without_selected_work(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            runner.cycle_command(root, "claude-main", "mode", participation="auto")
+            for index in range(2):
+                observed = runner.cycle_command(root, "claude-main", "status")
+                run_id = "discovery-" + str(index)
+                reserved = runner.cycle_command(
+                    root, "claude-main", "begin", run_id=run_id,
+                    generation=observed["state"]["generation"])
+                instruction = reserved["instruction"]
+                for required in ("no work is selected", "#1045", "#1416",
+                                 "active sessions", "incomplete discovery"):
+                    self.assertIn(required, instruction)
+                generation = reserved["state"]["active"]["generation"]
+                runner.cycle_command(root, "claude-main", "success",
+                                     run_id=run_id, generation=generation)
+                runner.cycle_command(root, "claude-main", "reassess")
     def test_daily_slots_and_midnight(self):
         self.assertEqual(runner.slot_for({"type":"daily","at":"04:00"},T),"2026-11-24T04:00:00+09:00")
         self.assertEqual(runner.slot_for({"type":"daily","at":"04:00"},T.replace(hour=3)),"2026-11-23T04:00:00+09:00")
