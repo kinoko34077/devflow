@@ -20,7 +20,8 @@ from tools.kaep_mailbox_codec import (
     IMPLEMENTATION_GENERATION_KEY,
 )
 from tools.kaep_mailbox_support import (
-    ACTOR, mailbox_snapshot, matching_actor, post_and_verify, post_comment,
+    ACTOR, mailbox_snapshot, matching_actor, post_and_verify,
+    post_and_verify_source_receipt, post_comment,
 )
 
 INTENTS = {"PING", "ANALYZE", "TEST", "REPORT"}
@@ -197,11 +198,16 @@ def send_request(
     }
     if existing_id is not None or not do_send:
         return output
-    cid = post_and_verify(
+    post_args = dict(
         repository=repository, issue=issue, message=req,
         post_func=post_comment, fetch_func=fetch_gh_pages,
         expected_post_actor=expect_existing_actor,
     )
+    if intent in {"ANALYZE", "REPORT"} and output["read_only_request"]:
+        cid, receipt = post_and_verify_source_receipt(**post_args)
+        output["source_revision_receipt"] = receipt
+    else:
+        cid = post_and_verify(**post_args)
     output["status"] = "SENT_AND_READ_BACK"
     output["posted_comment_id"] = cid
     return output

@@ -1,6 +1,7 @@
 """KAEP request composer tests. Network POST never used; send behavior mocked."""
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -34,6 +35,61 @@ def prepare(text=None, **kw):
 
 
 class RequestSenderTests(unittest.TestCase):
+    def _send_native_row(self, intent="ANALYZE", changes=None, actor="kinoko34077"):
+        args = dict(repository=REPO, issue=503, recipient="claude-code",
+                    intent=intent, request_key=KEY, request_text="safe analysis only",
+                    expect_existing_actor=actor)
+        message, _ = make_request(pages([]), **args)
+        row = comment(99, message, actor=actor)
+        row.update(html_url=f"https://github.com/{REPO}/issues/503#issuecomment-99",
+                   issue_url=f"https://api.github.com/repos/{REPO}/issues/503",
+                   created_at="2026-12-30T16:00:00Z",
+                   updated_at="2026-12-30T16:00:00Z")
+        row.update(changes or {})
+        with patch("tools.kaep_request_sender.fetch_gh_pages",
+                   side_effect=[pages([]), pages([row])]) as fetch:
+            with patch("tools.kaep_request_sender.post_comment",
+                       return_value=99) as post:
+                result = send_request(**args, do_send=True)
+        self.assertEqual(fetch.call_count, 2)
+        post.assert_called_once_with(repository=REPO, issue=503, body=encode_comment(message))
+        self.assertEqual(result["status"], "SENT_AND_READ_BACK")
+        self.assertFalse(result["agent_woken"])
+        self.assertFalse(result["worker_identity_verified"])
+        return result, row
+
+    def test_new_owner_readonly_request_returns_exact_native_receipt(self):
+        for intent in ("ANALYZE", "REPORT"):
+            with self.subTest(intent=intent):
+                result, row = self._send_native_row(intent=intent)
+                self.assertEqual(result["source_revision_receipt"], {
+                    "comment_id": 99, "comment_url": row["html_url"],
+                    "issue_url": row["issue_url"], "actor_id": 79015263,
+                    "created_at": row["created_at"], "updated_at": row["updated_at"],
+                    "body_sha256": hashlib.sha256(row["body"].encode()).hexdigest(),
+                })
+
+    def test_revision_unknown_does_not_repeat_successful_post(self):
+        for changes in (
+            {"updated_at": "2026-12-30T16:00:01Z"},
+            {"html_url": "https://github.com/other/repo/issues/503#issuecomment-99"},
+            {"issue_url": f"https://api.github.com/repos/{REPO}/issues/504"},
+            {"created_at": None, "updated_at": None},
+            {"created_at": "not-date", "updated_at": "not-date"},
+            {"created_at": "2026-12-30T16:00:00.1Z", "updated_at": "2026-12-30T16:00:00.1Z"},
+        ):
+            with self.subTest(changes=changes):
+                result, _ = self._send_native_row(changes=changes)
+                self.assertIsNone(result["source_revision_receipt"])
+        result, _ = self._send_native_row(actor="other-user")
+        self.assertIsNone(result["source_revision_receipt"])
+
+    def test_nonconsultation_request_preserves_transport_only_output(self):
+        for intent in ("PING", "TEST"):
+            with self.subTest(intent=intent):
+                result, _ = self._send_native_row(intent=intent)
+                self.assertNotIn("source_revision_receipt", result)
+
     def test_preflight_preserves_existing_correlated_native_review_answer(self):
         original, _ = make_request(
             pages([]), repository=REPO, issue=503, recipient="claude-code",
@@ -144,6 +200,7 @@ class RequestSenderTests(unittest.TestCase):
                 expect_existing_actor="kinoko34077",
                 expected_head=HEAD, offline_pages=pages([]))
         self.assertEqual(prepared["expected_head"], HEAD)
+        self.assertNotIn("source_revision_receipt", prepared)
         post.assert_not_called()
         message, _ = prepare(expected_head=HEAD)
         with patch("tools.kaep_request_sender.fetch_gh_pages",
@@ -207,6 +264,7 @@ class RequestSenderTests(unittest.TestCase):
             )
         self.assertEqual(result["status"],"ALREADY_SENT")
         self.assertEqual(result["posted_comment_id"],11)
+        self.assertNotIn("source_revision_receipt", result)
         post.assert_not_called()
 
     def test_key_collision_different_payload_rejected(self):
