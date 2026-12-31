@@ -360,6 +360,16 @@ class AutonomyCycleTests(unittest.TestCase):
                 self.assertEqual(json.loads(observed.stdout)["status"], "OBSERVED")
                 self.assertEqual(json.loads(invoke("status", instance="other").stdout)["status"],
                                  "UNREGISTERED")
+                self.assertNotEqual(
+                    invoke("mode", "--participation", "stopped", instance="other").returncode, 0)
+                self.assertEqual((root / "state.json").read_bytes(), before)
+                for participation in ("manual", "stopped"):
+                    moved = invoke("mode", "--participation", participation)
+                    self.assertEqual(moved.returncode, 0, moved.stderr)
+                    state = json.loads(moved.stdout)["state"]
+                    self.assertEqual((state["mode"], state["active"]["run_id"]), (participation, "one"))
+                generation = str(state["active"]["generation"])
+                before = (root / "state.json").read_bytes()
                 for event, args in (
                     ("begin", ("--run-id", "two", "--generation", generation)),
                     ("mode", ("--participation", "auto")),
