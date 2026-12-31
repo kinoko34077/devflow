@@ -15,8 +15,8 @@ launcher using the same state file. Register with --event mode --participation
 auto. Read the generation from status, then use --event begin --run-id UNIQUE
 --generation CURRENT. Launch only on RESERVED, using its instruction and
 returned generation. Report only a verified terminal result with --event
-success|failure --run-id UNIQUE --generation RESERVED_GENERATION. On BUSY,
-retry the same event; never launch on STALE or an unknown result. Unknown
+success|failure|idle --run-id UNIQUE --generation RESERVED_GENERATION. On BUSY,
+retry the same event; never launch on STALE or an unknown result. An explicit idle terminal ends the reservation without advancing progress. Unknown
 results remain reserved for recovery. For verified GitHub comment terminals,
 pass both --source-comment-id and --terminal-comment-id with success; the
 source is consumed once across instances in the existing state file.
@@ -372,11 +372,11 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
             raise ValueError("invalid cycle threshold")
         return value
 
-    if event not in ("status", "mode", "begin", "success", "failure", "reassess"):
+    if event not in ("status", "mode", "begin", "success", "failure", "idle", "reassess"):
         raise ValueError("invalid cycle event")
-    if (event in ("begin", "success", "failure")) != (run_id is not None):
+    if (event in ("begin", "success", "failure", "idle")) != (run_id is not None):
         raise ValueError("run id required only for lifecycle events")
-    if (event in ("begin", "success", "failure")) != (generation is not None):
+    if (event in ("begin", "success", "failure", "idle")) != (generation is not None):
         raise ValueError("generation required only for lifecycle events")
     if generation is not None and (type(generation) is not int or generation < 0):
         raise ValueError("invalid cycle generation")
@@ -412,7 +412,7 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
                 or type(item["run_id"]) is not str or not _CYCLE_RUN.fullmatch(item["run_id"])
                 or type(item["generation"]) is not int or not 1 <= item["generation"] <= previous["generation"]
                 or item["kind"] not in _CYCLE_INSTRUCTIONS
-                or item["outcome"] not in (("RUNNING",) if field == "active" else ("SUCCESS", "FAILURE"))
+                or item["outcome"] not in (("RUNNING",) if field == "active" else ("SUCCESS", "FAILURE", "IDLE"))
             ):
                 raise ValueError("invalid stored cycle run")
         state = dict(previous)
@@ -447,7 +447,7 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
         state["active"] = {"run_id": run_id, "kind": kind, "outcome": "RUNNING",
                            "generation": state["generation"]}
         return state, {"status": "RESERVED", "kind": kind, "instruction": _CYCLE_INSTRUCTIONS[kind]}
-    outcome = "SUCCESS" if event == "success" else "FAILURE"
+    outcome = {"success": "SUCCESS", "failure": "FAILURE", "idle": "IDLE"}[event]
     if last is not None and last["run_id"] == run_id and last["generation"] == generation:
         if last["outcome"] != outcome:
             raise ValueError("conflicting terminal result")
@@ -456,6 +456,10 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
         raise ValueError("terminal result does not match active run")
     if outcome == "FAILURE":
         state["reassess"] = True
+    elif outcome == "IDLE":
+        # An unfinished reassessment remains due; idle discovery is not progress.
+        if active["kind"] == "REASSESS":
+            state["reassess"] = True
     elif active["kind"] == "REASSESS":
         state.update(linear_completed=0, threshold=threshold())
     else:
@@ -538,7 +542,7 @@ def main(argv=None):
     p.add_argument("mode",choices=["tick","status","run","check","cycle"])
     p.add_argument("--job")
     p.add_argument("--instance")
-    p.add_argument("--event", choices=["status","mode","begin","success","failure","reassess"])
+    p.add_argument("--event", choices=["status","mode","begin","success","failure","idle","reassess"])
     p.add_argument("--run-id")
     p.add_argument("--generation", type=int)
     p.add_argument("--source-comment-id", type=int)

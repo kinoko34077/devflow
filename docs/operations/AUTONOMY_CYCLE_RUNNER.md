@@ -42,8 +42,12 @@ job.
 
 For an already authorized launcher that does not impose a terminating timeout
 or hold the shared runner lock, `--continuous` starts the next turn immediately
-after success and stops on failure, unknown outcome, or manual/stopped mode
-after the current turn. No such launcher is installed by this procedure.
+after success and stops on failure, unknown outcome, an explicit `CYCLE_HOLD`
+response, or manual/stopped mode
+after the current turn. No such launcher is installed by this procedure. An explicit hold returns
+`IDLE` after the reservation is recorded as idle. It does not advance the
+linear count or consume a pending reassessment. The next authorized periodic
+check may discover new work. The marker is not a task acceptance receipt.
 `--max-runs N` remains available for bounded runs. Check any interrupted
 reservation before reporting its outcome.
 
@@ -80,5 +84,6 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
   --event success --run-id <active.run_id> --generation <active.generation>
 ```
 
-Use `--event failure` for a failed turn. Never report an outcome you have not
-verified, and do not edit `state.json` to release a reservation.
+Use `--event failure` for a failed turn. Use `--event idle` only for a verified
+explicit hold; it does not advance the linear count. Never report an outcome
+you have not verified, and do not edit `state.json` to release a reservation.
