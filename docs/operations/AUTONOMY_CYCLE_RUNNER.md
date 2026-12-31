@@ -61,7 +61,7 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 ```
 
 The job record holds only the exit code, not the adapter's status text.
-Exit 0 covers `SUCCESS`, `PAUSED` and `BUSY`. Success means the turn ended
+Exit 0 covers `SUCCESS`, `PAUSED`, `BUSY` and `IDLE`. Success means the turn ended
 normally, not that the work was accepted.
 
 `--participation manual` or `stopped` prevents the next run. It does not
