@@ -65,6 +65,23 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.state()["linear_completed"], 2)
 
+    def test_continuous_stops_after_explicit_hold(self):
+        hold = (0, json.dumps({"type": "result", "subtype": "success",
+                               "is_error": False, "result": "CYCLE_HOLD"}), "")
+        self.assertEqual(self.run_cycle(OK, hold, max_runs=None), "IDLE")
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("CYCLE_HOLD", self.calls[0][2])
+        self.assertIsNone(self.state()["active"])
+
+    def test_hold_is_not_inferred_from_other_or_failed_results(self):
+        result = (0, json.dumps({"type": "result", "subtype": "success",
+                                 "is_error": False, "result": "Some text CYCLE_HOLD"}), "")
+        self.assertEqual(self.run_cycle(result, max_runs=1), "SUCCESS")
+        failed = (1, json.dumps({"type": "result", "is_error": True,
+                                 "result": "CYCLE_HOLD"}), "")
+        self.assertEqual(self.run_cycle(failed, max_runs=None), "FAILURE")
+
+
     def test_continuous_stops_on_unknown_or_failure(self):
         for result, expected in ((ERROR, "FAILURE"), ((0, OK[1], "Background tasks still running"), "UNKNOWN")):
             with self.subTest(expected=expected):
