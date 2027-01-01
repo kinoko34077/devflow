@@ -34,6 +34,13 @@ _GATE_FIELDS = {"task_kind", "acceptance_satisfied", "owning_blocker",
                 "human_gate", "external_wait", "revertible"}
 
 
+# GitHub's PR files listing stops at 3000 entries.
+_MAX_PR_FILES = 3000
+_FILE_STATUSES = {"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"}
+_POLICY_ROOTS = {".github", ".devflow"}
+_POLICY_NAMES = {"agents.md", "claude.md", "review.md"}
+
+
 class ScopeSourceError(ValueError):
     pass
 
@@ -41,6 +48,56 @@ class ScopeSourceError(ValueError):
 def _require(condition: bool, reason: str) -> None:
     if not condition:
         raise ScopeSourceError(reason)
+
+
+def _diff_paths(diff: Any) -> set[tuple[str, ...]] | None:
+    """Every path a complete PR files listing touches, or None if unusable."""
+    if not isinstance(diff, dict):
+        return None
+    files, count = diff.get("files"), diff.get("changed_files")
+    if (not isinstance(files, list) or type(count) is not int
+            or not 0 < count < _MAX_PR_FILES or len(files) != count):
+        return None
+    paths, names = set(), set()
+    for row in files:
+        if not isinstance(row, dict):
+            return None
+        status, name = row.get("status"), row.get("filename")
+        if not isinstance(status, str) or status not in _FILE_STATUSES:
+            return None
+        moved = status in ("renamed", "copied")
+        if moved != ("previous_filename" in row) or not isinstance(name, str) or name in names:
+            return None
+        names.add(name)
+        for path in (name, row["previous_filename"]) if moved else (name,):
+            if not isinstance(path, str) or "\\" in path or "\0" in path:
+                return None
+            # Case folding keeps case-insensitive checkouts from looking disjoint.
+            parts = tuple(path.casefold().split("/"))
+            if any(part in ("", ".", "..") for part in parts):
+                return None
+            paths.add(parts)
+    return paths
+
+
+def classify_diff_scope(left: Any, right: Any) -> str:
+    """Compare two PR diffs: "INDEPENDENT", "OVERLAP" or "UNKNOWN".
+
+    Each side is {"files": <GitHub PR files rows>, "changed_files": <PR count>}.
+    Equal or parent/child paths overlap, a rename or copy counts both paths,
+    and a change to shared policy overlaps everything. "INDEPENDENT" is about
+    paths only: it grants nothing and does not replace the base, check and
+    review evaluation made right before integration.
+    """
+    mine, theirs = _diff_paths(left), _diff_paths(right)
+    if mine is None or theirs is None:
+        return "UNKNOWN"
+    if any(path[0] in _POLICY_ROOTS or path[-1] in _POLICY_NAMES for path in mine | theirs):
+        return "OVERLAP"
+    for one, other in ((mine, theirs), (theirs, mine)):
+        if any(path[:size] in other for path in one for size in range(1, len(path) + 1)):
+            return "OVERLAP"
+    return "INDEPENDENT"
 
 
 def _comment_identity(comment: dict, repo: str, owner: int, number: int) -> None:
