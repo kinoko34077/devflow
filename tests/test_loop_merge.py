@@ -163,6 +163,11 @@ class LoopMergeTests(unittest.TestCase):
         self.assertIn("loop_merge.py --repository o/r --remove *)", " ".join(argv))
         self.assertNotIn("git rm", " ".join(argv))
 
+    def test_the_turn_takes_other_work_while_a_pr_waits(self):
+        for cwd in (None, "/tmp/elsewhere"):
+            instruction = adapter._github_access("o/r", "claude-main", "run-1", cwd)[0]
+            self.assertIn("Do not redo what any open PR already covers", instruction)
+
     def test_command_names_the_runners_interpreter(self):
         command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
         self.assertTrue(command.startswith(Path(sys.executable).as_posix() + " -B "))
