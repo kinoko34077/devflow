@@ -56,7 +56,8 @@ def _digest(value: object) -> str:
 
 
 def read_pr_verification(reader: GitHubReader, repository: str, number: int,
-                         *, include_source_identity: bool = False) -> dict:
+                         *, include_source_identity: bool = False,
+                         include_historical_candidate: bool = False) -> dict:
     """Recheck current metadata cheaply; read the candidate tree separately."""
     repository = normalize_repository(repository)
     try:
@@ -135,6 +136,14 @@ def read_pr_verification(reader: GitHubReader, repository: str, number: int,
         result["live_base_sha"] = live_base
         if live_base != base["sha"]:
             result["candidate"] = _read_failure("CANDIDATE_BASE_STALE")
+            if include_historical_candidate and _sha(live_base):
+                # The exact old synthetic tree is historical only. Never
+                # present it under candidate (the current-merge observation).
+                result["historical_candidate"] = {
+                    "status": "OBSERVED", "kind": kind, "sha": candidate_sha,
+                    "tree_sha": tree,
+                    "source_ref": f"https://github.com/{repository}/commit/{candidate_sha}",
+                }
             return result
     result["candidate"] = {
         "status": "OBSERVED", "kind": kind, "sha": candidate_sha, "tree_sha": tree,
@@ -827,6 +836,7 @@ def _latest_native_candidate_run(
 def read_native_candidate_evidence(
     reader: GitHubReader, repository: str, pr_number: int,
     producer: NativeCandidateProducer, *, now: datetime,
+    metadata_only_history: bool = False,
 ) -> dict:
     """Observe the latest native code-check run for a live same-repo PR.
 
@@ -850,8 +860,12 @@ def read_native_candidate_evidence(
             or now.utcoffset() is None):
         return unknown("NATIVE_CANDIDATE_REQUIREMENT_INVALID")
     repository = normalize_repository(repository)
-    pr = read_pr_verification(reader, repository, pr_number, include_source_identity=True)
+    pr = read_pr_verification(reader, repository, pr_number, include_source_identity=True,
+                              include_historical_candidate=metadata_only_history)
     candidate = _object(pr.get("candidate"))
+    historical = metadata_only_history and candidate.get("reason") == "CANDIDATE_BASE_STALE"
+    if historical:
+        candidate = _object(pr.get("historical_candidate"))
     source = _object(pr.get("source_identity"))
     if (pr.get("status") != "OBSERVED" or candidate.get("status") != "OBSERVED"
             or candidate.get("kind") != "SYNTHETIC_MERGE"
@@ -957,6 +971,8 @@ def read_native_candidate_evidence(
         "historical_candidate_decision": asdict(decision),
         "code_equivalence": _read_failure("EXECUTION_IDENTITY_UNPROVEN"),
         "can_skip_verification": False, "requires_source_revalidation": True,
+        **({"historical_target_only": True, "live_base_sha": pr.get("live_base_sha")}
+           if historical else {}),
     }
 
 

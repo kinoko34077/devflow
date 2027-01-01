@@ -1336,6 +1336,92 @@ class MetadataEditAdmissionTests(unittest.TestCase):
         self.f.run.update(status="completed", conclusion="failure")
         self.assertEqual(self.admit()["action"], "REQUIRE_NATIVE_RECHECK")
 
+    def historical_fixture(self):
+        live_base = "6" * 40
+        self.f.branch["commit"]["sha"] = live_base
+        def compare(head, path):
+            return {"status": "ahead", "behind_by": 0, "ahead_by": 1,
+                    "total_commits": 1, "base_commit": {"sha": BASE},
+                    "merge_base_commit": {"sha": BASE}, "commits": [{"sha": head}],
+                    "files": [{"filename": path, "status": "modified"}]}
+        rows = {HEAD: compare(HEAD, "tools/packager.py"),
+                live_base: compare(live_base, "tools/codex_adapter.py")}
+        transport = self.reader._transport
+        def get(url, headers):
+            suffix = urlsplit(url).path
+            if "/compare/" in suffix:
+                return rows[suffix.rsplit("...", 1)[1]]
+            return transport(url, headers)
+        self.reader = GitHubReader(transport=get)
+        return live_base, rows
+
+    def test_stale_disjoint_base_keeps_historical_metadata_only(self):
+        live_base, _ = self.historical_fixture()
+        r = self.admit()
+        self.assertEqual(r["action"], "KEEP_NATIVE_CHECK")
+        self.assertEqual(r["reason"], "HISTORICAL_NATIVE_CHECK_AND_VALID_METADATA")
+        self.assertEqual(r["historical_target_sha"], MERGE)
+        self.assertEqual(r["live_base_sha"], live_base)
+        self.assertNotIn("target_sha", r)
+        self.assertFalse(r["can_skip_verification"])
+        self.assertFalse(r["can_authorize_merge"])
+        self.assertTrue(r["requires_native_verify"])
+        # Other entry points still have no current candidate.
+        current = read_pr_verification(self.reader, REPO, 7)
+        self.assertEqual(current["candidate"]["reason"], "CANDIDATE_BASE_STALE")
+        self.assertNotIn("historical_candidate", current)
+        self.assertEqual(read_native_candidate_evidence(
+            self.reader, REPO, 7, self.producer, now=datetime.now(timezone.utc)
+        )["reason"], "NATIVE_CANDIDATE_TARGET_UNPROVEN")
+
+    def test_stale_overlap_shared_policy_or_incomplete_diff_fails(self):
+        live_base, rows = self.historical_fixture()
+        patch = rows[live_base]
+        original = copy.deepcopy(patch)
+        for changed in ("tools/packager.py", ".github/workflows/verify.yml", "requirements.txt"):
+            with self.subTest(changed=changed):
+                patch["files"][0]["filename"] = changed
+                self.assertEqual(self.admit()["reason"], "EDIT_HISTORICAL_BASE_IMPACT_UNPROVEN")
+        for key, value in (("status", "diverged"), ("total_commits", 2),
+                           ("files", [{"filename": "unrelated"}] * 300),
+                           ("merge_base_commit", {"sha": "3" * 40})):
+            with self.subTest(key=key):
+                rows[live_base] = copy.deepcopy(original)
+                rows[live_base][key] = value
+                self.assertEqual(self.admit()["reason"], "EDIT_HISTORICAL_BASE_IMPACT_UNPROVEN")
+
+    def test_historical_base_change_during_collection_is_held(self):
+        live_base, _ = self.historical_fixture()
+        original_transport = self.reader._transport
+        def get(url, headers):
+            result = original_transport(url, headers)
+            if "/compare/" in url and url.endswith(live_base):
+                self.f.branch["commit"]["sha"] = "5" * 40
+            return result
+        self.reader = GitHubReader(transport=get)
+        self.assertEqual(self.admit()["reason"], "EDIT_CANDIDATE_CHANGED_DURING_READ")
+
+    def test_historical_compare_read_failure_is_not_admitted(self):
+        self.historical_fixture()
+        original_transport = self.reader._transport
+        def get(url, headers):
+            if "/compare/" in url:
+                raise DevflowMCPError("not available")
+            return original_transport(url, headers)
+        self.reader = GitHubReader(transport=get)
+        self.assertEqual(self.admit()["reason"], "EDIT_HISTORICAL_BASE_IMPACT_UNPROVEN")
+
+    def test_stale_head_metadata_or_native_recipe_change_does_not_keep(self):
+        self.historical_fixture()
+        self.event["pull_request"]["head"]["sha"] = "4" * 40
+        self.assertEqual(self.admit()["action"], "REQUIRE_NATIVE_RECHECK")
+        self.event["pull_request"]["head"]["sha"] = HEAD
+        self.f.pr["body"] = "- Owning-Issue: #1122"
+        self.assertEqual(self.admit()["reason"], "EDIT_METADATA_CHANGED_DURING_READ")
+        self.f.pr["body"] = self.event["pull_request"]["body"]
+        self.blob = "7" * 40
+        self.assertEqual(self.admit()["action"], "REQUIRE_NATIVE_RECHECK")
+
     def test_changed_candidate_or_recipe_never_keeps_check(self):
         self.event["pull_request"]["base"]["sha"] = "7" * 40
         self.assertEqual(self.admit()["action"], "REQUIRE_NATIVE_RECHECK")
