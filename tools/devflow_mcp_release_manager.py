@@ -370,7 +370,8 @@ def github_gate(gh: Path, sha: str) -> None:
         raise ReleaseError("required main-commit verification has not succeeded")
 
 
-def trusted_latest(repo: Path, gh: Path, *, active_sha: str | None = None) -> str:
+def trusted_main(repo: Path, gh: Path, *, active_sha: str | None = None) -> str:
+    """Observe and fetch the fixed official main; admission belongs to the caller."""
     remote = run(["git", "-C", str(repo), "config", "--get", "remote.origin.url"])
     if remote not in ORIGIN_URLS:
         raise ReleaseError("Git source is not the trusted Devflow origin")
@@ -380,8 +381,8 @@ def trusted_latest(repo: Path, gh: Path, *, active_sha: str | None = None) -> st
     except (KeyError, TypeError) as error:
         raise ReleaseError("GitHub main SHA unavailable") from error
     # An already integrity-checked active release needs no new source.
-    # Still revalidate the exact GitHub CI gate below. Only a different SHA
-    # requires a fresh fetch and matching local ref before candidate staging.
+    # Only a different SHA requires a fresh fetch and matching local ref.
+    # Admission (including exact GitHub CI) remains in the respective caller.
     if active_sha != github_sha:
         # Never update the working tree (or its .venv). Only move origin/main.
         run(
@@ -392,6 +393,11 @@ def trusted_latest(repo: Path, gh: Path, *, active_sha: str | None = None) -> st
         local_sha = run(["git", "-C", str(repo), "rev-parse", "refs/remotes/origin/main"])
         if local_sha != github_sha:
             raise ReleaseError("GitHub main changed during source fetch; retry later")
+    return github_sha
+
+
+def trusted_latest(repo: Path, gh: Path, *, active_sha: str | None = None) -> str:
+    github_sha = trusted_main(repo, gh, active_sha=active_sha)
     github_gate(gh, github_sha)
     return github_sha
 
@@ -585,7 +591,7 @@ def promote(
         )
 
 
-def rollback(root: Path, fallback: Path) -> str:
+def rollback(root: Path, fallback: Path, *, check_entrypoint=release_script) -> str:
     with release_lock(root):
         # 切替失敗やlegacy復帰でも次回の自動昇格を許可しない。
         hold_updates(root)
@@ -600,7 +606,7 @@ def rollback(root: Path, fallback: Path) -> str:
             (root / "active.json").unlink()
             complete_rollback_epoch(root)
             return "ROLLED_BACK_TO_LEGACY"
-        release_script(root, previous)
+        check_entrypoint(root, previous)
         # 旧版のdigestを作り直して「未検証の改変」を再承認しない。
         require_integrity(root, previous, state["previous_tree_sha256"])
         record_rollback_epoch(root, previous)

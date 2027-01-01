@@ -1,0 +1,230 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from tools import devflow_mcp_release_manager as manager
+from tools import local_autorunner_source_publisher as publisher
+
+SOURCE = Path(__file__).resolve().parents[1]
+SHA = "a" * 40
+OWNER = {"id": 79015263, "login": "kinoko34077"}
+
+
+class OwnerReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.pr = {"number": 1493, "body": "- Owning-Issue: #1416",
+                   "base": {"ref": "main"}, "merged_at": "2027-01-01T04:54:44Z"}
+        self.issue = {"number": 1416, "repository_url": publisher.API,
+                      "html_url": publisher.WEB + "/issues/1416",
+                      "user": OWNER, "author_association": "OWNER", "comments": 3}
+        self.release = self.comment(1, "RELEASED")
+        self.rows = [self.release]
+
+    def comment(self, cid, status, *, target=1493):
+        timestamp = f"2027-01-01T04:55:0{cid}Z"
+        return {"id": cid, "issue_url": publisher.API + "/issues/1416",
+                "html_url": publisher.WEB + f"/issues/1416#issuecomment-{cid}",
+                "user": OWNER, "author_association": "OWNER",
+                "body": f"[PR #{target}]({publisher.WEB}/pull/{target}) main `{SHA}`\n- Status: {status}\n",
+                "created_at": timestamp, "updated_at": timestamp}
+
+    def read(self, url):
+        if "/comments?" in url:
+            self.assertIn("since=", url)
+            return self.rows
+        self.assertEqual(url, publisher.API + "/issues/1416")
+        return self.issue
+
+    def test_release_with_unrelated_later_status(self):
+        self.rows.append(self.comment(2, "WAITING", target=1494))
+        self.assertEqual(publisher.owner_release(self.pr, SHA, self.read), 1)
+
+    def test_hidden_candidate_sha_never_substitutes_for_visible_sha(self):
+        self.release["body"] = (f"[PR 1493]({publisher.WEB}/pull/1493) main `{'b'*40}` "
+                                f"<!-- {SHA} -->\nStatus: RELEASED\n")
+        with self.assertRaises(manager.ReleaseError):
+            publisher.owner_release(self.pr, SHA, self.read)
+
+    def test_status_in_example_is_not_owner_release(self):
+        self.release["body"] = f"PR {publisher.WEB}/pull/1493 main {SHA}\n```text\nStatus: RELEASED\n```\n"
+        with self.assertRaises(manager.ReleaseError):
+            publisher.owner_release(self.pr, SHA, self.read)
+
+    def test_later_original_release_supersedes_earlier_edited_status(self):
+        self.release["updated_at"] = "2027-01-01T04:55:02Z"
+        self.rows.append(self.comment(3, "RELEASED"))
+        self.assertEqual(publisher.owner_release(self.pr, SHA, self.read), 3)
+
+    def test_same_pr_current_nonreleased_status(self):
+        self.rows.append(self.comment(2, "WAITING"))
+        with self.assertRaises(manager.ReleaseError):
+            publisher.owner_release(self.pr, SHA, self.read)
+
+    def test_untrusted_or_edited_release(self):
+        self.release["user"] = {"id": 1, "login": "kinoko34077"}
+        with self.assertRaises(manager.ReleaseError):
+            publisher.owner_release(self.pr, SHA, self.read)
+        self.release["user"] = OWNER
+        self.release["updated_at"] = "2027-01-01T04:55:09Z"
+        with self.assertRaises(manager.ReleaseError):
+            publisher.owner_release(self.pr, SHA, self.read)
+
+
+class FixedPublisherTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        self.repo = base / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "user.name", "fixture")
+        self.runner = self.repo / publisher.RUNNER
+        self.runner.parent.mkdir()
+        self.runner.write_bytes((SOURCE / publisher.RUNNER).read_bytes())
+        self.initial = self.commit("baseline")
+        self.fallback = base / "fixed" / "tools" / "local_autorunner.py"
+        self.fallback.parent.mkdir(parents=True)
+        self.fallback.write_bytes(self.runner.read_bytes())
+        self.root = base / publisher.ROOT_NAME
+        self.root.mkdir(mode=0o700)
+        self.state = base / "state"
+        self.state.mkdir()
+        (self.state / "jobs.json").write_text(json.dumps({"schema_version": 1, "jobs": []}))
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def promote(self, latest):
+        with mock.patch.object(manager, "trusted_main", return_value=latest), mock.patch.object(
+            publisher, "reviewed_merge", side_effect=lambda repo, sha, gh, readers: {"sha": sha}
+        ) as proofs:
+            result = publisher.promote(root=self.root, repo=self.repo, fallback=self.fallback,
+                                       fallback_sha=self.initial, gh=Path("/unused"),
+                                       python=Path(sys.executable), state_dir=self.state, readers=(None, None))
+        return result, [call.args[1] for call in proofs.call_args_list]
+
+    def test_no_source_change_has_no_ci_or_owner_review(self):
+        (self.repo / "unrelated").write_text("unrelated")
+        current = self.commit("unrelated")
+        result, proofs = self.promote(current)
+        self.assertEqual(result, "UP_TO_DATE " + self.initial)
+        self.assertEqual(proofs, [])
+        self.assertIsNone(manager.read_marker(self.root))
+
+    def test_only_real_runner_changes_adopted_and_rollback_reuses_manager(self):
+        self.runner.write_bytes(self.runner.read_bytes() + b"\n# change A\n")
+        change_a = self.commit("change runner A")
+        (self.repo / "unrelated").write_text("unrelated")
+        tip = self.commit("unrelated")
+        result, proofs = self.promote(tip)
+        self.assertEqual((result, proofs), ("ACTIVATED " + change_a, [change_a]))
+        self.assertEqual(manager.read_marker(self.root)["sha"], change_a)
+        self.assertEqual(publisher.runner_entrypoint(self.root, change_a).read_bytes(), self.runner.read_bytes())
+        self.runner.write_bytes(self.runner.read_bytes() + b"\n# change B\n")
+        change_b = self.commit("change runner B")
+        result, proofs = self.promote(change_b)
+        self.assertEqual((result, proofs), ("ACTIVATED " + change_b, [change_b]))
+        self.assertEqual(manager.rollback(self.root, self.fallback,
+                                          check_entrypoint=publisher.runner_entrypoint), "ROLLED_BACK " + change_a)
+        self.assertTrue(manager.updates_held(self.root))
+        self.assertEqual(manager.read_marker(self.root)["sha"], change_a)
+        # Already verified candidate remains on disk; no cleanup/replay.
+        self.assertTrue(publisher.runner_entrypoint(self.root, change_b).exists())
+
+    def test_rollback_can_recover_from_corrupted_active_scope(self):
+        self.runner.write_bytes(self.runner.read_bytes() + b"\n# change A\n")
+        a = self.commit("A")
+        self.promote(a)
+        self.runner.write_bytes(self.runner.read_bytes() + b"\n# change B\n")
+        b = self.commit("B")
+        self.promote(b)
+        (self.root / "releases" / b / "extra").write_text("invalid active scope")
+        result = publisher.main(["rollback", "--release-root", str(self.root),
+                                 "--repo", str(self.repo), "--fallback", str(self.fallback),
+                                 "--fallback-sha", self.initial,
+                                 "--fallback-sha256", hashlib.sha256(self.fallback.read_bytes()).hexdigest(),
+                                 "--state-dir", str(self.state), "--runner-python", sys.executable])
+        self.assertEqual(result, 0)
+        self.assertEqual(manager.read_marker(self.root)["sha"], a)
+
+    def reviewed_fixture(self, mismatch=False):
+        main = self.git("branch", "--show-current")
+        self.git("checkout", "-b", "reviewed")
+        self.runner.write_bytes(self.runner.read_bytes() + b"\n# reviewed\n")
+        head = self.commit("reviewed change")
+        self.git("checkout", main)
+        self.git("merge", "--squash", "reviewed")
+        if mismatch:
+            self.runner.write_bytes(self.runner.read_bytes() + b"\n# unreviewed\n")
+        merged = self.commit("formal squash")
+        self.git("update-ref", "refs/pull/7/head", head)
+        self.git("remote", "add", "origin", str(self.repo))
+        tree = self.git("rev-parse", merged + "^{tree}")
+        pr = {"number": 7, "html_url": publisher.WEB + "/pull/7",
+              "state": "closed", "merged": True, "merged_at": "2027-01-01T04:54:44Z",
+              "merge_commit_sha": merged, "head": {"sha": head},
+              "base": {"ref": "main", "repo": {"full_name": publisher.REPO, "id": 1385584542}},
+              "body": "- Owning-Issue: #1416\n- Formal review required: yes\n- Different reviewer required: yes"}
+        def read(url):
+            if "/pulls?" in url:
+                return [pr]
+            if "/git/commits/" in url:
+                return {"sha": merged, "tree": {"sha": tree}, "parents": [{"sha": self.initial}]}
+            if "/comments?" in url:
+                return [{"id": 1, "issue_url": publisher.API + "/issues/1416",
+                         "html_url": publisher.WEB + "/issues/1416#issuecomment-1",
+                         "body": f"{publisher.WEB}/pull/7 main {merged}\nStatus: RELEASED\n",
+                         "user": OWNER, "author_association": "OWNER",
+                         "created_at": "2027-01-01T04:55:00Z", "updated_at": "2027-01-01T04:55:00Z"}]
+            return {"number": 1416, "repository_url": publisher.API, "comments": 1,
+                    "user": OWNER, "author_association": "OWNER"}
+        return merged, pr, read
+
+    def test_actual_git_squash_delta_and_tree_are_bound_to_formal_proof(self):
+        merged, pr, read = self.reviewed_fixture()
+        with mock.patch.object(publisher.review, "_github_review_packet_with_reader",
+                               return_value=((pr, [], [], set()), read, None)), mock.patch.object(
+            publisher.review, "evaluate", return_value=publisher.review.ReadinessResult(True, "ready", 4)
+        ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)), mock.patch.object(
+            manager, "github_gate"
+        ) as ci:
+            result = publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None))
+        self.assertEqual(result, {"sha": merged, "pr": 7, "review": 4, "owner": 1})
+        ci.assert_called_once_with(Path("/gh"), merged)
+
+    def test_unreviewed_squash_delta_cannot_reach_ci_or_publish(self):
+        merged, pr, read = self.reviewed_fixture(mismatch=True)
+        with mock.patch.object(publisher.review, "_github_review_packet_with_reader",
+                               return_value=((pr, [], [], set()), read, None)), mock.patch.object(
+            publisher.review, "evaluate", return_value=publisher.review.ReadinessResult(True, "ready", 4)
+        ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)), mock.patch.object(
+            manager, "github_gate"
+        ) as ci:
+            with self.assertRaises(manager.ReleaseError):
+                publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None))
+        ci.assert_not_called()
+
+    def test_candidate_scope_cannot_include_mcp_or_other_file(self):
+        self.runner.write_bytes(self.runner.read_bytes() + b"\n# change\n")
+        change = self.commit("change")
+        self.promote(change)
+        (self.root / "releases" / change / "tools" / "devflow_mcp.py").write_text("not runner scope")
+        with self.assertRaises(manager.ReleaseError):
+            publisher.runner_entrypoint(self.root, change)
+
+
+if __name__ == "__main__":
+    unittest.main()
