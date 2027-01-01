@@ -9,6 +9,7 @@ from dataclasses import replace
 from tools.generated_artifact_packager import package_generated_bytes
 from tools.generated_artifact_pr_bootstrap import (
     AcceptedNativeResult, BootstrapRecipe, NativeEvidenceBinding, NativeOwnerObservation,
+    PrimaryEvidenceBinding, PrimaryOwnerObservation, plan_accepted_primary_pr,
     read_accepted_native_result, plan_accepted_native_pr, plan_new_pr,
     _execute_admitted_new_pr, materialize_retained_text_candidate,
 )
@@ -210,6 +211,100 @@ class BootstrapTests(unittest.TestCase):
             key, original_hashes, terminal, snapraw, retained,
             binding, oracle, image, binding, acceptance, hashlib.sha256(oracle).hexdigest(),
             "f"*64, binding, "ABSENT"), now
+
+    def primary_observation(self):
+        # Synthetic fixture of the primary Owner schema; not real acceptance.
+        old, now = self.owner_observation()
+        key, attempt = old.stable_key, "1"*64
+        locator = {"stable_key": key, "can_execute": False,
+                   **{k: "2"*64 for k in ("proposal_sha256", "scope_sha256",
+                       "source_task_sha256", "oracle_support_manifest_sha256")}}
+        hashes = {p: hashlib.sha256(raw).hexdigest()
+                  for p, raw in old.retained_bytes.items()}
+        accepted = {p: hashes[p] for p in self.recipe.paths}
+        modules = ("tests.test_generated_artifact_pr_bootstrap",)
+        snap = {
+            "status": "PRIMARY_RETAINED_CANDIDATE_OWNER_ARTIFACT_RETAINED",
+            "stable_key": key, "source_head": HEAD, "locator": locator,
+            "source_url": "https://github.com/kinoko34077/example/issues/54#issuecomment-1",
+            "source_sha256": "3"*64, "card_id": "card-primary",
+            "result_sha256": "4"*64, "prompt_sha256": "5"*64,
+            "attempt_sha256": attempt, "original_sha256": old.source_sha256,
+            "snapshot_sha256": hashes, "candidate_sha256": accepted,
+            "changed_paths": sorted(self.recipe.paths),
+            "candidate_archive_sha256": hashlib.sha256(self.archive).hexdigest(),
+            "oracle_modules": list(modules), "effects": 0, "quality_accepted": False,
+            "can_execute": False, "can_publish": False, "can_authorize_execution": False,
+        }
+        raw = json.dumps(snap).encode()
+        binding = PrimaryEvidenceBinding(self.recipe.repository, self.recipe.repository_id,
+            self.recipe.owning_issue, self.recipe.recipe_id, HEAD, key, attempt,
+            hashlib.sha256(raw).hexdigest(), tuple(sorted(accepted.items())))
+        oracle = json.dumps({**json.loads(old.oracle_bytes), "key": key, "head": HEAD,
+            "attempt_sha256": attempt, "snapshot_sha256": binding.snapshot_sha256,
+            "oracle_modules": list(modules)}).encode()
+        observed = PrimaryOwnerObservation(key, snap["source_url"], "3"*64,
+            old.source_sha256, locator, snap["card_id"], "4"*64, "5"*64, modules,
+            raw, old.retained_bytes, binding, oracle, old.expected_oracle_image,
+            binding, old.acceptance_bytes, hashlib.sha256(oracle).hexdigest(),
+            old.observed_issue_body_sha256, binding, "ABSENT")
+        return observed, now
+
+    def primary_plan(self, observed, now, locator="1"*64):
+        return plan_accepted_primary_pr(self.api, self.recipe, HEAD, locator,
+            read_verified_owner=lambda _: observed, now=now)
+
+    def test_primary_owner_real_schema_reuses_readonly_plan(self):
+        observed, now = self.primary_observation()
+        got = self.primary_plan(observed, now)
+        self.assertEqual(got, {**self.plan(), "primary_attempt_sha256": "1"*64,
+            "oracle_receipt_sha256": hashlib.sha256(observed.oracle_bytes).hexdigest(),
+            "acceptance_receipt_sha256": hashlib.sha256(observed.acceptance_bytes).hexdigest()})
+        self.assertEqual(self.api.mutation_count, 0)
+
+    def test_primary_owner_rejects_wrong_or_unbound_source(self):
+        observed, now = self.primary_observation()
+        for changes in ({"effects": False}, {"quality_accepted": True},
+                        {"can_publish": True}, {"changed_paths": []},
+                        {"attempt_sha256": "9"*64}, {"candidate_archive_sha256": "9"*64},
+                        {"locator": {**observed.locator, "can_execute": True}}):
+            snapshot = json.dumps({**json.loads(observed.snapshot_bytes), **changes}).encode()
+            with self.subTest(changes=changes), self.assertRaises(WritebackRejected):
+                self.primary_plan(replace(observed, snapshot_bytes=snapshot), now)
+        for alternative in (None, {"accepted": True}, self.owner_observation()[0],
+            replace(observed, source_sha256="0"*64),
+            replace(observed, retained_bytes={**observed.retained_bytes, "immutable.py": b"changed"}),
+            replace(observed, prior_binding=replace(observed.prior_binding, recipe_id="wrong")),
+            replace(observed, acceptance_binding=replace(observed.acceptance_binding, attempt_sha256="9"*64)),
+            replace(observed, observed_issue_body_sha256="9"*64),
+            replace(observed, prior_observation="UNKNOWN")):
+            with self.subTest(alternative=type(alternative).__name__), self.assertRaises(WritebackRejected):
+                self.primary_plan(alternative, now)
+        for changes in ({"passed": False}, {"attempt_sha256": "9"*64},
+                        {"oracle_modules": []}, {"snapshot_sha256": "9"*64},
+                        {"network_none": False}, {"credential_mounts": True}):
+            oracle = json.dumps({**json.loads(observed.oracle_bytes), **changes}).encode()
+            with self.subTest(changes=changes), self.assertRaises(WritebackRejected):
+                self.primary_plan(replace(observed, oracle_bytes=oracle,
+                    acceptance_oracle_sha256=hashlib.sha256(oracle).hexdigest()), now)
+        with self.assertRaises(WritebackRejected):
+            self.primary_plan(observed, now, self.native_result().attempt_id)
+        self.assertEqual(self.api.mutation_count, 0)
+
+    def test_primary_owner_prior_replay_and_current_main(self):
+        observed, now = self.primary_observation()
+        self.execute()
+        n = self.api.mutation_count
+        with self.assertRaises(WritebackRejected):
+            self.primary_plan(observed, now)
+        replay = replace(observed, prior_observation="VERIFIED_REPLAY", prior_pr_number=1)
+        self.assertEqual(self.primary_plan(replay, now)["status"], "NO_OP_REPLAY")
+        with self.assertRaises(WritebackRejected):
+            self.primary_plan(replace(replay, prior_pr_number=2), now)
+        self.api.main = "9"*40
+        with self.assertRaises(WritebackRejected):
+            self.primary_plan(replay, now)
+        self.assertEqual(self.api.mutation_count, n)
 
     def test_owner_adapter_validates_exact_bytes_then_reuses_existing_planner(self):
         observed, now = self.owner_observation()
