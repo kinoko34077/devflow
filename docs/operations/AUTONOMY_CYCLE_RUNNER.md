@@ -59,6 +59,11 @@ A turn can end normally after the CLI refused some of its tool calls. The
 adapter writes `permission_denials=<count>` to stderr and, after a linear turn,
 requests a reassessment. Permissions stay as the host configured them.
 
+A headless turn that cannot read GitHub ends without work. The owner approved
+(2027-01-01) one read command for it: `--allow-devflow-read` (or
+`run_cycle(..., allow_devflow_read=True)`) allows only
+`python -B -m tools.devflow_read_cli`. It is off by default and grants no write.
+
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 
