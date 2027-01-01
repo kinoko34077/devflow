@@ -83,8 +83,19 @@ accepts other methods and can attach local files, so keep the checkout and the
 account free of anything that must not be published.
 
 The turn is also told to check the open PRs signed by its instance before new
-work and to leave merging to others. Accepting those PRs still needs a separate
-reviewer and the normal merge rules. With or without `--github-repo`, the turn
+work. The owner approved (2027-01-01) that the loop merges its own PR after a
+clean review by another system and passed checks. It does so only through
+`tools/loop_merge.py`: an open, ready `claude/` branch to `main`, signed by the
+loop, with a verified clean Codex review of the exact head, passed `verify` and
+`pr-owner-metadata`, and only adds or modifies Markdown under `docs/` or
+`features/`. Code, tests, removals, renames and everything else are left for
+another merger, because security-sensitive changes need the owner's
+confirmation and review and checks cannot tell them apart. Undo a merge with a
+revert PR. The owner decided (2027-01-01) that this Markdown includes the
+procedure and policy documents: for these self-merges the clean review and
+passed checks are enough, with no separate confirmation per change. The command is offered only when the
+runner's source checkout is separate from the checkout the turn works in. Raw
+`gh api .../merge` stays refused. With or without `--github-repo`, the turn
 after a recorded failure is told to look for unfinished changes in the checkout
 before new work.
 

@@ -310,7 +310,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
     def test_github_turn_is_told_to_follow_up_its_own_open_prs(self):
         instruction, _ = adapter._github_access("o/r", "claude-main", "run-1")
         self.assertIn("open PRs signed by instance claude-main", instruction)
-        self.assertIn("leave merging to others", instruction)
+        self.assertIn("Leave merging to others", instruction)
         self.assertIn("comment `@codex review`", instruction)
         self.assertIn("`git switch -c claude/<new-name> origin/main`", instruction)
 
