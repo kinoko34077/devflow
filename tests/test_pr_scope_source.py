@@ -230,6 +230,23 @@ class ScopeSourceTests(unittest.TestCase):
         self.append_comment(data,"Unknown untrusted content",actor=100,number=11)
         self.assertEqual(self.run_fixture(pr,data)["decision"]["transition"],"MERGE_PR")
 
+    def test_newer_session_record_holds_only_when_it_names_this_pr(self):
+        record = "Execution-Session-ID: other-work\nStatus: RUNNING\n\nScope: unrelated work; STOP there."
+        cases = (
+            (record, "OBSERVED"),
+            ("### Execution Session Record\n\n" + record, "OBSERVED"),
+            (record + f" See #{PR}0.", "OBSERVED"),
+            (record + f" Hold #{PR}.", "NEEDS_EVIDENCE"),
+            (record + f" {WEB}{REPO}/pull/{PR}", "NEEDS_EVIDENCE"),
+            (record + f" head {HEAD[:8]}", "NEEDS_EVIDENCE"),
+            ("Notes first.\n" + record, "NEEDS_EVIDENCE"),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                pr, _, data = self.fixture()
+                self.append_comment(data, body)
+                self.assertEqual(self.run_fixture(pr, data)["status"], expected)
+
     def test_newer_canonical_evidence_only_progress_not_owner_decision(self):
         for variant in ("exact", "stop", "edited", "foreign", "missing_parent",
                         "write_parent", "duplicate_parent", "edited_parent", "untrusted_parent",

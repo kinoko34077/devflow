@@ -303,8 +303,26 @@ def _evidence_only_progress_ids(rows: dict, task_ref: str) -> set[int]:
     return eligible
 
 
+_SESSION_RECORD = re.compile(
+    r"\A\s*(?:#{1,6} Execution Session Record[ \t]*\r?\n\s*)?Execution-Session-ID:[ \t]*\S")
+
+
+def _is_unrelated_session_record(body: Any, pr_ref: str, head: str) -> bool:
+    """A Session Record that never names this PR cannot change its decision.
+
+    Session Records are short-lived worker context, never Owner authority
+    (AGENTS.md). Every other kind of later comment still holds.
+    """
+    if not isinstance(body, str) or _SESSION_RECORD.match(body) is None:
+        return False
+    number = pr_ref.rsplit("#", 1)[-1]
+    named = rf"(?i)(?:#|/pull/|\bPR[ \t]*#?)0*{re.escape(number)}(?!\d)|{re.escape(head[:7])}"
+    return re.search(named, body) is None
+
+
 def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str,
-                       digest: str, refs: dict[int, tuple[str, str]], now: datetime) -> None:
+                       digest: str, refs: dict[int, tuple[str, str]], now: datetime,
+                       head: str) -> None:
     selected_id = decision["id"]
     current = rows.get(selected_id)
     _require(isinstance(current, dict) and github_issue_trust.is_trusted_issue_author(current)
@@ -335,6 +353,8 @@ def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str
                 progress_ids = _evidence_only_progress_ids(rows, task_ref)
             if number in progress_ids:
                 continue
+        if _is_unrelated_session_record(row.get("body"), pr_ref, head):
+            continue
         # A later explicit, separate PR decision with no broader blocker can
         # be ignored. Unknown prose, edits and same-PR decisions cannot.
         other = _typed_source(row)
@@ -600,7 +620,7 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
         mailbox_at = clock()
         _reconcile_mailbox(mailbox, decision_comment, task_ref=task_ref,
                            pr_ref=output["canonical_pr_ref"], digest=digest,
-                           refs=bound_refs, now=mailbox_at)
+                           refs=bound_refs, now=mailbox_at, head=head)
         current_issue = get_json(f"{_API}{owner_repo}/issues/{owner_number}")
         verify_observed_issue_identity(current_issue, owner_repo, owner_number)
         owner_at = clock()
