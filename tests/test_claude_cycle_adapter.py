@@ -538,5 +538,14 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             self.assertIsNone(adapter.classify(code, stdout))
 
 
+class LoopPullRequestMetadataTests(unittest.TestCase):
+    def test_instruction_satisfies_the_required_owner_metadata_check(self):
+        from tools.claude_cycle_adapter import _github_access
+        instruction, _ = _github_access("kinoko34077/devflow", "instance", "run")
+        for line in ("`- Owning-Issue: #<number>`", "`- Implementer-System: Claude Code`"):
+            self.assertIn(line, instruction)
+        self.assertNotIn("\n", instruction)
+
+
 if __name__ == "__main__":
     unittest.main()
