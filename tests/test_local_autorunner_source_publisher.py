@@ -197,6 +197,26 @@ class FixedPublisherTests(unittest.TestCase):
                                          repository_id=1389535500, fixed_owner=162,
                                          ci_gate=lambda *a: None)
 
+    def test_fixed_owner_profile_accepts_every_canonical_owner_declaration(self):
+        merged, pr, read = self.reviewed_fixture()
+        repository = "kinoko34077/execution-coordinator"
+        pr["base"]["repo"] = {"full_name": repository, "id": 1389535500}
+        pr["html_url"] = f"https://github.com/{repository}/pull/7"
+        for line in (f"- Owning-Issue: https://github.com/{repository}/issues/162",
+                     "Owning-Issue: #162", "- Closes #162"):
+            pr["body"] = line + "\n- Formal review required: yes\n- Different reviewer required: yes"
+            with self.subTest(line=line), mock.patch.object(
+                publisher.review, "_github_review_packet_with_reader",
+                return_value=((pr, [], [], set()), read, None)), mock.patch.object(
+                publisher.review, "evaluate", return_value=publisher.review.ReadinessResult(True, "ready", 4)
+            ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)), mock.patch.object(
+                publisher, "native_merged_receipt"
+            ):
+                result = publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None),
+                                                  repository=repository, repository_id=1389535500,
+                                                  fixed_owner=162, ci_gate=lambda *a: None)
+                self.assertEqual(result["pr"], 7)
+
     def test_unreviewed_squash_delta_cannot_reach_ci_or_publish(self):
         merged, pr, read = self.reviewed_fixture(mismatch=True)
         with mock.patch.object(publisher.review, "_github_review_packet_with_reader",

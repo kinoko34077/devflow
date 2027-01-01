@@ -20,6 +20,7 @@ import tempfile
 from tools import devflow_mcp_release_manager as release
 from tools import review_readiness as review
 from tools import pr_scope_source as scope
+from tools.control_semantic_postmerge_event import validate_pr_owner_metadata_event
 from tools.local_autorunner_release import _fixed_file
 from tools.local_github_owner_observation import observe_local_owner_account
 from tools.pr_scope_effect import native_merged_receipt
@@ -73,6 +74,7 @@ _CHECK_FAILURE_EXIT = {
     "required workflow job evidence incomplete": 11,
     "invalid required workflow job evidence": 11,
     "required main-commit verification has not succeeded": 11,
+    "invalid PR Owner declaration": 12,
     "unexpected Owner": 12,
     "required local Git or GitHub operation unavailable": 15,
     "required local Git or GitHub operation failed": 15,
@@ -162,8 +164,13 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, 
     (ci_gate or release.github_gate)(gh, sha)
     # Review, the exact merged delta and main CI admit the source. A separate
     # per-PR release record is not required; release holds stop an update.
-    if fixed_owner is not None:
-        require(review._single_field(body, "Owning-Issue")[0] == f"#{fixed_owner}", "unexpected Owner")
+    metadata = validate_pr_owner_metadata_event(
+        {"repository": {"full_name": repository, "default_branch": "main"},
+         "pull_request": pr}, repository, include_subject=True,
+    )
+    require(metadata.get("status") == "VALID", "invalid PR Owner declaration")
+    owner_repo, owner = metadata["subject"].rsplit("#", 1)
+    require(owner_repo == repository and (fixed_owner is None or int(owner) == fixed_owner), "unexpected Owner")
     return {"sha": sha, "pr": number, "review": decision.matched_review_id}
 
 
