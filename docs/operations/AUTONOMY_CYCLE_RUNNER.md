@@ -193,7 +193,9 @@ python -B -m tools.local_autorunner status --state-dir <state>
 python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-main --event status
 ```
 
-The job record holds only the exit code, not the adapter's status text.
+The job record holds only the exit code. The adapter's last status (for example
+`AUTH_BLOCKED`) and its time are in `claude-<instance>.last-status.json` in the
+state directory; a `BUSY` tick does not replace it.
 Exit 0 covers `SUCCESS`, `IDLE`, `PAUSED` and `BUSY`, so it does not show that
 a turn did any work. Success means the turn ended normally, not that the work
 was accepted.
