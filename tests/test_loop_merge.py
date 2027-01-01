@@ -137,7 +137,8 @@ class LoopMergeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as repo:
             git = lambda *a: subprocess.run(["git", "-C", repo, *a], check=True, capture_output=True)
             git("init", "-q")
-            for name in (".claude/settings.json", "d/a.txt"):
+            for name in (".claude/settings.json", "d/a.txt",
+                         "tools/loop_merge.py", "tools/review_readiness.py"):
                 Path(repo, name).parent.mkdir(exist_ok=True)
                 Path(repo, name).write_text("x")
             git("add", "-A")
@@ -146,7 +147,9 @@ class LoopMergeTests(unittest.TestCase):
             os.chdir(repo)
             try:
                 with mock.patch("builtins.print"):
-                    for path in (".", "d", "*", ".claude/settings.json", ".CLAUDE/settings.json"):
+                    for path in (".", "d", "*", ".claude/settings.json", ".CLAUDE/settings.json",
+                                 "tools/loop_merge.py", "./tools//Review_Readiness.py",
+                                 "d/../tools/loop_merge.py"):
                         self.assertEqual(loop_merge.main(
                             ["--repository", "o/r", "--remove", path]), 2, path)
                     self.assertEqual(loop_merge.main(
@@ -155,6 +158,7 @@ class LoopMergeTests(unittest.TestCase):
                 os.chdir(previous)
             self.assertFalse(Path(repo, "d/a.txt").exists())
             self.assertTrue(Path(repo, ".claude/settings.json").exists())
+            self.assertTrue(Path(repo, "tools/loop_merge.py").exists())
         _, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
         self.assertIn("loop_merge.py --repository o/r --remove *)", " ".join(argv))
         self.assertNotIn("git rm", " ".join(argv))
