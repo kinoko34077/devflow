@@ -347,7 +347,10 @@ _CYCLE_DISCOVERY = (
     "If no work is selected or the current work is complete, use live AGENTS.md, "
     "#1045, #1416 and the owning records to select the next genuine eligible task. "
     "Check active sessions and existing PRs to avoid overlap. Distinguish incomplete "
-    "discovery from no eligible work; record the reason if blocked."
+    "discovery from no eligible work; record the reason if blocked. "
+    "If the existing Work View is INCOMPLETE, inspect its "
+    "unresolved_issue_discovery.role_review_issue_numbers and titles as locators, "
+    "then verify each relevant original Issue; locators confer no TASK or execution authority."
 )
 _CYCLE_INSTRUCTIONS = {
     "LINEAR": "Continue the selected genuine work within existing authority; "
