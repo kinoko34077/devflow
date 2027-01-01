@@ -120,11 +120,14 @@ continues through its own scheduled check-ins.
 2. At each wake, read `--event status`, then `--event begin --run-id <unique>
    --generation <current>`. Start work only on `RESERVED` and follow the returned
    instruction (`LINEAR` or `REASSESS`).
-3. Report `success`, `failure` or `idle` with the reserved generation when that
-   unit of work ends.
+3. When that unit of work ends, report it with `--event success` (or `failure`,
+   `idle`) `--run-id <reserved run id> --generation <reserved generation>`.
 
-The state lives in the container. After the container is reclaimed, register
-again; the completion count and threshold start over.
+The state lives in the container. After the container is reclaimed, the old
+reservation can no longer be seen. Before registering again, check the owning
+Issue's Execution Sessions, claims and results for unfinished work or an unknown
+effect from the earlier run, and do not reissue or repeat it. The completion
+count and threshold then start over.
 
 ## Existing native Codex caller
 
