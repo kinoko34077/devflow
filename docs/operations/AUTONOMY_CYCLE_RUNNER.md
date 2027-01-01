@@ -122,6 +122,9 @@ continues through its own scheduled check-ins.
    instruction (`LINEAR` or `REASSESS`).
 3. When that unit of work ends, report it with `--event success` (or `failure`,
    `idle`) `--run-id <reserved run id> --generation <reserved generation>`.
+4. After `success`, if another eligible item is known, `begin` it at once. The
+   scheduled check-in is for resuming, not a delay between items. Waiting on CI,
+   review or a reply is not a reason to stop while independent work remains.
 
 Before reporting `idle`, check all of these; no new comment and no waiting
 review is not enough on its own:
