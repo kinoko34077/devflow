@@ -496,7 +496,8 @@ def resolve_goal_context(
         *,
         invalid_supersedes_ref: str | None = None,
     ) -> None:
-        conflicting_refs = sorted(set(refs))
+        previous = effective.get((key, scope), {})
+        conflicting_refs = sorted(set(refs) | set(previous.get("conflicting_claim_refs", [])))
         for item in history:
             if (
                 item["claim_ref"] in conflicting_refs
