@@ -132,6 +132,9 @@ def _github_access(repository, instance, run_id, cwd=None):
         # Without it the review gate cannot name the implementer, so no PR merges.
         "`- Implementer-Model: unknown`. "
         # A checkout left on a squash-merged branch would carry old commits into the next PR.
+        # Check-run output is empty; the failure text is only in the job log.
+        "To see why a check failed, take the run id from its details_url and run `gh run view --repo "
+        + repository + " <run-id> --log-failed`. "
         "Start each new change with `git fetch origin main`, then "
         "`git switch -c claude/<new-name> origin/main`. "
         # Codex reviews a new PR by itself, but not a later push.
@@ -147,6 +150,8 @@ def _github_access(repository, instance, run_id, cwd=None):
         # Only where results are read and written; never settings, Actions or refs.
         *("Bash(gh api repos/" + repository + "/" + area + "*)"
           for area in ("issues", "pulls", "commits")),
+        # CI logs, read only (owner decision 2027-01-01).
+        "Bash(gh run view --repo " + repository + " *)",
         "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git fetch *)",
         "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)",
         "Bash(git push -u origin claude/*)",
@@ -161,6 +166,9 @@ def _github_access(repository, instance, run_id, cwd=None):
         "Bash(gh api *DELETE*)", "Bash(gh api */merge*)",
         # A dot segment would leave the allowed area.
         "Bash(gh api *..*)",
+        # A later repository option would replace the allowed one.
+        "Bash(gh run view --repo " + repository + " * --repo*)",
+        "Bash(gh run view --repo " + repository + " * -R*)",
         # A bare `Edit` allow also covers paths outside the checkout.
         *([_source_deny_rule()] if command else []),
     ]

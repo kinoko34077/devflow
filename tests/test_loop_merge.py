@@ -109,6 +109,13 @@ class LoopMergeTests(unittest.TestCase):
         # Only the review itself is still missing.
         self.assertEqual(result.reason, "No formal review provenance found", body)
 
+    def test_failed_ci_logs_are_readable_for_this_repository_only(self):
+        _, argv = adapter._github_access("o/r", "claude-main", "run-1")
+        denied = argv[argv.index("--disallowedTools"):]
+        self.assertIn("Bash(gh run view --repo o/r *)", argv)
+        self.assertIn("Bash(gh run view --repo o/r * --repo*)", denied)
+        self.assertIn("Bash(gh run view --repo o/r * -R*)", denied)
+
     def test_command_names_the_runners_interpreter(self):
         command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
         self.assertTrue(command.startswith(Path(sys.executable).as_posix() + " -B "))
