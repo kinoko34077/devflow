@@ -38,6 +38,12 @@ class RecentIssueTests(unittest.TestCase):
         self.assertFalse(result["can_authorize_execution"])
         self.assertFalse(result["atomic_snapshot"])
 
+    def test_repository_identity_is_case_insensitive(self):
+        reader, issue, _ = self.reader(3)
+        with patch.object(reader, "get_issue", return_value=issue):
+            result = reader.read_recent_issue("kinoko34077/DevFlow", 1416, limit=20)
+        self.assertEqual([row["id"] for row in result["comments"]], [1, 2, 3])
+
     def test_empty_and_complete_windows(self):
         for count in (0, 4):
             reader, issue, calls = self.reader(count)
