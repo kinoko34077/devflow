@@ -17,6 +17,11 @@ run did and report it with `local_autorunner cycle --event success|failure`.
 Until then every later invocation exits non-zero with UNKNOWN_RESERVED, so a
 fixed job keeps showing the stall; an overlapping live run is BUSY, exit 0.
 
+The latest turn's CLI output, when there is any, is kept as
+`claude-<instance>.last-result.json` in the state directory, replacing the
+previous one. It may hold private source text, so keep it out of Git and public
+records. A killed adapter retains nothing.
+
 A `--cloud` follow-up only acknowledges queueing, so it is never proof of a
 finished turn and is not supported here.
 
@@ -195,6 +200,20 @@ def _used_only(stdout, model):
     return type(usage) is dict and list(usage) == [model]
 
 
+def _retain(state_dir, instance, run_id, stdout):
+    """Keep the latest CLI output so an answer or unknown outcome can be read.
+
+    Best effort: a failed write never changes how the run is recorded.
+    """
+    if not stdout:
+        return
+    try:
+        runner.save(state_dir / ("claude-" + instance + ".last-result.json"),
+                    {"run_id": run_id, "stdout": stdout})
+    except OSError:
+        print("result_not_retained=%s" % run_id, file=sys.stderr)
+
+
 def _launch(argv, cwd, env=None):
     done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                           env=None if env is None else {**os.environ, **env},
@@ -331,6 +350,8 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         denied = []
         try:
             result = launch(argv, cwd, *extra)
+            # Before classifying: an unknown outcome needs the output most.
+            _retain(state_dir, instance, run_id, result[1])
             outcome = classify(*result)
             expired = outcome == "failure" and _login_expired(*result)
             if outcome == "success":
