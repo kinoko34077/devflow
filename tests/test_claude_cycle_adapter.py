@@ -242,11 +242,17 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(answer, answer, max_runs=None), "IDLE")
         self.assertEqual(self.state()["linear_completed"], 0)
 
+    def test_reassessment_without_following_work_is_not_repeated(self):
+        hold = (0, json.dumps({"type": "result", "subtype": "success",
+                               "is_error": False, "result": "CYCLE_HOLD"}), "")
+        self.assertEqual(self.run_cycle(hold, OK, hold, max_runs=None), "IDLE")
+        self.assertEqual(len(self.calls), 3)
+
     def test_work_found_by_the_reassessment_continues_the_loop(self):
         hold = (0, json.dumps({"type": "result", "subtype": "success",
                                "is_error": False, "result": "CYCLE_HOLD"}), "")
-        self.assertEqual(self.run_cycle(hold, OK, hold, hold, max_runs=None), "IDLE")
-        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.run_cycle(hold, OK, OK, hold, hold, max_runs=None), "IDLE")
+        self.assertEqual(len(self.calls), 5)
 
     def test_bounded_hold_does_not_count_as_linear_progress(self):
         hold = (0, json.dumps({"type": "result", "subtype": "success",
