@@ -29,13 +29,13 @@ manual or stopped ends the loop before the next run.
 """
 import argparse
 import json
+from functools import partial
 import itertools
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 import uuid
 
 from tools import local_autorunner as runner
@@ -50,17 +50,8 @@ _IDLE_INSTRUCTION = (
     "as the final response. Do not use that response after completing work."
 )
 
-
-
-def _command(state_dir, instance, event, **kwargs):
-    # state.lock is held only for one short read/write; the contract says retry.
-    deadline = time.monotonic() + 5
-    while True:
-        result = runner.cycle_command(state_dir, instance, event, **kwargs)
-        # BUSY with "state" means a run is already reserved, not a lock clash.
-        if result["status"] != "BUSY" or "state" in result or time.monotonic() >= deadline:
-            return result
-        time.sleep(0.05)
+# Wait only for the shared state lock, never for an active reservation.
+_command = partial(runner.cycle_command, lock_timeout=5)
 
 
 _LOGIN_EXPIRED = "Failed to authenticate: this login reached its time limit and cannot be renewed."

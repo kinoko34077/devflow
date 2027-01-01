@@ -23,7 +23,8 @@ from tools import local_autorunner as runner
 from tools.generated_artifact_packager import SOURCE_REPLACEMENT_OUTPUT_SCHEMA
 
 
-def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False):
+def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
+                   advisory_reassessment=False, result_raw: bytes | None = None):
     """Classify one completed native CLI turn, or None for unproven terminal.
 
     An explicit no-work response doesn't advance the shared progress count.
@@ -37,8 +38,9 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False):
                 if line.strip()]
     except (UnicodeError, ValueError, RecursionError):
         return None
-    if type(source_replacement) is not bool:
-        raise ValueError("source_replacement must be boolean")
+    if (type(source_replacement) is not bool or type(advisory_reassessment) is not bool
+            or (source_replacement and advisory_reassessment)):
+        raise ValueError("invalid native terminal format")
     if not rows or any(type(row) is not dict for row in rows):
         return None
     started = [row for row in rows if row.get("type") == "thread.started"]
@@ -49,7 +51,7 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False):
             or not started[0]["thread_id"] or len(turns) != 1 or len(terminal) != 1
             or rows[-1] is not terminal[0]):
         return None
-    if source_replacement and any(
+    if (source_replacement or advisory_reassessment) and any(
             str(row.get("type", "")).startswith("item.")
             and (type(row.get("item")) is not dict
                  or row["item"].get("type") not in ("agent_message", "reasoning"))
@@ -66,6 +68,16 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False):
     if not messages or type(messages[-1].get("text")) is not str:
         return None
     final = messages[-1]["text"].strip()
+    if advisory_reassessment:
+        # The read-only advisory has an exact native final output file, not
+        # an edit candidate. Its transport success is not semantic acceptance.
+        if type(result_raw) is not bytes:
+            return None
+        try:
+            if result_raw.decode("utf-8").strip() != final:
+                return None
+        except UnicodeError:
+            return None
     if final == "CYCLE_HOLD":
         return "idle"
     if source_replacement:
@@ -250,7 +262,8 @@ def _read_attempt_file(path: Path, *, sync=False):
 
 
 def _terminal_receipt(run_id, generation, source_digest, prompt_digest, kind,
-                      raw, result_raw, returncode, event, observed_finished_at):
+                      raw, result_raw, returncode, event, observed_finished_at,
+                      *, advisory_reassessment=False):
     return {
         "run_id": run_id, "generation": generation, "kind": kind,
         "model": _NATIVE_MODEL, "source_prompt_sha256": source_digest,
@@ -258,18 +271,20 @@ def _terminal_receipt(run_id, generation, source_digest, prompt_digest, kind,
         "result_sha256": hashlib.sha256(result_raw).hexdigest() if result_raw is not None else None,
         "returncode": returncode, "outcome": event or "unknown",
         "observed_finished_at": observed_finished_at,
+        **({"advisory_reassessment": True} if advisory_reassessment else {}),
     }
 
 
 def read_retained_native_terminal(state_dir: Path, *, run_id: str, generation: int,
-                                  prepared_sha256: str, expected_receipt_sha256: str | None = None):
+                                  prepared_sha256: str, expected_receipt_sha256: str | None = None,
+                                  advisory_reassessment: bool = False):
     """Read exact historical terminal evidence; never relaunch or mutate cycle.
 
     The Owner supplies the original approved source digest and run identity.
     This does not grant authority or accept a source candidate, and does not
     depend on the current cycle's possibly superseded last event.
     """
-    if (not state_dir.is_absolute() or
+    if (not state_dir.is_absolute() or type(advisory_reassessment) is not bool or
             type(run_id) is not str or not runner._CYCLE_RUN.fullmatch(run_id)
             or type(generation) is not int or generation < 1
             or type(prepared_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", prepared_sha256) is None
@@ -309,13 +324,18 @@ def read_retained_native_terminal(state_dir: Path, *, run_id: str, generation: i
         kind = reserved.get("kind")
         expected_reservation = {"run_id": run_id, "generation": generation, "kind": kind,
             "source_prompt_sha256": prepared_sha256, "prompt_sha256": prompt_digest,
-            "model": _NATIVE_MODEL}
-        if kind not in ("LINEAR", "REASSESS") or reserved != expected_reservation:
+            "model": _NATIVE_MODEL,
+            **({"advisory_reassessment": True} if advisory_reassessment else {})}
+        if (kind not in ("LINEAR", "REASSESS") or reserved != expected_reservation
+                or (advisory_reassessment and kind != "REASSESS")):
             return {"status": "UNKNOWN"}
-        event = native_outcome(raw, receipt["returncode"], source_replacement=True)
+        event = native_outcome(raw, receipt["returncode"],
+                               source_replacement=not advisory_reassessment,
+                               advisory_reassessment=advisory_reassessment, result_raw=result_raw)
         expected = _terminal_receipt(run_id, generation, prepared_sha256, prompt_digest,
                                      kind, raw, result_raw, receipt["returncode"], event,
-                                     receipt["observed_finished_at"])
+                                     receipt["observed_finished_at"],
+                                     advisory_reassessment=advisory_reassessment)
         if receipt != expected:
             return {"status": "UNKNOWN"}
         return {"status": "RETAINED_NATIVE_TERMINAL_EVIDENCE", "receipt": receipt,
@@ -330,6 +350,7 @@ def run_authorized_source_once(
     state_dir: Path, instance: str, *, run_id: str, generation: int,
     prepared_source: str, prepared_sha256: str, codex: str,
     revalidate_authority: Callable[[str, int, str, str], bool],
+    advisory_reassessment: bool = False,
 ):
     """Run one existing, separately approved native source replacement request.
 
@@ -339,7 +360,11 @@ def run_authorized_source_once(
     revalidator for that run/generation/digest/model. That callback is invoked
     once immediately before native launch, after local reservation/evidence
     retention. This function never acquires a grant or claims work.
-    Participation must already be auto. Each run has a private exclusive
+    Participation must already be auto. Explicit advisory_reassessment uses
+    the same existing read-only native caller for a due REASSESS only, with
+    plain advice rather than source edits; it grants no quality acceptance.
+    The default structured source-replacement contract remains unchanged.
+    Each run has a private exclusive
     evidence directory under the same state root; do not use a different run ID
     to retry the same request. Unknown terminal evidence remains reserved.
     """
@@ -353,7 +378,8 @@ def run_authorized_source_once(
             or type(run_id) is not str or not runner._CYCLE_RUN.fullmatch(run_id)
             or type(generation) is not int or generation < 0
             or type(prepared_source) is not str or not prepared_source.strip()
-            or not callable(revalidate_authority)):
+            or not callable(revalidate_authority)
+            or type(advisory_reassessment) is not bool):
         raise ValueError("invalid trusted native source request")
     source_digest = hashlib.sha256(prepared_source.encode("utf-8")).hexdigest()
     if source_digest != prepared_sha256:
@@ -371,6 +397,11 @@ def run_authorized_source_once(
         return {"status": "BUSY"}
     if current["mode"] != "auto":
         return {"status": "PAUSED"}
+    if advisory_reassessment and observed["next_kind"] != "REASSESS":
+        return {"status": "REASSESS_NOT_DUE"}
+    # At the observed generation, due REASSESS cannot become LINEAR without
+    # a new reservation (generation advances). The existing begin CAS owns
+    # that selection; no second state mechanism is needed.
     # The local subscription route must not inherit an alternate API/token provider.
     if any(os.environ.get(name) for name in (
             "ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE")):
@@ -382,11 +413,20 @@ def run_authorized_source_once(
     if reserved["status"] != "RESERVED":
         return reserved
     active_generation = reserved["state"]["active"]["generation"]
-    prompt = (reserved["instruction"] + "\nSource proposal only: do not use tools or "
-              "inspect local files. Use the supplied exact source data. The supplied original "
-              "digests were computed by the caller; copy them, do not attempt to recalculate "
-              "them. The existing materializer verifies actual bytes.\n" +
-              prepared_source).encode("utf-8")
+    if advisory_reassessment and reserved["kind"] != "REASSESS":
+        return {"status": "UNKNOWN_RESERVED", "run_id": run_id,
+                "generation": active_generation}
+    if advisory_reassessment:
+        instructions = ("\nRead-only reassessment only: do not use tools or inspect local files. "
+                        "Use the supplied exact evidence to return your decision and reasons as text. "
+                        "If no eligible decision or work can be determined, return exactly CYCLE_HOLD. "
+                        "Do not claim authority, quality acceptance, publication or completed edits.\n")
+    else:
+        instructions = ("\nSource proposal only: do not use tools or "
+                        "inspect local files. Use the supplied exact source data. The supplied original "
+                        "digests were computed by the caller; copy them, do not attempt to recalculate "
+                        "them. The existing materializer verifies actual bytes.\n")
+    prompt = (reserved["instruction"] + instructions + prepared_source).encode("utf-8")
     prompt_digest = hashlib.sha256(prompt).hexdigest()
     context = {"run_id": run_id, "generation": active_generation,
                "evidence_dir": str(evidence), "prompt_sha256": prompt_digest}
@@ -394,12 +434,14 @@ def run_authorized_source_once(
         evidence.mkdir(mode=0o700)
         _sync_directory(state_dir)
         _write_retained(evidence / "prompt.txt", prompt)
-        _write_retained(evidence / "schema.json", json.dumps(
-            SOURCE_REPLACEMENT_OUTPUT_SCHEMA, ensure_ascii=False).encode("utf-8"))
+        if not advisory_reassessment:
+            _write_retained(evidence / "schema.json", json.dumps(
+                SOURCE_REPLACEMENT_OUTPUT_SCHEMA, ensure_ascii=False).encode("utf-8"))
         runner.save(evidence / "reservation.json", {
             "run_id": run_id, "generation": active_generation, "kind": reserved["kind"],
             "source_prompt_sha256": source_digest, "prompt_sha256": prompt_digest,
             "model": _NATIVE_MODEL,
+            **({"advisory_reassessment": True} if advisory_reassessment else {}),
         })
     except FileExistsError:
         # Prior evidence raced with reservation. Never launch or clear it blindly.
@@ -427,8 +469,10 @@ def run_authorized_source_once(
     result_path = evidence / "result.json"
     args = [codex, "-a", "never", "-c", 'web_search="disabled"',
             "exec", "--model", _NATIVE_MODEL, "--sandbox", "read-only",
-            "--skip-git-repo-check", "--ephemeral", "--json", "--output-schema",
-            str(evidence / "schema.json"), "-o", str(result_path), "-"]
+            "--skip-git-repo-check", "--ephemeral", "--json"]
+    if not advisory_reassessment:
+        args.extend(["--output-schema", str(evidence / "schema.json")])
+    args.extend(["-o", str(result_path), "-"])
     try:
         with events_path.open("xb") as stdout, (evidence / "stderr.txt").open("xb") as stderr:
             completed = subprocess.run(args, cwd=evidence, input=prompt, stdout=stdout,
@@ -446,10 +490,13 @@ def run_authorized_source_once(
     try:
         raw = _read_attempt_file(events_path)
         result_raw = _read_attempt_file(result_path, sync=True) if os.path.lexists(result_path) else None
-        event = native_outcome(raw, completed.returncode, source_replacement=True)
+        event = native_outcome(raw, completed.returncode,
+                               source_replacement=not advisory_reassessment,
+                               advisory_reassessment=advisory_reassessment, result_raw=result_raw)
         receipt = _terminal_receipt(run_id, active_generation, source_digest, prompt_digest,
                                     reserved["kind"], raw, result_raw, completed.returncode, event,
-                                    datetime.now(timezone.utc).isoformat())
+                                    datetime.now(timezone.utc).isoformat(),
+                                    advisory_reassessment=advisory_reassessment)
         receipt_bytes = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
         _write_retained(evidence / "terminal-receipt.json", receipt_bytes)
         _sync_directory(evidence)
