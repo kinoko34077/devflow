@@ -148,6 +148,15 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertNotIn("\n", argument)
                 self.assertNotIn("\r", argument)
 
+    def test_devflow_read_is_one_opt_in_command(self):
+        self.assertEqual(self.run_cycle(OK), "SUCCESS")
+        self.assertFalse(any("allowedTools" in arg for arg in self.calls[-1]))
+        self.assertEqual(self.run_cycle(OK, allow_devflow_read=True), "SUCCESS")
+        argv = self.calls[-1]
+        self.assertEqual([arg for arg in argv if "allowedTools" in arg],
+                         ["--allowedTools=Bash(python -B -m tools.devflow_read_cli:*)"])
+        self.assertIn("tools.devflow_read_cli", argv[2])
+
     def test_continuous_cli_is_explicit(self):
         args = ["--state-dir", str(self.root), "--instance", "claude",
                 "--claude", "/bin/claude", "--cwd", str(self.root)]

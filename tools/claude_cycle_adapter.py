@@ -20,7 +20,8 @@ fixed job keeps showing the stall; an overlapping live run is BUSY, exit 0.
 A `--cloud` follow-up only acknowledges queueing, so it is never proof of a
 finished turn and is not supported here.
 
-The adapter adds no permission, model, credential or schedule of its own.
+The adapter adds no permission, model, credential or schedule of its own, except
+the single read command named by --allow-devflow-read.
 An instance may pin one with both --model (full ID) and --effort; see
 `_pin_environment` and `_used_only`.
 Register the instance first (`cycle --event mode --participation auto`).
@@ -50,6 +51,10 @@ _IDLE_INSTRUCTION = (
     "reason in the owning record when possible, then return exactly CYCLE_HOLD "
     "as the final response. Do not use that response after completing work."
 )
+
+# Opt-in, owner-approved read access for a headless turn: this one command only.
+_DEVFLOW_READ_TOOL = "--allowedTools=Bash(python -B -m tools.devflow_read_cli:*)"
+_DEVFLOW_READ_HINT = " Read GitHub with python -B -m tools.devflow_read_cli; run it as a single command."
 
 # Wait only for the shared state lock, never for an active reservation.
 _command = partial(runner.cycle_command, lock_timeout=5)
@@ -263,7 +268,7 @@ def approved_auth(claude, cwd):
 
 
 def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, auth_check=approved_auth,
-              model=None, effort=None):
+              model=None, effort=None, allow_devflow_read=False):
     """Run up to max_runs successive turns and return the last status.
 
     One adapter per instance holds an OS lock for as long as it runs, so a
@@ -282,12 +287,13 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
         return "BUSY"
     try:
         return _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
-                           model, effort)
+                           model, effort, allow_devflow_read)
     finally:
         runner.release(lock)
 
 
-def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort):
+def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort,
+                allow_devflow_read):
     status = "NOT_STARTED"
     for _ in (itertools.count() if max_runs is None else range(max_runs)):
         observed = _command(state_dir, instance, "status")
@@ -312,7 +318,11 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         generation = reserved["state"]["active"]["generation"]
         instruction = reserved["instruction"]
         instruction += _IDLE_INSTRUCTION
+        if allow_devflow_read:
+            instruction += _DEVFLOW_READ_HINT
         argv = [claude, "-p", instruction, "--output-format", "json"]
+        if allow_devflow_read:
+            argv.append(_DEVFLOW_READ_TOOL)
         extra = ()
         if model is not None:
             argv += ["--model", model, "--effort", effort]
@@ -370,6 +380,8 @@ def main(argv=None):
     limit.add_argument("--continuous", action="store_true", help="Continue after each success until stopped or blocked")
     p.add_argument("--model", help="Full model ID to pin for this instance; requires --effort")
     p.add_argument("--effort", choices=_EFFORTS, help="Effort to pin; requires --model")
+    p.add_argument("--allow-devflow-read", action="store_true",
+                   help="Allow the turn to run python -B -m tools.devflow_read_cli")
     args = p.parse_args(argv)
     if (args.model is None) != (args.effort is None) or args.model is not None and not _MODEL_ID.fullmatch(args.model):
         p.error("--model (full ID) and --effort must be given together")
@@ -383,7 +395,8 @@ def main(argv=None):
         p.error("invalid --claude, --cwd or --max-runs")
     status = run_cycle(state_dir, args.instance, args.claude, str(args.cwd),
                        max_runs=None if args.continuous else args.max_runs,
-                       model=args.model, effort=args.effort)
+                       model=args.model, effort=args.effort,
+                       allow_devflow_read=args.allow_devflow_read)
     print(json.dumps({"status": status}))
     return 0 if status in ("SUCCESS", "PAUSED", "BUSY", "IDLE") else 1
 

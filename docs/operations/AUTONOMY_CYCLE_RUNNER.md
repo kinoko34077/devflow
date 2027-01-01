@@ -62,6 +62,11 @@ them. A headless turn cannot answer a permission prompt: unless the host already
 allows the reads and writes the work needs, it ends as a hold (#541
 c8278735678).
 
+A headless turn that cannot read GitHub ends without work. The owner approved
+(2027-01-01) one read command for it: `--allow-devflow-read` (or
+`run_cycle(..., allow_devflow_read=True)`) allows only
+`python -B -m tools.devflow_read_cli`. It is off by default and grants no write.
+
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 
