@@ -126,6 +126,14 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             runner.cycle_command(self.root, "claude", "idle", run_id="x", generation=1,
                                  reassess_on_success=True)
 
+    def test_hold_after_a_refused_call_is_not_reported_as_plain_idle(self):
+        stalled = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                  "result": adapter._IDLE_RESULT,
+                                  "permission_denials": [{"tool_name": "Bash"}]}), "")
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(stalled), "IDLE_DENIED")
+        self.assertIsNone(self.state()["active"])
+
     def test_reassessment_survives_contention_on_a_separate_request(self):
         denied = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False,
                                  "permission_denials": [{"tool_name": "Bash"}]}), "")
