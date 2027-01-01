@@ -1459,6 +1459,11 @@ class BootstrapExecutor:
             resources,
             lambda: self._comment(context, "\n".join(done_lines)),
         )
+        try:
+            self.devflow_api.close_issue(context.devflow_repo, context.request_issue_number)
+        except GitHubApiError:
+            # DONE is already recorded; an open request is only untidy.
+            print("repository-bootstrap: request left open after DONE")
         return BootstrapResult(
             repository_url=repository_url,
             head_sha=head_sha,
@@ -1767,6 +1772,15 @@ class GitHubApi:
         if not isinstance(result, dict):
             raise GitHubApiError("create Issue returned malformed response")
         return result
+
+    def close_issue(self, full_name: str, issue_number: int) -> None:
+        if not isinstance(issue_number, int) or issue_number <= 0:
+            raise BootstrapError("Issue number must be a positive integer")
+        self._request(
+            "PATCH",
+            f"/repos/{self._repo_path(full_name)}/issues/{issue_number}",
+            {"state": "closed", "state_reason": "completed"},
+        )
 
     def comment_issue(self, full_name: str, issue_number: int, body: str) -> dict[str, Any]:
         if not isinstance(issue_number, int) or issue_number <= 0:

@@ -471,7 +471,7 @@ following are true:
 2. the Control title is exactly `[REPO] <name>`, it is open, and it is unique;
 3. the Control contains one valid `repository-bootstrap-control.v1` provenance
    block, or the canonical legacy generated-Control provenance text;
-4. the referenced open `[REPO CREATE] <name>` request is in the exact devflow
+4. the referenced `[REPO CREATE] <name>` request, open or closed as completed, is in the exact devflow
    repository, its author has an allowlisted numeric user ID with supplied-login
    consistency checked (`author_association` is supplementary only), and contains
    one valid `repository-bootstrap.v1` payload for the same target with
@@ -542,7 +542,7 @@ For a trusted valid request:
 6. observe actual default-branch head SHA;
 7. ensure requested repository-local Issues by stable request-local keys;
 8. ensure exactly one devflow `[REPO] <name>` Control when managed;
-9. record `DONE`, actual SHA and canonical links on the request.
+9. record `DONE`, actual SHA and canonical links on the request, then close it as completed. A closed request does not start the workflow; reopen it to replay.
 
 The Control's Audit SHA is the observed accepted bootstrap head, never a guessed/pending SHA.
 
