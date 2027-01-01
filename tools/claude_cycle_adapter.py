@@ -269,10 +269,9 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     if (model is None) != (effort is None) or model is not None and (
             not _MODEL_ID.fullmatch(model) or effort not in _EFFORTS):
         raise ValueError("invalid model pin")
-    # Validates the instance name before it becomes part of a file name.
-    observed = _command(state_dir, instance, "status")
-    if observed["status"] != "OBSERVED":
-        return observed["status"]
+    # Validate before constructing the lock path. Observe cycle state only
+    # after acquiring the adapter lock, in _run_locked.
+    runner.validate_cycle_instance(instance)
     lock = runner.acquire(state_dir / ("claude-" + instance + ".lock"))
     if lock is None:
         return "BUSY"
