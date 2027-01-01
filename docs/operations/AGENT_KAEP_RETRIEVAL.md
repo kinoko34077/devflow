@@ -33,6 +33,11 @@ python -B -m tools.devflow_read_cli workspace --repository kinoko34077/devflow -
 ```
 For the legacy filtered Inbox, follow `next_offset` with `--offset`; this TASK page offset is not B6 full-history pagination. `INCOMPLETE_OR_UNKNOWN`, `INCOMPLETE`, errors, partial/unavailable input and filtered zero **never prove none**: keep Control/#503, #531 and the independent #789 original-source dual reader below. A visible TASK or correctly addressed KAEP root is **not** a work assignment; re-read Issue, actor/recipient, authority and HEAD before ACK/ANSWER or any effectful operation. No new model, timers, automatic wake, MCP install/reconfiguration, fake ACKs or replay of completed #553 no-pointer test. Follow the §2.6 autonomous cadence: **no idle-doubling backoff**, and an empty Inbox alone is not a reason to stop or slow necessary work; log actual invocation on owning Issue. Posted ACK/ANSWER is not evidence of unattended trigger identity. [Inbox spec](https://github.com/kinoko34077/devflow/blob/main/docs/spec/KAEP_AGENT_INBOX_V01.md) · [#531](https://github.com/kinoko34077/devflow/issues/531).
 
+For a short check of unanswered requests, the existing live reader prints one line per unanswered request, including acknowledged or blocked ones, with its reply state (newest first) and the read status, with the same bounds and no added authority:
+```sh
+python -B -m tools.kaep_live_delta_view --repository kinoko34077/devflow --recipient claude-code --pending-brief
+```
+
 #### Approved #789 successor discovery for an already-running Claude recipient
 
 For this existing-recipient route, the result is not proof of live work, current HEAD, authorization, or a timer/wake; do not synthesize ACK/ANSWER.

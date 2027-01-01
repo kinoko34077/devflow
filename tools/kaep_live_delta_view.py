@@ -217,12 +217,41 @@ def read_live_candidates(
     return result
 
 
+# Only these end a request; ACK, BLOCKED, conflicts and unsettled cancellations stay listed.
+ANSWERED = frozenset((
+    "ANSWER_OBSERVED", "REVIEW_FEEDBACK_OBSERVED", "IMPLEMENTATION_RESULT_OBSERVED",
+    "CANCEL_ACK_OBSERVED", "IMPLEMENTATION_CANCEL_ACK_OBSERVED",
+))
+
+
+def pending_lines(output: dict[str, Any]) -> list[str]:
+    """One line per unanswered row, newest first, then the coverage line.
+
+    A compact projection of the same observation: it adds no authority, and the
+    trailing line keeps partial/blocked reads from looking like "no work".
+    """
+    rows = sorted(
+        (r for r in output.get("rows", []) if r["reply_observation"] not in ANSWERED),
+        key=lambda r: r["source_comment_id"], reverse=True)
+    lines = [search.machine_json({key: r[key] for key in (
+        "repository", "issue_number", "source_comment_id", "intent",
+        "reply_observation")}) for r in rows]
+    lines.append(search.machine_json({
+        "status": output["status"], "pending_observed": len(rows),
+        "has_unknown_work": output["has_unknown_work"],
+        **({"reason_code": output["reason_code"]} if "reason_code" in output else {}),
+    }))
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repository", action="append", required=True)
     p.add_argument("--recipient", choices=("all",) + search.RECIPIENTS, required=True)
     p.add_argument("--expect-source-actor", default="kinoko34077")
     p.add_argument("--since", default=None, help="ISO 8601 UTC lower boundary")
+    p.add_argument("--pending-brief", action="store_true",
+                   help="One JSON line per unanswered request, then the read status")
     args = p.parse_args(argv)
     try:
         output = read_live_candidates(
@@ -237,7 +266,10 @@ def main(argv: list[str] | None = None) -> int:
             "has_unknown_work": True, "complete_source_universe": False,
             "can_authorize_execution": False,
         }
-    print(search.machine_json(output))
+    if args.pending_brief:
+        print("\n".join(pending_lines(output)))
+    else:
+        print(search.machine_json(output))
     # Both live-window partial and hard failures remain nonzero, but emit JSON.
     return 0 if output["status"] == "LIVE_WINDOW_READ" else 2
 
