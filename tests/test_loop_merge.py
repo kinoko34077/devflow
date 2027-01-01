@@ -23,7 +23,8 @@ def pr(**over):
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
                   files=("docs/a.md",), status="modified",
-                  mode="100644", threads=(), ready_again=True, comparison_base="b" * 40):
+                  mode="100644", threads=(), ready_again=True, comparison_base="b" * 40, mains=("b" * 40,) * 2):
+        tips = list(mains)
         calls = []
 
         def run(argv):
@@ -39,6 +40,8 @@ class LoopMergeTests(unittest.TestCase):
                 return {"data": {"repository": {"pullRequest": {"reviewThreads": page}}}}
             if argv[0].endswith("/commits/" + SHA):
                 return {"commit": {"message": "x\n\n" + SIGNED}}
+            if argv[0].endswith("/git/ref/heads/main"):
+                return {"object": {"sha": tips.pop(0)}}
             if "check-runs" in argv[0]:
                 return {"check_runs": [
                     {"id": i, "name": n, "conclusion": check, "app": {"slug": "github-actions"}}
@@ -46,7 +49,7 @@ class LoopMergeTests(unittest.TestCase):
             if "/git/trees/" in argv[0]:
                 return {"truncated": False, "tree": [{"path": f, "mode": mode} for f in files]}
             if "/compare/" in argv[0]:
-                self.assertTrue(argv[0].endswith("b" * 40 + "..." + SHA))
+                self.assertTrue(argv[0].endswith("..." + SHA))
                 return {"base_commit": {"sha": comparison_base},
                         "files": [{"filename": f, "status": status} for f in files]}
             if "/files" in argv[0]:
@@ -72,7 +75,7 @@ class LoopMergeTests(unittest.TestCase):
     def test_refuses_everything_else(self):
         cases = [
             {"ready": False}, {"matched": None}, {"check": "failure"},
-            {"comparison_base": "c" * 40}, {"pull": pr(base={"ref": "main"})},
+            {"comparison_base": "c" * 40}, {"mains": ("",)},
             {"files": (".github/workflows/x.yml",)}, {"files": ("tools/a.py",)}, {"files": ("tests/test_a.py",)}, {"status": "renamed"}, {"mode": "120000"},
             {"pull": pr(body=SIGNED.replace("claude-main", "claude-other"))},
             {"pull": pr(draft=True)}, {"pull": pr(body="unsigned")},
@@ -81,6 +84,14 @@ class LoopMergeTests(unittest.TestCase):
             with self.subTest(case=str(case)):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+
+    def test_the_comparison_follows_main_not_the_pull_requests_old_base(self):
+        # pr() still reports the old base; only the ref says where main is now.
+        outcome, merged = self.run_merge(mains=("c" * 40,) * 2, comparison_base="c" * 40,
+                                         pull=pr(base={"ref": "main", "sha": "a" * 40}))
+        self.assertEqual(outcome["verdict"], "MERGED")
+        outcome, merged = self.run_merge(mains=("b" * 40, "c" * 40))
+        self.assertEqual((outcome["reasons"], merged), (["CHANGED_WHILE_ADMITTING"], []))
 
     def test_a_verdict_that_changes_while_listing_threads_resolves_nothing(self):
         outcome, merged = self.run_merge(

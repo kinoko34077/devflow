@@ -65,7 +65,8 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
             reasons.append("CHECK_NOT_PASSED:" + name)
     # Pull files are mutable even after the review packet was read. Compare
     # immutable commits using the same three-dot semantics as a pull request.
-    base = str((pr.get("base") or {}).get("sha") or "")
+    # pr.base.sha does not follow main, so read the ref the squash will land on.
+    base = str(run([root + "/git/ref/heads/main"])["object"]["sha"] or "")
     if not all(len(v) == 40 and all(c in "0123456789abcdef" for c in v) for v in (base, sha)):
         return sha, reasons + ["INVALID_COMPARISON"]
     comparison = run([root + "/compare/" + base + "..." + sha])
@@ -124,9 +125,9 @@ def merge(repository, instance, number, *, run=_gh, readers=None):
     if reasons:
         return {"verdict": "BLOCK", "reasons": reasons, "head": sha}
     threads = _open_codex_threads(repository, number, run)
-    # Judge again after listing: a push or review in between must not have its
-    # findings resolved under the earlier verdict.
-    if threads and blockers(repository, instance, number, run=run, readers=readers) != (sha, []):
+    # Judge again before writing: a push, a review or a new main in between must
+    # not be merged, or have its findings resolved, under the earlier verdict.
+    if blockers(repository, instance, number, run=run, readers=readers) != (sha, []):
         return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
     for thread in threads:
         run(["graphql", "-f", "query=" + _RESOLVE, "-f", "id=" + thread])
