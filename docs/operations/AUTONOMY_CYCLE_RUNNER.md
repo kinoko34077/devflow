@@ -108,3 +108,47 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 Use `--event failure` for a failed turn. Use `--event idle` only for a verified
 explicit hold; it does not advance the linear count. Never report an outcome
 you have not verified, and do not edit `state.json` to release a reservation.
+
+## Source update of the fixed AutoRunner itself (source-only)
+
+The existing host timer remains the sole wake source and the existing
+`jobs.json` / `state.json` / locks remain the sole runtime state. The fixed
+unit may eventually use the thin `tools/local_autorunner_release.py` selector
+instead of changing the two source pins on every approved version. This source
+candidate does not install or modify a unit, register a job, or grant an
+execution permission.
+
+An operator must separately approve the exact runner source scope, protected
+publisher/root and original immutable fallback; the publisher must establish
+the existing formally reviewed main, post-main Required CI and Owner adoption
+for that scope. The MCP updater's read-only active marker alone is not this
+admission, and the F manager's current fixed closure is not extended by this
+candidate. The release root uses the existing verified tree marker and
+rollback contract (DEVFLOW_MCP_LOCAL_RELEASE.md), without a second scheduler,
+source fetch or validation service in this selector. No live runner publisher
+is established in this procedure.
+
+For the separately approved one-time protected host configuration only, the
+fixed command shape is:
+
+```sh
+<existing isolated Python> -I -B <protected source>/tools/local_autorunner_release.py \
+  --release-root <runner-owner-approved verified release root> \
+  --fallback <current pinned tools/local_autorunner.py> \
+  --fallback-sha256 <current script SHA256> \
+  --runner-python <existing runner Python> --state-dir <existing state>
+```
+
+The selector only starts the ordinary `tick` with the same state and its
+normal lock. It uses the existing release integrity check and verifies that
+selection and rollback generation remain stable. An unavailable or invalid
+candidate never executes; the independently pinned original runner is the
+explicit pre-launch fallback so existing maintenance can continue. If that pin
+is invalid no runner starts. Once a runner has been selected for execution,
+its failure is never a reason to retry the old runner in the same tick.
+
+The invoking protected Python must already provide the existing release
+manager dependencies. Validate that environment and the current registry,
+fixed scope, unit CAS/rollback and normal natural tick before retiring the old
+manual pin-update procedure. The existing unit and old source are unchanged by
+this source-only change.
