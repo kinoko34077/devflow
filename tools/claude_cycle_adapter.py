@@ -61,7 +61,13 @@ _IDLE_INSTRUCTION = (
 
 # Opt-in, owner-approved read access for a headless turn: this one command only.
 _DEVFLOW_READ_TOOL = "--allowedTools=Bash(python -B -m tools.devflow_read_cli:*)"
-_DEVFLOW_READ_HINT = " Read GitHub with python -B -m tools.devflow_read_cli; run it as a single command."
+_DEVFLOW_READ_HINT = (
+    " Read GitHub with python -B -m tools.devflow_read_cli; run it as a single command."
+    # Task records cover only classified issues, often none of them runnable.
+    " The work-view task records are partial: when none is runnable, choose from its"
+    " unresolved issue titles and read one with issue-recent --repository OWNER/NAME"
+    " --issue-number N before holding."
+)
 
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 
