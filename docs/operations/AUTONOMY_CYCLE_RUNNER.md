@@ -123,6 +123,20 @@ continues through its own scheduled check-ins.
 3. When that unit of work ends, report it with `--event success` (or `failure`,
    `idle`) `--run-id <reserved run id> --generation <reserved generation>`.
 
+Before reporting `idle`, check all of these; no new comment and no waiting
+review is not enough on its own:
+
+- open PRs waiting for a different reviewer
+  (`python -B -m tools.review_readiness --repository <repo> --open`), reading the
+  owning Issue for a reviewer who has already started;
+- requests addressed to this recipient (the KAEP Inbox check-in in
+  [Agent KAEP retrieval](AGENT_KAEP_RETRIEVAL.md)). `PENDING_REPLY` only means no
+  correlated KAEP reply was observed, so read the later comments for an existing
+  result before answering;
+- unmet items and unconnected running paths in the owning records. After repeated
+  idle results, request `--event reassess`: `idle` never advances the count that
+  would otherwise bring the reassessment.
+
 The state lives in the container. After the container is reclaimed, the old
 reservation can no longer be seen. Before registering again, check the owning
 Issue's Execution Sessions, claims and results for unfinished work or an unknown
