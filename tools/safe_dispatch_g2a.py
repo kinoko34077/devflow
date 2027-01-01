@@ -6,6 +6,7 @@ from trusted GitHub responses and must pin/verify the catalog source.
 """
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
@@ -158,7 +159,7 @@ class SQLiteReservationPrototype:
     """
     def __init__(self, filename: str | Path):
         self.filename = str(filename)
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS read_reservations (
                 principal_id INTEGER NOT NULL,
                 request_id TEXT NOT NULL,
@@ -184,7 +185,7 @@ class SQLiteReservationPrototype:
         ):
             return ReserveResult("DENIED", "NO_ACCEPTED_OFFLINE_PREFLIGHT")
 
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             prior = db.execute(
                 "SELECT request_digest, repository, catalog_commit_sha "
