@@ -291,6 +291,12 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 5)
         self.assertIn("大局判断。", self.calls[1][2])
 
+    def test_turn_after_a_hold_is_told_to_take_other_work(self):
+        held = json.loads(OK[1]) | {"result": "CYCLE_HOLD"}
+        self.assertEqual(self.run_cycle((0, json.dumps(held), "")), "IDLE")
+        self.assertEqual(self.run_cycle(OK), "SUCCESS")
+        self.assertEqual([adapter._AFTER_HOLD in call[2] for call in self.calls], [False, True])
+
     def test_turn_after_a_failure_is_told_to_resume_its_leftovers(self):
         self.assertEqual(self.run_cycle(ERROR, max_runs=1), "FAILURE")
         self.assertEqual(self.run_cycle(OK, OK, max_runs=2), "SUCCESS")

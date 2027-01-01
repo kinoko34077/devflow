@@ -59,6 +59,12 @@ _IDLE_INSTRUCTION = (
     "as the final response. Do not use that response after completing work."
 )
 
+# A fresh session would otherwise pick the held work again.
+_AFTER_HOLD = (
+    " The previous turn held. Do not just repeat its selection: take a different"
+    " eligible item unless what blocked it has changed."
+)
+
 # A failed turn can leave half-done work that a fresh session knows nothing of.
 _AFTER_FAILURE = (
     " The previous turn failed. Before new work, look in this checkout for its"
@@ -398,6 +404,8 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         instruction += _IDLE_INSTRUCTION
         if (observed["state"]["last"] or {}).get("outcome") == "FAILURE":
             instruction += _AFTER_FAILURE
+        elif (observed["state"]["last"] or {}).get("outcome") == "IDLE":
+            instruction += _AFTER_HOLD
         # The publisher refuses an unsigned commit (tools.local_result_publication).
         instruction += (" End every commit message with the line `Signed: Claude Code headless "
                         + instance + " " + run_id + "`.")
