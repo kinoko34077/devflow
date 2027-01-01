@@ -103,14 +103,15 @@ def owner_release(pr: dict, merged_sha: str, get_json) -> int:
         body = comment.get("body")
         if not isinstance(body, str):
             continue
+        pr_url = f"{WEB}/pull/{pr['number']}"
+        if pr_url not in body or merged_sha not in body:
+            continue
         visible = _without_markdown_examples(body)
-        # References in fenced examples or HTML comments are not source facts.
-        # Keep the canonical inline-backtick SHA on a prose line, as existing
-        # RELEASED records use it.
-        if (not re.search(re.escape(f"{WEB}/pull/{pr['number']}") + r"(?![0-9])", visible)
-                or not any(prose.strip() and re.search(
-                    r"(?<![0-9a-f])" + re.escape(merged_sha) + r"(?![0-9a-f])", raw)
-                           for raw, prose in zip(body.splitlines(), visible.splitlines()))):
+        # Existing RELEASED records may put the exact SHA in one inline code
+        # span. Preserve only that literal token, never raw hidden text.
+        sha_text = _without_markdown_examples(body, keep_inline_code=lambda value: value == merged_sha)
+        if (not re.search(re.escape(pr_url) + r"(?![0-9])", visible)
+                or not re.search(r"(?<![0-9a-f])" + re.escape(merged_sha) + r"(?![0-9a-f])", sha_text)):
             continue
         statuses = _STATUS.findall(visible)
         if not statuses:

@@ -11,7 +11,7 @@ from bisect import bisect_right
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 
 from tools import control_semantic_pilot as pilot
 
@@ -131,7 +131,7 @@ RAW_CODE_ELEMENTS = frozenset({
 HTML_COMMENT_CODE_ELEMENTS = frozenset({"code", "listing", "pre"})
 
 
-def _without_markdown_examples(text: str) -> str:
+def _without_markdown_examples(text: str, *, keep_inline_code: Callable[[str], bool] | None = None) -> str:
     """Keep rendered prose while blanking code blocks, spans, and comments.
 
     Owner and closing-keyword declarations are metadata only when they are
@@ -210,7 +210,7 @@ def _without_markdown_examples(text: str) -> str:
 
         result.append(line)
 
-    return _without_html_comments_and_code_spans("".join(result))
+    return _without_html_comments_and_code_spans("".join(result), keep_inline_code=keep_inline_code)
 
 
 def _blank_preserving_newlines(text: str) -> str:
@@ -239,7 +239,7 @@ def _html_tag_end(
     return None
 
 
-def _without_html_comments_and_code_spans(text: str) -> str:
+def _without_html_comments_and_code_spans(text: str, *, keep_inline_code: Callable[[str], bool] | None = None) -> str:
     """Blank HTML comments, tags, and code spans without crossing their scopes."""
     backtick_runs: dict[int, list[int]] = {}
     position = 0
@@ -372,7 +372,12 @@ def _without_html_comments_and_code_spans(text: str) -> str:
             if candidate_index < len(candidates):
                 closing = candidates[candidate_index]
                 end = closing + run_length
-                result.append(_blank_preserving_newlines(text[start:end]))
+                # A narrowly scoped caller may retain literal visible code
+                # tokens while still removing HTML comments and examples.
+                if keep_inline_code is not None and keep_inline_code(text[position:closing]):
+                    result.append(text[start:end])
+                else:
+                    result.append(_blank_preserving_newlines(text[start:end]))
                 position = end
             else:
                 result.append(text[start:position])

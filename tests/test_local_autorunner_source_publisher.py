@@ -44,6 +44,12 @@ class OwnerReleaseTests(unittest.TestCase):
         self.rows.append(self.comment(2, "WAITING", target=1494))
         self.assertEqual(publisher.owner_release(self.pr, SHA, self.read), 1)
 
+    def test_hidden_candidate_sha_never_substitutes_for_visible_sha(self):
+        self.release["body"] = (f"[PR 1493]({publisher.WEB}/pull/1493) main `{'b'*40}` "
+                                f"<!-- {SHA} -->\nStatus: RELEASED\n")
+        with self.assertRaises(manager.ReleaseError):
+            publisher.owner_release(self.pr, SHA, self.read)
+
     def test_status_in_example_is_not_owner_release(self):
         self.release["body"] = f"PR {publisher.WEB}/pull/1493 main {SHA}\n```text\nStatus: RELEASED\n```\n"
         with self.assertRaises(manager.ReleaseError):
