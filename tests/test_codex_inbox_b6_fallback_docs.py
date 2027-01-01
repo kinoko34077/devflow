@@ -14,7 +14,9 @@ UNION_COMMAND = (
 
 class CodexIncompleteInboxFallbackDocsTests(unittest.TestCase):
     def test_agent_start_routes_partial_codex_inbox_to_existing_b6(self):
-        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        entry = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("docs/operations/AGENT_KAEP_RETRIEVAL.md", entry)
+        agents = (ROOT / "docs/operations/AGENT_KAEP_RETRIEVAL.md").read_text(encoding="utf-8")
         section = agents.split(
             "### Codex Cloud with no exposed Devflow MCP tools", 1
         )[1].split("### KAEP Agent Inbox on an already-active Claude check-in", 1)[0]

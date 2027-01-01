@@ -59,7 +59,9 @@ class V2ActiveRecipientDocsTests(unittest.TestCase):
         self.assertNotIn("S2 code-only; live REQUEST not sent", proposal)
 
     def test_agent_entrypoint_uses_existing_a3_not_an_automatic_wake(self):
-        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        entry = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("docs/operations/AGENT_KAEP_RETRIEVAL.md", entry)
+        agents = (ROOT / "docs/operations/AGENT_KAEP_RETRIEVAL.md").read_text(encoding="utf-8")
         chunk = agents.split(
             "#### Approved #789 successor discovery for an already-running Claude recipient", 1
         )[1].split(
