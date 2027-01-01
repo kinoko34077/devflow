@@ -109,6 +109,14 @@ Before writing, `publish` reads the branch and its PRs: one exact PR is only
 reported, and anything partial or different is `HOLD_EARLIER_ATTEMPT`.
 Nothing runs it automatically, and it adds no permission to a turn.
 
+A head that does not contain current `main` is `BASE_NOT_ANCESTOR`, and nothing
+here updates a turn's checkout: the adapter does not fetch, and a turn has no
+fetch permission. The trusted caller has to give a turn a checkout made from
+current `main` (for example a fresh clone) before it starts. It should not run
+Git inside a checkout an earlier turn could write, because that checkout's
+hooks and config are not trusted. Once `main` moves past a finished turn, its
+commits need a new turn on a current checkout.
+
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 
