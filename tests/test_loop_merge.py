@@ -65,6 +65,10 @@ class LoopMergeTests(unittest.TestCase):
                  "--repository", "other/repo"]), 2)
         merge.assert_not_called()
 
+    def test_shell_syntax_in_the_instance_withholds_the_command(self):
+        for instance in ("a;id", "a b", "a$x", "a*"):
+            self.assertIsNone(adapter._merge_command("o/r", instance, "/tmp/elsewhere"))
+
     def test_command_is_offered_only_outside_the_turn_checkout(self):
         offered, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
         self.assertIn("loop_merge.py --repository o/r --instance claude-main --pull <number>", offered)
