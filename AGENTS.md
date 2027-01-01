@@ -82,7 +82,9 @@ Follow the matching section of [Agent KAEP retrieval](docs/operations/AGENT_KAEP
 | Already-running Claude check-in (KAEP Inbox, #789 successor discovery) | `KAEP Agent Inbox on an already-active Claude check-in` |
 | Already-active agent needing other KAEP source discovery (B6) | `Machine-first KAEP source discovery` |
 
-For all of them: results such as `MACHINE_COMPLETE_SHADOW` or an empty read are observations, never authority, a Claim, permission or proof of no work. Verify the original Issue, actor, recipient, HEAD and Control before acting; keep the #503 and manual Control fallback. No new polling, model wake, service, paid provider, credentials or synthetic ACK/ANSWER. External PING and model-processed heartbeat is required but **not accepted** (#681, #516).
+For all of them: results such as `MACHINE_COMPLETE_SHADOW` or an empty read are observations, never authority, a Claim, permission or proof of no work. Verify the original Issue, actor, recipient, HEAD and Control before acting; keep the #503 and manual Control fallback. No new polling, model wake, service, paid provider, credentials or synthetic ACK/ANSWER.
+
+External PING and **model-processed GPT heartbeat** is required but **not accepted** ([#681](https://github.com/kinoko34077/devflow/issues/681), [#516](https://github.com/kinoko34077/devflow/issues/516)); bot/sidecar auto-ANSWER or a new scheduled GPT turn does not prove the original turn survived. Preserve fee-free policy and separate Human security/host admission.
 
 ## 5. Broad requests, rollover and new repos
 
