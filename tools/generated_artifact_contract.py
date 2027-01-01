@@ -256,7 +256,17 @@ def validate_payload_and_plan(
     actor, repository, branch, source SHA, freshness, or target head. Existing
     v1 admission checks remain mandatory for the Actions writer.
     """
-    limits = _validate_payload_policy(paths, raw_limits)
+    actual, expected, total, _ = _verify_payload(
+        paths, raw_limits, items, archive_bytes, existing_files=existing_files)
+    return _plan_verified_payload(actual, expected, total, existing_files)
+
+
+def _verify_payload(
+    paths: list[str], raw_limits: Mapping[str, Any], items: list[dict[str, Any]],
+    archive_bytes: bytes, *, existing_files: Mapping[str, bytes | None],
+) -> tuple[dict[str, bytes], dict[str, dict[str, Any]], int, dict[str, Any]]:
+    """Return the exact verified bytes and copied manifest/limits for this call."""
+    limits = dict(_validate_payload_policy(paths, raw_limits))
     if not isinstance(archive_bytes, bytes):
         raise ArtifactRejected("archive must be exact bytes")
     if len(archive_bytes) > limits["max_archive_bytes"]:
@@ -313,6 +323,14 @@ def validate_payload_and_plan(
         raise ArtifactRejected("invalid or unreadable ZIP archive") from exc
     if set(actual) != allowed:
         raise ArtifactRejected("ZIP missing expected generated paths")
+    return actual, expected, total, limits
+
+
+def _plan_verified_payload(
+    actual: Mapping[str, bytes], expected: Mapping[str, Mapping[str, Any]],
+    total: int, existing_files: Mapping[str, bytes | None],
+) -> dict[str, Any]:
+    """Compare verified bytes to already validated existing files, without rereading ZIP."""
     changes = [
         {"path": path, "size": len(actual[path]), "sha256": expected[path]["sha256"]}
         for path in sorted(actual)
