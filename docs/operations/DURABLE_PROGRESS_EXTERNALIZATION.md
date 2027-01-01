@@ -204,6 +204,7 @@ Detailed cursor procedure: `docs/operations/TASK_CHECKPOINT_CURSOR.md`.
 - Owning Issue / Work Order: durable task truth, scope, acceptance and blocker authority.
 - Durable progress surface: detailed recoverable progress/evidence and temporary working context; it is not the compact structural current-position locator.
 - Execution Session Record: worker/session provenance, bounded scope and active handoff/collision state.
+  - PR scope acceptance (`tools.pr_scope_source`) does not hold on a later Session Record that never names that PR (number, URL or head SHA). To stop a PR, name it. Other later Owner comments still hold.
 - Task Checkpoint Cursor: compact roadmap/current-frontier navigation and drift projection for eligible single-frontier work; it complements rather than replaces the detailed durable progress surface or evidence and is not readiness/claim authority.
 - PR / Actions / tests / Formal Review: concrete diff and verification/review evidence.
 - Repository Current State/specification: accepted repository-level state and durable requirements/design, not temporary progress chronology.
