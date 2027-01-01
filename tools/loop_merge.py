@@ -148,6 +148,12 @@ def merge(repository, instance, number, *, run=_gh, readers=None):
         return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
     for thread in threads:
         run(["graphql", "-f", "query=" + _RESOLVE, "-f", "id=" + thread])
+    if threads:
+        current = run([pull_path])
+        if ((current.get("base") or {}).get("sha") != base
+                or (current.get("head") or {}).get("sha") != sha
+                or current.get("state") != "open" or current.get("draft") is not False):
+            return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
     # A neutral message: a closing keyword must not close an Issue on merge.
     run(["repos/%s/pulls/%d/merge" % (repository, number), "-X", "PUT",
          "-f", "merge_method=squash", "-f", "sha=" + sha,
