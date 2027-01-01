@@ -66,7 +66,8 @@ _DEVFLOW_READ_HINT = (
     # Task records cover only classified issues, often none of them runnable.
     " The work-view task records are partial: when none is runnable, choose from its"
     " unresolved issue titles and read one with issue-recent --repository OWNER/NAME"
-    " --issue-number N before holding."
+    " --issue-number N --limit 3 before holding (the Issue body follows the comments,"
+    " so a larger window can cut it off)."
 )
 
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
