@@ -73,7 +73,7 @@ def _github_access(repository, instance, run_id):
     """
     instruction = (
         " GitHub access for " + repository + " is allowed: call `gh api repos/" + repository
-        + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches. Sign every write: "
+        + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches, written exactly as `git push -u origin claude/<name>`. Sign every write: "
         "end each comment, review, Issue or PR body and commit message with the line "
         "`Signed: Claude Code headless " + instance + " " + run_id + "`."
     )
