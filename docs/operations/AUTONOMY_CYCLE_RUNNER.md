@@ -322,10 +322,10 @@ operations. It checks only actual first-parent changes to
 `tools/local_autorunner.py` after the known selected source. If the runner bytes
 are unchanged, it does not repeat review/CI/Owner proof or publish a new marker.
 A real source change is bound to the unique native merged PR, independent exact
-head review, actual parent/tree and full binary reviewed delta, Required CI, and
-an original current exact PR/main-SHA RELEASED decision on the Owning-Issue.
-Owner comments are retrieved only since the actual merge. Source admission does
-not confer new execution authority.
+head review, actual parent/tree and full binary reviewed delta, and Required CI.
+No separate per-PR release comment is required; to stop an update, use the
+release manager's existing hold. Source admission does not confer new execution
+authority.
 
 This source publisher may be attached to the existing local maintenance entry
 only after the operator approves that separate fixed scope. Its root must be
