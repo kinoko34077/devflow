@@ -39,11 +39,27 @@ class ReviewQueueTests(unittest.TestCase):
 
 
 class AwaitCodexTests(unittest.TestCase):
-    def test_waits_only_while_this_head_review_is_outstanding(self):
-        def packet(comments):
-            return (formal_pr(), [], comments, set())
+    def test_waits_for_verified_editor_history_after_clean_summary(self):
+        pr = formal_pr()
+        comment = codex_summary()
+        unverified = (pr, [], [comment], set())
+        verified = (pr, [], [comment], {comment["id"]})
+        with mock.patch.object(review_readiness.time, "sleep") as sleep:
+            result = review_readiness._await_codex(unverified, lambda: verified, 480)
+        self.assertIs(result, verified)
+        sleep.assert_called_once_with(20)
 
-        running, done = packet([codex_summary(status="running")]), packet([codex_summary()])
+    def test_completed_findings_do_not_wait_for_clean_evidence(self):
+        packet = (formal_pr(), [], [codex_summary(unresolved=True, has_findings=True)], set())
+        with mock.patch.object(review_readiness.time, "sleep") as sleep:
+            self.assertIs(review_readiness._await_codex(packet, self.fail, 480), packet)
+        sleep.assert_not_called()
+
+    def test_waits_only_while_this_head_review_is_outstanding(self):
+        def packet(comments, verified=None):
+            return (formal_pr(), [], comments, verified or set())
+
+        running, done = packet([codex_summary(status="running")]), packet([codex_summary()], {801})
         pages = [running, done]
         with mock.patch.object(review_readiness.time, "sleep") as sleep:
             result = review_readiness._await_codex(packet([]), lambda: pages.pop(0), 480)

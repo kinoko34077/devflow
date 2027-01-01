@@ -286,7 +286,8 @@ def _latest_codex_summary(comments: list[dict[str, Any]]) -> dict[str, Any] | No
                                       int(c.get("id") or 0)))
 
 
-def _codex_completed(comments: list[dict[str, Any]], head_sha: Any) -> bool:
+def _codex_completed(comments: list[dict[str, Any]], head_sha: Any,
+                     verified_bot_ids: set[int]) -> bool:
     """Whether the bot's latest summary reports a finished review of this head."""
     summary = _latest_codex_summary(comments)
     matches = _CODEX_STATE.findall(summary["body"]) if summary else []
@@ -294,7 +295,12 @@ def _codex_completed(comments: list[dict[str, Any]], head_sha: Any) -> bool:
         return False
     try:
         review = json.loads(matches[0])["code_review"]
-        return review["commit_sha"] == head_sha and review["status"] == "completed"
+        if review["commit_sha"] != head_sha or review["status"] != "completed":
+            return False
+        # A clean summary can still lack verified editor history after a
+        # transient GraphQL failure. Keep polling until that evidence is read.
+        return not (_verified_codex_summary(summary, head_sha)
+                    and summary.get("id") not in verified_bot_ids)
     except (ValueError, TypeError, KeyError):
         return False
 
@@ -310,7 +316,7 @@ def _await_codex(packet: tuple, fetch: Callable[[], tuple], seconds: int) -> tup
     while (time.monotonic() < deadline
            and (packet[0].get("head") or {}).get("sha") == head
            and not evaluate(*packet[:3], verified_codex_ids=packet[3]).ready
-           and not _codex_completed(packet[2], head)):
+           and not _codex_completed(packet[2], head, packet[3])):
         time.sleep(20)
         packet = fetch()
     return packet
