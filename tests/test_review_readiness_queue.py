@@ -1,6 +1,9 @@
 import unittest
+from unittest import mock
 from urllib.parse import urlsplit
 
+from tests.test_review_readiness import codex_summary, pr as formal_pr
+from tools import review_readiness
 from tools.review_readiness import open_review_queue
 
 
@@ -33,6 +36,21 @@ class ReviewQueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             open_review_queue("o/r", readers=readers([pr(1, "no")] * 100))
 
+
+
+class AwaitCodexTests(unittest.TestCase):
+    def test_waits_only_while_this_head_review_is_outstanding(self):
+        def packet(comments):
+            return (formal_pr(), [], comments, set())
+
+        running, done = packet([codex_summary(status="running")]), packet([codex_summary()])
+        pages = [running, done]
+        with mock.patch.object(review_readiness.time, "sleep") as sleep:
+            result = review_readiness._await_codex(packet([]), lambda: pages.pop(0), 480)
+        self.assertEqual((result, sleep.call_count, pages), (done, 2, []))
+        with mock.patch.object(review_readiness.time, "sleep") as sleep:
+            self.assertIs(review_readiness._await_codex(done, self.fail, 480), done)
+        sleep.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
