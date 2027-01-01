@@ -47,6 +47,10 @@ class LocalResultPublicationTests(unittest.TestCase):
         self.assertEqual((result["verdict"], result["reasons"]), ("PASS", []))
         self.assertEqual(result["files"], ["tests/t.py", "tools/a.py"])
 
+    def test_git_remote_address_is_not_an_email(self):
+        self.commit({"docs/b.md": "git" + "@" + "github.com:owner/repo.git\n"})
+        self.assertEqual(self.check()["reasons"], [])
+
     def test_each_rule_blocks(self):
         cases = {
             "TOKEN": {"tools/b.py": TOKEN + "\n"},

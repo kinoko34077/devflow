@@ -26,7 +26,7 @@ _PRIVATE = {
                         r"|xox[abp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}"),
     "PRIVATE_KEY": re.compile(r"BEGIN [A-Z ]*PRIVATE KEY"),
     "HOME_PATH": re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+|[A-Za-z]:\\+Users\\+[^\\\s\"']+"),
-    "EMAIL": re.compile(r"(?<![\w.+-])(?!noreply@)[\w.+-]+@(?![\w-]*\.?(?:users\.noreply|example)\b)"
+    "EMAIL": re.compile(r"(?<![\w.+-])(?!(?:noreply|git)@)[\w.+-]+@(?![\w-]*\.?(?:users\.noreply|example)\b)"
                         r"[\w-]+\.[a-z]{2,}\b", re.I),
 }
 
