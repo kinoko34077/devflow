@@ -80,6 +80,28 @@ match command prefixes and are not a sandbox: `gh api` on those paths also
 accepts other methods and can attach local files, so keep the checkout and the
 account free of anything that must not be published.
 
+### Publishing a turn's local commits
+
+Without `--github-repo`, a turn's local commits stay in the checkout. A
+publisher that holds GitHub write access can check them and open a draft PR:
+
+```sh
+python -B -m tools.local_result_publication check --cwd <checkout>
+python -B -m tools.local_result_publication publish --cwd <checkout> \
+  --repository <owner>/<name> --issue <owning issue>
+```
+
+Every published commit must be linear and signed, change only
+regular text files under `tools/`, `tests/`, `docs/` or `features/`, delete
+nothing, and add no recognized token, private key, personal path or email.
+`publish` takes the base from the repository's current `main`, checks and pushes
+from an empty repository that only borrows the checkout's objects, and pushes
+exactly the checked commit to `claude/direct-<sha>`. Run it from trusted code,
+not from the checkout; its own global Git configuration is trusted. The
+patterns cannot recognize arbitrary private text, and a `PASS` is neither review
+nor acceptance: required CI, independent review and merge rules still apply.
+Nothing runs it automatically, and it adds no permission to a turn.
+
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 
