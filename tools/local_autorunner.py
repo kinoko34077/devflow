@@ -470,13 +470,16 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
     return state, {"status": "RECORDED"}
 
 
-def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None):
+def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None,
+                  pause_on_failure=False):
     """Persist a verified lifecycle event and optional GitHub comment receipt.
 
     The trusted adapter must verify the source and terminal independently, e.g.
     EC successful_completion. This function does not authenticate comments.
     Receipt consumption and the cycle update share the existing state lock/save.
     """
+    if type(pause_on_failure) is not bool or (pause_on_failure and event != "failure"):
+        raise ValueError("pause applies only to a verified failure")
     if receipt is not None and (
         event != "success" or type(receipt) is not tuple or len(receipt) != 2
         or any(type(value) is not int for value in receipt)
@@ -520,6 +523,10 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
             if terminal in receipts.values():
                 raise ValueError("terminal already bound to another source")
         state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation, participation=participation)
+        if pause_on_failure and decision["status"] == "RECORDED" and state["mode"] == "auto":
+            # Pause under the same lock as the terminal result. Preserve an
+            # operator's concurrent manual/stopped choice.
+            state = {**state, "mode": "manual", "generation": state["generation"] + 1}
         if receipt is not None:
             if decision["status"] != "RECORDED":
                 raise ValueError("receipt does not match a new terminal result")

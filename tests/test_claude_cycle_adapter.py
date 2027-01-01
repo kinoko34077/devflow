@@ -327,6 +327,34 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(), "BUSY")
         self.assertEqual(len(self.calls), 1)
 
+    def test_expired_login_records_failure_and_pauses_without_retry(self):
+        message = adapter._LOGIN_EXPIRED
+        result = (1, json.dumps({"type": "result", "subtype": "success",
+                                 "is_error": False, "result": message}), "")
+        self.assertEqual(self.run_cycle(result, max_runs=3), "AUTH_BLOCKED")
+        state = self.state()
+        self.assertEqual(state["mode"], "manual")
+        self.assertIsNone(state["active"])
+        self.assertEqual(state["last"]["outcome"], "FAILURE")
+        self.assertEqual(state["linear_completed"], 0)
+        self.assertEqual(self.run_cycle(OK), "PAUSED")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_expired_login_preserves_operator_stop(self):
+        def stop():
+            runner.cycle_command(self.root, "claude", "mode", participation="stopped")
+            return (1, "", adapter._LOGIN_EXPIRED)
+        self.assertEqual(self.run_cycle(stop), "AUTH_BLOCKED")
+        self.assertEqual(self.state()["mode"], "stopped")
+        self.assertIsNone(self.state()["active"])
+
+    def test_expired_login_requires_explicit_failed_terminal(self):
+        message = adapter._LOGIN_EXPIRED
+        self.assertEqual(adapter.classify(1, "", message), "failure")
+        self.assertIsNone(adapter.classify(0, message))
+        self.assertIsNone(adapter.classify(1, "unrelated error"))
+        self.assertIsNone(adapter.classify(1, "", message + "\nBackground tasks still running"))
+
     def test_classify_never_guesses(self):
         for code, stdout in ((0, "text"), (0, "[]"), (0, '{"type":"assistant"}'), (1, OK[1])):
             self.assertIsNone(adapter.classify(code, stdout))
