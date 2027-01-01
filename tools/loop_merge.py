@@ -137,8 +137,23 @@ def merge(repository, instance, number, *, run=_gh, readers=None):
     return {"verdict": "MERGED", "head": sha}
 
 
+def failed_log(repository, run_id):
+    """Print the end of a run's failed job logs; check-run output does not carry them."""
+    done = subprocess.run(["gh", "run", "view", run_id, "--repo", repository, "--log-failed"],
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    text = (done.stdout if done.returncode == 0 else done.stderr).decode("utf-8", "replace")
+    print("\n".join(text.splitlines()[-200:]))
+    return 0 if done.returncode == 0 else 2
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[0:1] + argv[2:3] == ["--repository", "--log"]:
+        # Exactly four arguments, so nothing appended can name another repository.
+        if len(argv) == 4 and argv[3].isascii() and argv[3].isdigit():
+            return failed_log(argv[1], argv[3])
+        print(json.dumps({"verdict": "ERROR", "reason": "USAGE"}))
+        return 2
     # The allow rule ends in a wildcard: an appended second --repository would win.
     if argv[0:1] + argv[2:3] + argv[4:5] != ["--repository", "--instance", "--pull"] or len(argv) != 6:
         print(json.dumps({"verdict": "ERROR", "reason": "USAGE"}))
