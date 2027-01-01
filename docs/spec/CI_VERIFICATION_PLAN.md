@@ -107,6 +107,8 @@ KEEP_NATIVE_CHECKは既存code checkを保持できる候補であって、code 
 mainが進んだ後、GitHubがPRのbase情報を古いまま合成mergeだけを新baseで作り直すことがある。この場合、旧候補treeは最新runのcheckout(親がPRのbase/headと一致するcommit)から得て、base前進分がPRと独立な場合に限りhistorical metadata-onlyとして扱う。重なりや不明は従来通り通常のnative再確認を要求する。
 
 
+devflow自身の `pr-owner-metadata` はこのadmissionを呼ばない(2027-01-01)。`verify` が独立の必須checkとしてheadに結び付くため、本文/title編集の再判定は重複していた。編集時はbase付け替え後に `verify` が再実行されたかだけを確認する。以下の本番接続の記述は経緯で、共通コードと他consumer向けtemplateは別途整理する。
+
 ## devflow 本番接続候補・旧edited退役
 
 #1368の非本番実証で通常本文編集とWAIT→軽量再判定、所有Issue不正拒否/修正復帰、base retarget拒否/後続編集での旧候補拒否、reopenedによる通常CI復旧を確認した。本文編集/retarget 5回の追加heavy runは0。通常KEEPは12/13 runner-job秒、旧heavy初回は102 runner-job秒（別実行時点、同一条件速度比ではない）。本番は既存main必須verifyとpr-owner-metadata（App15368）・main push・既存recipeを保持し、旧heavyのeditedのみ退役候補とする。独立metadataのeditedでは、承認済みmainのevent base SHAをcheckoutし、base側の共通判定器とworkflow blobを利用する。公開repoのGETのみ、追加token/権限なし。candidate validatorは従来通り後段で実行する。非main/fork/未受入recipeは成功扱いしない。既存通常CI経路で回復し、WAITは実run完了後に軽量jobのみ再実行する。base変更は承認対象が変わるため保守的に回復を要求する。実際のretargetではtree同一だったため異なるtreeのnative実負例ではない。

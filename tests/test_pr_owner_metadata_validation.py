@@ -566,18 +566,14 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
             normalized = " ".join(text.split())
             self.assertIn(command, normalized)
 
-    def test_edit_admission_uses_base_before_candidate_and_no_write_permission(self):
+    def test_edit_only_guards_base_retarget_and_keeps_read_permission(self):
         source = (ROOT / ".github" / "workflows" / "pr-owner-metadata.yml").read_text(encoding="utf-8")
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", source)
-        self.assertIn("working-directory: trusted-base", source)
-        self.assertIn('python -I -B tools/ci_metadata_edit_gate.py --base-root "$GITHUB_WORKSPACE/trusted-base"', source)
-        self.assertNotIn("NativeCandidateProducer(", source)
-        self.assertNotIn("workflow_id", source)
-        self.assertLess(source.index("Validate retained native code-check evidence"),
-                        source.index("path: candidate"))
-        self.assertNotIn("actions: write", source)
-        self.assertNotIn("pull-requests: write", source)
-        self.assertNotIn("GITHUB_TOKEN", source)
+        # verify stays the code guarantee; an edit only has to catch a retarget.
+        self.assertIn('select(.event == "base_ref_changed")', source)
+        self.assertIn("check_name=verify", source)
+        self.assertIn('test "$BASE_REF" = main', source)
+        self.assertNotIn("ci_metadata_edit_gate", source)
+        self.assertNotIn(": write", source)
 
     def test_pr_template_changes_run_the_main_push_required_gate(self):
         paths = self.text.split("    paths:\n", 1)[1].split("\n\npermissions:", 1)[0]
