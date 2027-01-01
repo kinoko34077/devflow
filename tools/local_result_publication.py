@@ -12,6 +12,8 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 _ROOTS = ("tools/", "tests/", "docs/", "features/")
 _MAX_COMMITS, _MAX_FILES, _MAX_BYTES = 20, 20, 512 * 1024
@@ -94,7 +96,7 @@ def check(cwd, base, head):
                          "--no-ext-diff", "--no-commit-id", "-r", commit, "--", path)
             hunks = added.decode("utf-8", "replace").partition("\n@@")[2] if status != "A" else None
             _scan(text if hunks is None else "\n".join(
-                line[1:] for line in hunks.splitlines() if line.startswith("+")), reasons)
+                line[1:] for line in hunks.split("\n") if line.startswith("+")), reasons)
     if len(files) > _MAX_FILES:
         reasons.add("TOO_MANY_FILES")
     return {"verdict": "BLOCK" if reasons else "PASS", "reasons": sorted(reasons),
@@ -113,10 +115,14 @@ def publish(cwd, base, head, repository, issue, run=_run):
     message = _git(cwd, "log", "-1", "--format=%s%x00%B", sha).decode("utf-8", "replace")
     title, _, body = message.partition("\0")
     signature = _SIGNATURE.search(body).group(0)
-    # The checkout is untrusted: no hooks, no inherited tag push, a fixed URL.
-    run(["git", "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
-         "--no-follow-tags", "--no-recurse-submodules",
-         "https://github.com/" + repository + ".git", sha + ":refs/heads/" + branch], cwd)
+    # Push from an empty repository: the checkout's hooks, URL rewrites and
+    # tag settings are untrusted. Only its objects are borrowed.
+    objects = _git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    with tempfile.TemporaryDirectory() as clean:
+        _run(["git", "init", "--bare", "-q", clean], clean)
+        Path(clean, "objects", "info", "alternates").write_bytes(objects)
+        run(["git", "push", "--no-follow-tags", "https://github.com/" + repository + ".git",
+             sha + ":refs/heads/" + branch], clean)
     pr = run(["gh", "api", "repos/" + repository + "/pulls", "-f", "title=" + title,
               "-f", "head=" + branch, "-f", "base=main", "-F", "draft=true", "-f",
               "body=- Owning-Issue: #%d\n- Formal review required: yes\n"
