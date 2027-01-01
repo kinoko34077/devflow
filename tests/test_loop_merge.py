@@ -18,7 +18,7 @@ def pr(**over):
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
                   files=("docs/a.md",), status="modified",
-                  mode="100644"):
+                  mode="100644", thread_author=("Bot", "chatgpt-codex-connector")):
         calls = []
 
         def run(argv):
@@ -35,12 +35,24 @@ class LoopMergeTests(unittest.TestCase):
                 return [{"filename": f, "status": status} for f in files]
             return {}
 
+        self.resolved = []
+
+        def graphql(query, variables):
+            if query == loop_merge._RESOLVE:
+                self.resolved.append(variables["thread"])
+                return {"data": {"resolveReviewThread": {}}}
+            author = dict(zip(("__typename", "login"), thread_author))
+            nodes = [{"id": "T1", "isResolved": False,
+                      "comments": {"nodes": [{"author": author}]}}]
+            return {"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": False}, "nodes": nodes}}}}}
+
         packet = ((pull or pr(), [], [], {7}), None, None)
         result = mock.Mock(ready=ready, matched_review_id=matched)
         with mock.patch.object(loop_merge.review_readiness, "_github_review_packet_with_reader",
                                return_value=packet), \
              mock.patch.object(loop_merge.review_readiness, "evaluate", return_value=result):
-            outcome = loop_merge.merge("o/r", "claude-main", 5, run=run)
+            outcome = loop_merge.merge("o/r", "claude-main", 5, run=run, graphql=graphql)
         merged = [c for c in calls if c[0].endswith("/merge")]
         return outcome, merged
 
@@ -48,18 +60,20 @@ class LoopMergeTests(unittest.TestCase):
         outcome, merged = self.run_merge()
         self.assertEqual(outcome["verdict"], "MERGED")
         self.assertIn("sha=" + SHA, merged[0])
+        self.assertEqual(self.resolved, ["T1"])
 
     def test_refuses_everything_else(self):
         cases = [
             {"ready": False}, {"matched": None}, {"check": "failure"},
             {"files": (".github/workflows/x.yml",)}, {"files": ("tools/a.py",)}, {"files": ("tests/test_a.py",)}, {"status": "renamed"}, {"mode": "120000"},
             {"pull": pr(body=SIGNED.replace("claude-main", "claude-other"))},
+            {"thread_author": ("User", "kinoko34077")},
             {"pull": pr(draft=True)}, {"pull": pr(body="unsigned")},
         ]
         for case in cases:
             with self.subTest(case=str(case)):
                 outcome, merged = self.run_merge(**case)
-                self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+                self.assertEqual((outcome["verdict"], merged, self.resolved), ("BLOCK", [], []))
 
     def test_appended_arguments_are_refused(self):
         with mock.patch.object(loop_merge, "merge") as merge:
