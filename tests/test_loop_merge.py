@@ -178,6 +178,7 @@ class LoopMergeTests(unittest.TestCase):
         for cwd in (None, "/tmp/elsewhere"):
             instruction = adapter._github_access("o/r", "claude-main", "run-1", cwd)[0]
             self.assertIn("Do not redo what any open PR already covers", instruction)
+            self.assertIn("gh api repos/o/r/pulls -X GET -f state=closed", instruction)
 
     def test_devflow_turns_keep_progress_off_the_shared_parent(self):
         line = "never as a comment on #1416"
