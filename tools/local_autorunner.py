@@ -482,13 +482,13 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
     """Persist a verified lifecycle event and optional GitHub comment receipt.
 
     The trusted adapter must verify the source and terminal independently, e.g.
-    EC successful_completion. This function does not authenticate comments.
+    EC verified_terminal. This function does not authenticate comments.
     Receipt consumption and the cycle update share the existing state lock/save.
     """
     if type(pause_on_failure) is not bool or (pause_on_failure and event != "failure"):
         raise ValueError("pause applies only to a verified failure")
     if receipt is not None and (
-        event != "success" or type(receipt) is not tuple or len(receipt) != 2
+        event not in ("success", "failure", "idle") or type(receipt) is not tuple or len(receipt) != 2
         or any(type(value) is not int for value in receipt)
         or not 0 < receipt[0] < receipt[1] <= 2**63 - 1
     ):
@@ -515,19 +515,36 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
                 raise ValueError("invalid receipt lifecycle event")
             cycle_transition(previous, "status")
             receipts = all_state.get(_CYCLE_RECEIPTS_KEY, {})
-            if (type(receipts) is not dict or any(
-                type(key) is not str or not re.fullmatch(r"[1-9][0-9]{0,18}", key)
-                or type(value) is not int or not int(key) < value <= 2**63 - 1
-                for key, value in receipts.items()
-            )):
+            if type(receipts) is not dict:
                 raise ValueError("invalid stored cycle receipts")
+            terminals = set()
+            for key, value in receipts.items():
+                if type(key) is not str or not re.fullmatch(r"[1-9][0-9]{0,18}", key):
+                    raise ValueError("invalid stored cycle receipt source")
+                if type(value) is dict:
+                    if (set(value) != {"terminal_comment_id", "event", "instance", "run_id", "generation"}
+                            or value["event"] not in ("failure", "idle")
+                            or type(value["instance"]) is not str or not _CYCLE_ID.fullmatch(value["instance"])
+                            or type(value["run_id"]) is not str or not _CYCLE_RUN.fullmatch(value["run_id"])
+                            or type(value["generation"]) is not int or value["generation"] < 1):
+                        raise ValueError("invalid stored cycle receipt identity")
+                    value = value["terminal_comment_id"]
+                if type(value) is not int or not int(key) < value <= 2**63 - 1 or value in terminals:
+                    raise ValueError("invalid stored cycle receipt terminal")
+                terminals.add(value)
             source, terminal = receipt
+            # Preserve legacy success entries. Non-success receipts carry their
+            # exact lifecycle identity and cannot be reinterpreted as success.
+            entry = terminal if event == "success" else {
+                "terminal_comment_id": terminal, "event": event, "instance": instance,
+                "run_id": run_id, "generation": generation,
+            }
             prior = receipts.get(str(source))
             if prior is not None:
-                if prior != terminal:
+                if prior != entry:
                     raise ValueError("conflicting cycle receipt")
                 return {"status": "DUPLICATE_RECEIPT", "state": previous}
-            if terminal in receipts.values():
+            if terminal in terminals:
                 raise ValueError("terminal already bound to another source")
         state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation, participation=participation)
         if pause_on_failure and decision["status"] == "RECORDED" and state["mode"] == "auto":
@@ -537,7 +554,7 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
         if receipt is not None:
             if decision["status"] != "RECORDED":
                 raise ValueError("receipt does not match a new terminal result")
-            all_state[_CYCLE_RECEIPTS_KEY] = {**receipts, str(source): terminal}
+            all_state[_CYCLE_RECEIPTS_KEY] = {**receipts, str(source): entry}
         if state != previous:
             cycles[instance] = state
             all_state[_CYCLE_KEY] = cycles
