@@ -399,14 +399,14 @@ class GitHubReader:
         if count:
             last = (count - 1) // size + 1
             first = max(0, count - limit) // size + 1
-            expected_url = self._repository_url(repository, f"issues/{issue_number}")
             for page in range(first, last + 1):
                 query = urllib.parse.urlencode({"per_page": size, "page": page})
                 rows = self._read(self._repository_url(repository, f"issues/{issue_number}/comments?{query}"))
                 expected_size = min(size, count - (page - 1) * size)
                 if (type(rows) is not list or len(rows) != expected_size or any(
                     type(row) is not dict or type(row.get("id")) is not int or row["id"] < 1
-                    or row.get("issue_url") != expected_url
+                    or (identity := _parse_issue_identity_url(row.get("issue_url"), field="url")) is None
+                    or identity[0].casefold() != repository.casefold() or identity[1] != issue_number
                     or type(row.get("created_at")) is not str or type(row.get("body")) not in (str, type(None))
                     for row in rows
                 )):
