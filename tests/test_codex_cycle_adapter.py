@@ -11,6 +11,7 @@ from unittest.mock import patch
 from tools import local_autorunner as runner
 from tools.codex_cycle_adapter import (
     native_outcome, record_native_terminal, run_authorized_source_once,
+    read_retained_native_terminal,
 )
 from tools.generated_artifact_packager import prepare_source_replacement_input
 
@@ -122,16 +123,20 @@ assert args[4] == "exec"
 assert args[args.index("--model")+1] == "gpt-6-luna"
 assert args[args.index("--sandbox")+1] == "read-only"
 assert "--ephemeral" in args and "--json" in args and args[-1] == "-"
-schema = json.loads(Path(args[args.index("--output-schema")+1]).read_text())
-assert schema["required"] == ["summary", "edits"]
 prompt = sys.stdin.buffer.read().decode()
-assert "before_sha256" in prompt and "Source proposal only" in prompt
 mode = settings["mode"]
-result = {"summary":"fixture only","edits":[]}
-if mode == "success":
-    result["edits"] = [{"path":"a.py","before_sha256":"0"*64,"before":"a","after":"b"}]
-text = json.dumps(result)
-Path(args[args.index("-o")+1]).write_text(text)
+if "--output-schema" in args:
+    schema = json.loads(Path(args[args.index("--output-schema")+1]).read_text())
+    assert schema["required"] == ["summary", "edits"]
+    assert "before_sha256" in prompt and "Source proposal only" in prompt
+    result = {"summary":"fixture only","edits":[]}
+    if mode == "success":
+        result["edits"] = [{"path":"a.py","before_sha256":"0"*64,"before":"a","after":"b"}]
+    text = json.dumps(result)
+else:
+    assert "Read-only reassessment only" in prompt and "CYCLE_HOLD" in prompt
+    text = "CYCLE_HOLD" if mode == "idle" else "Reassess: continue concrete scoped work; evidence supports it."
+Path(args[args.index("-o")+1]).write_text("changed result" if mode == "mismatch" else text)
 rows = [{"type":"thread.started","thread_id":"fixture-thread"},
         {"type":"turn.started"},
         {"type":"item.completed","item":{"type":"agent_message","text":text}}]
@@ -192,7 +197,8 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         self.grants.append((run_id, generation, digest, model))
         return True
 
-    def invoke(self, run_id, *, generation=None, authority=None, expected_digest=None):
+    def invoke(self, run_id, *, generation=None, authority=None, expected_digest=None,
+               advisory_reassessment=False):
         return run_authorized_source_once(
             self.state, "codex", run_id=run_id,
             generation=self.state_now()["generation"] if generation is None else generation,
@@ -200,7 +206,102 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
             prepared_sha256=(hashlib.sha256(self.prepared.encode()).hexdigest()
                              if expected_digest is None else expected_digest),
             codex=str(self.codex),
-            revalidate_authority=self.authority if authority is None else authority)
+            revalidate_authority=self.authority if authority is None else authority,
+            advisory_reassessment=advisory_reassessment)
+
+    def retained(self, run_id, result, *, advisory=True):
+        return read_retained_native_terminal(
+            self.state, run_id=run_id, generation=result["generation"],
+            prepared_sha256=hashlib.sha256(self.prepared.encode()).hexdigest(),
+            expected_receipt_sha256=result["terminal_receipt_sha256"],
+            advisory_reassessment=advisory)
+
+    def due(self):
+        runner.cycle_command(self.state, "codex", "reassess")
+
+    def test_native_advisory_reassessment_reuses_cycle_and_receipt(self):
+        self.settings("success")
+        threshold = self.state_now()["threshold"]
+        for index in range(threshold):
+            run_id = "previous-linear-" + str(index)
+            reserved = runner.cycle_command(self.state, "codex", "begin",
+                run_id=run_id, generation=self.state_now()["generation"])
+            self.assertEqual(reserved["kind"], "LINEAR")
+            runner.cycle_command(self.state, "codex", "success", run_id=run_id,
+                generation=reserved["state"]["active"]["generation"])
+        self.assertEqual(self.state_now()["linear_completed"], threshold)
+        result = self.invoke("actual-reassess", advisory_reassessment=True)
+        self.assertEqual(result["status"], "RECORDED")
+        self.assertEqual(result["state"]["last"]["kind"], "REASSESS")
+        self.assertEqual(result["state"]["last"]["outcome"], "SUCCESS")
+        self.assertEqual(result["state"]["linear_completed"], 0)
+        self.assertEqual(result["next_kind"], "LINEAR")
+        root = Path(result["evidence_dir"])
+        self.assertFalse((root/"schema.json").exists())
+        self.assertTrue(json.loads((root/"reservation.json").read_text())["advisory_reassessment"])
+        retained = self.retained("actual-reassess", result)
+        self.assertTrue(retained["terminal_proven"])
+        self.assertFalse(retained["quality_accepted"])
+        self.assertFalse(retained["can_authorize_execution"])
+        self.assertTrue(retained["receipt"]["advisory_reassessment"])
+        self.assertEqual(self.retained("actual-reassess", result, advisory=False)["status"], "UNKNOWN")
+        self.assertEqual(self.invoke("actual-reassess", advisory_reassessment=True)["status"],
+                         "ALREADY_RETAINED_NO_REPLAY")
+        self.assertEqual(self.calls(), ["probe", "exec"])
+        # The same terminal is available independently of the shared last.
+        self.settings("success")
+        self.invoke("later-source")
+        self.assertEqual(self.retained("actual-reassess", result), retained)
+        (root/"result.json").write_text("tampered")
+        self.assertEqual(self.retained("actual-reassess", result)["status"], "UNKNOWN")
+
+    def test_advisory_wrong_kind_and_stale_generation_no_probe(self):
+        self.settings("success")
+        before = self.state_now()
+        self.assertEqual(self.invoke("not-due", advisory_reassessment=True)["status"],
+                         "REASSESS_NOT_DUE")
+        self.assertEqual(self.state_now(), before)
+        self.due()
+        self.assertEqual(self.invoke("stale", generation=before["generation"]+1,
+                                     advisory_reassessment=True)["status"], "STALE")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.grants, [])
+
+    def test_advisory_idle_and_failed_remain_due(self):
+        self.due()
+        self.settings("idle")
+        idle = self.invoke("reassess-idle", advisory_reassessment=True)
+        self.assertEqual(idle["state"]["last"]["outcome"], "IDLE")
+        self.assertEqual(idle["next_kind"], "REASSESS")
+        self.assertTrue(self.retained("reassess-idle", idle)["terminal_proven"])
+        self.settings("failed")
+        failed = self.invoke("reassess-failed", advisory_reassessment=True)
+        self.assertEqual(failed["state"]["last"]["outcome"], "FAILURE")
+        self.assertEqual(failed["next_kind"], "REASSESS")
+        self.assertTrue(self.retained("reassess-failed", failed)["terminal_proven"])
+
+    def test_advisory_ineligible_unknown_and_tools_do_not_complete(self):
+        # Same shape as the native read-only source route, but no tools or
+        # mismatch between retained final text and the native terminal.
+        for case in ("unknown", "tool", "mismatch"):
+            with self.subTest(case=case):
+                other = "codex-" + case
+                runner.cycle_command(self.state, other, "mode", participation="auto")
+                runner.cycle_command(self.state, other, "reassess")
+                self.settings(case)
+                run_id = "advisory-" + case
+                st = runner.cycle_command(self.state, other, "status")["state"]
+                result = run_authorized_source_once(
+                    self.state, other, run_id=run_id, generation=st["generation"],
+                    prepared_source=self.prepared,
+                    prepared_sha256=hashlib.sha256(self.prepared.encode()).hexdigest(),
+                    codex=str(self.codex), revalidate_authority=lambda *args: True,
+                    advisory_reassessment=True)
+                self.assertEqual(result["status"], "UNKNOWN")
+                self.assertFalse(self.retained(run_id, result)["terminal_proven"])
+                observed = runner.cycle_command(self.state, other, "status")["state"]
+                self.assertEqual(observed["active"]["run_id"], run_id)
+                self.assertIsNone(observed["last"])
 
     def test_existing_cli_idle_success_and_no_repeat(self):
         self.settings("idle")
