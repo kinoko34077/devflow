@@ -312,6 +312,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertIn("open PRs signed by instance claude-main", instruction)
         self.assertIn("Leave merging to others", instruction)
         self.assertIn("comment `@codex review`", instruction)
+        self.assertIn("conflicts with main", instruction)
         self.assertIn("`git switch -c claude/<new-name> origin/main`", instruction)
 
     def test_refused_arguments_are_a_known_failure(self):

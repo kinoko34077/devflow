@@ -88,12 +88,12 @@ clean review by another system and passed checks. It does so only through
 `tools/loop_merge.py`: an open, ready `claude/` branch to `main`, signed by the
 loop, with a verified clean Codex review of the exact head, passed `verify` and
 `pr-owner-metadata`, and only adds or modifies Markdown under `docs/` or
-`features/`. Code, tests, removals, renames and everything else are left for
+`features/`. Just before merging, the helper resolves the review threads that
+Codex opened, because its clean review of the head supersedes them; other
+threads stay and block the merge. Code, tests, removals, renames and everything else are left for
 another merger, because security-sensitive changes need the owner's
 confirmation and review and checks cannot tell them apart. Undo a merge with a
-revert PR. Main requires resolved conversations, so once every other condition
-holds the same command resolves the open threads that Codex started; a thread
-from anyone else blocks the merge. The owner decided (2027-01-01) that this Markdown includes the
+revert PR. The owner decided (2027-01-01) that this Markdown includes the
 procedure and policy documents: for these self-merges the clean review and
 passed checks are enough, with no separate confirmation per change. The command is offered only when the
 runner's source checkout is separate from the checkout the turn works in. Raw
