@@ -70,6 +70,12 @@ class LocalResultPublicationTests(unittest.TestCase):
         self.commit({"tools/a.py": "x = 2\r" + TOKEN + "\n"})
         self.assertIn("TOKEN", self.check()["reasons"])
 
+    def test_shallow_boundary_cannot_hide_an_ancestor(self):
+        self.commit({"tools/a.py": TOKEN + "\n"})
+        self.commit({"tools/a.py": "x = 2\n"})
+        (self.root / ".git" / "shallow").write_text(self.git("rev-parse", "HEAD") + "\n")
+        self.assertIn("TOKEN", self.check()["reasons"])
+
     def test_content_removed_by_a_later_commit_still_blocks(self):
         self.commit({"tools/a.py": TOKEN + "\n"})
         self.commit({"tools/a.py": "x = 2\n"})
@@ -93,10 +99,12 @@ class LocalResultPublicationTests(unittest.TestCase):
                 self.assertNotIn("insteadof", local.lower())
                 subprocess.run(["git", "cat-file", "-e", head + "^{commit}"],
                                cwd=cwd, check=True)
+            if argv[-1] == ".sha":
+                return self.base.encode()
             calls.append(argv)
             return json.dumps({"number": 7}).encode()
 
-        result = publication.publish(str(self.root), self.base, "HEAD", "o/r", 541, run=run)
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541, run=run)
         self.assertEqual((result["verdict"], result["pull_request"]), ("PUBLISHED", 7))
         self.assertEqual(calls[0][-2:], ["https://github.com/o/r.git",
                                          head + ":refs/heads/claude/direct-" + head[:12]])
@@ -107,8 +115,12 @@ class LocalResultPublicationTests(unittest.TestCase):
 
     def test_blocked_result_is_not_pushed(self):
         self.commit({"tools/a.py": TOKEN + "\n"})
-        result = publication.publish(str(self.root), self.base, "HEAD", "o/r", 541,
-                                     run=lambda *_: self.fail("must not run"))
+        def run(argv, cwd):
+            if argv[-1] != ".sha":
+                self.fail("must not run")
+            return self.base.encode()
+
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541, run=run)
         self.assertEqual(result["verdict"], "BLOCK")
 
 

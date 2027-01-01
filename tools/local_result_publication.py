@@ -13,11 +13,13 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 _ROOTS = ("tools/", "tests/", "docs/", "features/")
 _MAX_COMMITS, _MAX_FILES, _MAX_BYTES = 20, 20, 512 * 1024
 _SIGNATURE = re.compile(r"^Signed: Claude Code headless [\w.-]+ [\w.-]+$", re.M)
+_SHA = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 _PRIVATE = {
     "TOKEN": re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[A-Za-z0-9_-]{20,}"
@@ -45,10 +47,31 @@ def _scan(text, reasons):
     reasons.update(name for name, pattern in _PRIVATE.items() if pattern.search(text))
 
 
+@contextmanager
+def _clean_repository(cwd):
+    """An empty repository that borrows only the checkout's objects.
+
+    The checkout is untrusted: its hooks, config, refs and shallow boundary must
+    not decide what is inspected or pushed.
+    """
+    objects = _git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    with tempfile.TemporaryDirectory() as clean:
+        _run(["git", "init", "--bare", "-q", clean], clean)
+        Path(clean, "objects", "info", "alternates").write_bytes(objects)
+        yield clean
+
+
+def _resolve(cwd, ref):
+    return _git(cwd, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
+
+
 def check(cwd, base, head):
     """Return the verdict for every commit in base..head, each one published."""
-    base, head = (_git(cwd, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
-                  for ref in (base, head))
+    with _clean_repository(cwd) as clean:
+        return _inspect(clean, _resolve(cwd, base), _resolve(cwd, head))
+
+
+def _inspect(cwd, base, head):
     reasons, files = set(), set()
     commits = _git(cwd, "rev-list", "--reverse", base + ".." + head).decode().split()
     if not commits:
@@ -103,26 +126,26 @@ def check(cwd, base, head):
             "base": base, "head": head, "files": sorted(files)}
 
 
-def publish(cwd, base, head, repository, issue, run=_run):
+def publish(cwd, head, repository, issue, run=_run):
     """Push the checked commit to claude/direct-<sha> and open a draft PR."""
     if not _REPOSITORY.fullmatch(repository) or issue < 1:
         raise ValueError("repository and owning issue are required")
-    result = check(cwd, base, head)
-    if result["verdict"] != "PASS":
-        return result
-    sha = result["head"]
-    branch = "claude/direct-" + sha[:12]
-    message = _git(cwd, "log", "-1", "--format=%s%x00%B", sha).decode("utf-8", "replace")
-    title, _, body = message.partition("\0")
-    signature = _SIGNATURE.search(body).group(0)
-    # Push from an empty repository: the checkout's hooks, URL rewrites and
-    # tag settings are untrusted. Only its objects are borrowed.
-    objects = _git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects")
-    with tempfile.TemporaryDirectory() as clean:
-        _run(["git", "init", "--bare", "-q", clean], clean)
-        Path(clean, "objects", "info", "alternates").write_bytes(objects)
+    # The published history starts at the real main, never at a local ref.
+    base = run(["gh", "api", "repos/" + repository + "/commits/main", "--jq", ".sha"],
+               cwd).decode().strip()
+    if not _SHA.fullmatch(base):
+        raise RuntimeError("remote main is unreadable")
+    sha = _resolve(cwd, head)
+    with _clean_repository(cwd) as clean:
+        result = _inspect(clean, base, sha)
+        if result["verdict"] != "PASS":
+            return result
+        branch = "claude/direct-" + sha[:12]
+        message = _git(clean, "log", "-1", "--format=%s%x00%B", sha).decode("utf-8", "replace")
         run(["git", "push", "--no-follow-tags", "https://github.com/" + repository + ".git",
              sha + ":refs/heads/" + branch], clean)
+    title, _, body = message.partition("\0")
+    signature = _SIGNATURE.search(body).group(0)
     pr = run(["gh", "api", "repos/" + repository + "/pulls", "-f", "title=" + title,
               "-f", "head=" + branch, "-f", "base=main", "-F", "draft=true", "-f",
               "body=- Owning-Issue: #%d\n- Formal review required: yes\n"
@@ -146,7 +169,7 @@ def main(argv=None):
         p.error("publish needs --repository and --issue")
     try:
         result = (check(args.cwd, args.base, args.head) if args.command == "check" else
-                  publish(args.cwd, args.base, args.head, args.repository, args.issue))
+                  publish(args.cwd, args.head, args.repository, args.issue))
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"verdict": "ERROR", "reason": str(error)}))
         return 2
