@@ -99,7 +99,10 @@ def _github_access(repository, instance, run_id):
         "or review findings on them first, and leave merging to others. A PR body must contain "
         # The required pr-owner-metadata check fails without the owning Issue.
         "the lines `- Owning-Issue: #<number>`, `- Formal review required: yes`, "
-        "`- Different reviewer required: yes` and `- Implementer-System: Claude Code`. Sign every write: "
+        "`- Different reviewer required: yes` and `- Implementer-System: Claude Code`. "
+        # A checkout left on a squash-merged branch would carry old commits into the next PR.
+        "Start each new change with `git fetch origin main`, then "
+        "`git switch -c claude/<new-name> origin/main`. Sign every write: "
         "end each comment, review, Issue or PR body and commit message with the line "
         "`Signed: Claude Code headless " + instance + " " + run_id + "`."
     )
