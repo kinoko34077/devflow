@@ -377,6 +377,55 @@ class GitHubReader:
                 return comments
             page += 1
 
+    def read_recent_issue(self, repository: str, issue_number: int, *, limit: int) -> dict[str, Any]:
+        """Read an exact Issue and its newest bounded comment window.
+
+        GitHub's issue comments endpoint is oldest-first. Use the native count
+        to visit only the last pages, then recheck the Issue revision/count.
+        This is a discovery window, never complete mailbox or execution proof.
+        """
+        if type(issue_number) is not int or issue_number < 1:
+            raise DevflowMCPError("Invalid Issue number.", reason_code="INVALID_ISSUE_NUMBER")
+        if type(limit) is not int or not 1 <= limit <= MAX_GITHUB_REST_PER_PAGE:
+            raise DevflowMCPError("Invalid recent comment limit.", reason_code="INVALID_RECENT_COMMENT_LIMIT")
+        repository = normalize_repository(repository)
+        issue = self.get_issue(repository, issue_number)
+        count = issue.get("comments")
+        revision = issue.get("updated_at")
+        if type(count) is not int or count < 0 or type(revision) is not str or not revision:
+            raise DevflowMCPError("Issue comment inventory unavailable.", reason_code="ISSUE_WINDOW_UNAVAILABLE")
+        size = MAX_GITHUB_REST_PER_PAGE
+        pages = []
+        if count:
+            last = (count - 1) // size + 1
+            first = max(0, count - limit) // size + 1
+            expected_url = self._repository_url(repository, f"issues/{issue_number}")
+            for page in range(first, last + 1):
+                query = urllib.parse.urlencode({"per_page": size, "page": page})
+                rows = self._read(self._repository_url(repository, f"issues/{issue_number}/comments?{query}"))
+                expected_size = min(size, count - (page - 1) * size)
+                if (type(rows) is not list or len(rows) != expected_size or any(
+                    type(row) is not dict or type(row.get("id")) is not int or row["id"] < 1
+                    or row.get("issue_url") != expected_url
+                    or type(row.get("created_at")) is not str or type(row.get("body")) not in (str, type(None))
+                    for row in rows
+                )):
+                    raise DevflowMCPError("Issue comment window changed or is invalid.", reason_code="ISSUE_WINDOW_UNAVAILABLE")
+                pages.extend(rows)
+        if (len({row["id"] for row in pages}) != len(pages)
+                or any(a["created_at"] > b["created_at"] for a, b in zip(pages, pages[1:]))):
+            raise DevflowMCPError("Issue comment window is inconsistent.", reason_code="ISSUE_WINDOW_UNAVAILABLE")
+        current = self.get_issue(repository, issue_number)
+        if (current.get("comments") != count or current.get("updated_at") != revision
+                or any(current.get(key) != issue.get(key) for key in ("title", "body", "state"))):
+            raise DevflowMCPError("Issue changed during window read.", reason_code="ISSUE_WINDOW_UNAVAILABLE")
+        return {
+            "issue": {key: issue.get(key) for key in ("number", "title", "body", "html_url", "state", "updated_at")},
+            "comments": pages[-limit:], "comment_count": count,
+            "window_complete": count <= limit, "atomic_snapshot": False,
+            "can_authorize_execution": False,
+        }
+
     def read_updated_range(
         self, repository: str, *, kind: str,
         from_utc: str | None = None, to_utc: str | None = None,
