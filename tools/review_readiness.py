@@ -198,7 +198,8 @@ def _review_rejection(
 
     blocking = _blocking_findings(body)
     if blocking is None or blocking.casefold() != "none":
-        return "Formal review declares blocking findings or lacks a clear none result"
+        return ("Formal review declares blocking findings or lacks a clear none result "
+                "(a clean review needs exactly one line '- Blocking findings: none')")
 
     state = str(review.get("state") or "").upper()
     expected_decision = _STATE_TO_DECISION.get(state)
