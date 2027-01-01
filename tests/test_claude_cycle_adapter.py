@@ -5,6 +5,10 @@ from io import StringIO
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+import os
+import signal
+import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -350,17 +354,16 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertEqual(self.state()["last"]["outcome"], "FAILURE")
         self.assertEqual(len(self.calls), 2)
 
-    def test_unproven_or_background_result_stays_reserved(self):
+    def test_unproven_result_is_recorded_as_failure_by_the_next_invocation(self):
         for result in ((-9, "", ""), (0, OK[1], "Background tasks still running")):
             with self.subTest(result=result):
                 self.assertEqual(self.run_cycle(result, max_runs=2), "UNKNOWN")
-                active = self.state()["active"]
-                self.assertIsNotNone(active)
-                self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
-                self.assertEqual(self.state()["active"], active)
-                runner.cycle_command(self.root, "claude", "failure",
-                                     run_id=active["run_id"], generation=active["generation"])
-        self.assertEqual(len(self.calls), 2)
+                abandoned = self.state()["active"]["run_id"]
+                with redirect_stderr(StringIO()) as err:
+                    self.assertEqual(self.run_cycle(OK), "SUCCESS")
+                self.assertIn("abandoned_run_id=" + abandoned, err.getvalue())
+                self.assertIsNone(self.state()["active"])
+                self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"], self.calls[-1][2])
 
     def test_leaving_during_run_does_not_interrupt_or_start_another(self):
         def leave():
@@ -491,20 +494,68 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(overlap), "SUCCESS")
         self.assertEqual(self.state()["linear_completed"], 1)
 
-    def test_killed_adapter_is_visible_and_other_launchers_stay_busy(self):
+    @unittest.skipIf(os.name == "nt", "a Windows child does not keep the lock")
+    def test_child_of_a_killed_adapter_keeps_the_next_one_busy(self):
+        pid_file = self.root / "child.pid"
+        child = self.root / "fake-claude"
+        child.write_text("#!%s\nimport os, time\nopen(%r, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+                         % (sys.executable, str(pid_file)))
+        child.chmod(0o755)
+        code = ("from tools import claude_cycle_adapter as a\nfrom pathlib import Path\n"
+                "a.run_cycle(Path(%r), 'claude', %r, %r, auth_check=lambda *_: True)\n"
+                % (str(self.root), str(child), str(self.root)))
+        parent = subprocess.Popen([sys.executable, "-B", "-c", code],
+                                  cwd=Path(__file__).resolve().parents[1])
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.kill)
+        deadline = time.monotonic() + 20
+        while not (pid_file.exists() and pid_file.read_text()):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        try:
+            parent.kill()
+            parent.wait()
+            self.assertEqual(self.run_cycle(), "BUSY")
+        finally:
+            os.kill(pid, signal.SIGKILL)
+        while True:
+            with redirect_stderr(StringIO()):
+                status = self.run_cycle(OK)
+            if status != "BUSY":
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.assertEqual(status, "SUCCESS")
+
+    @unittest.skipIf(os.name == "nt", "a Windows child does not keep the lock")
+    def test_child_left_by_an_unknown_result_keeps_the_next_one_busy(self):
+        children = []
+        self.addCleanup(lambda: [(c.kill(), c.wait()) for c in children])
+
+        def leaves_child(*_):
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"], close_fds=False))
+            return (0, OK[1], "Background tasks still running")
+
+        self.assertEqual(adapter.run_cycle(
+            self.root, "claude", "/bin/claude", str(self.root),
+            auth_check=lambda *_: True, launch=leaves_child), "UNKNOWN")
+        self.assertEqual(self.run_cycle(), "BUSY")
+        children[0].kill()
+        children[0].wait()
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
+
+    def test_killed_adapter_does_not_stop_the_loop_and_other_launchers_stay_busy(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_cycle(KeyboardInterrupt())
-        with redirect_stderr(StringIO()) as err:
-            self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
-        active = self.state()["active"]
-        self.assertIn("unknown_run_id=%s generation=%s" % (active["run_id"], active["generation"]),
-                      err.getvalue())
-        runner.cycle_command(self.root, "claude", "failure",
-                             run_id=active["run_id"], generation=active["generation"])
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
         runner.cycle_command(self.root, "claude", "begin", run_id="claude-manual",
                              generation=self.state()["generation"])
         self.assertEqual(self.run_cycle(), "BUSY")
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)
 
     def test_expired_login_records_failure_and_pauses_without_retry(self):
         message = adapter._LOGIN_EXPIRED

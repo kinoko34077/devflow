@@ -12,10 +12,9 @@ an already authenticated `claude -p`, and reports what the CLI itself proved:
 Success means the turn ended normally, not that its work was accepted; CI and
 review stay with the owning Issue/PR. A linear turn whose result lists
 permission_denials also requests a reassessment, so the next turn can reroute
-around the refused action; the adapter grants nothing. After an unknown result, check what the
-run did and report it with `local_autorunner cycle --event success|failure`.
-Until then every later invocation exits non-zero with UNKNOWN_RESERVED, so a
-fixed job keeps showing the stall; an overlapping live run is BUSY, exit 0.
+around the refused action; the adapter grants nothing. After an unknown result the
+next invocation records that run as failed and goes on with a reassessment, so
+nobody has to release it; an overlapping live run is BUSY, exit 0.
 
 The latest turn's CLI output, when there is any, is kept as
 `claude-<instance>.last-result.json` in the state directory, replacing the
@@ -313,7 +312,9 @@ def _launch(argv, cwd, env=None):
     done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                           env=None if env is None else {**os.environ, **env},
                           capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", check=False)
+                          errors="replace", check=False,
+                          # The child keeps the adapter lock (see run_cycle).
+                          close_fds=os.name == "nt")
     return done.returncode, done.stdout, done.stderr
 
 
@@ -387,8 +388,9 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
 
     One adapter per instance holds an OS lock for as long as it runs, so a
     second one is BUSY. A reservation this adapter made that is still active
-    while the lock is free has no reporting owner: UNKNOWN_RESERVED. It is
-    left untouched for an operator to check and report.
+    while the lock is free belongs to a run that is over: it is recorded as a
+    failure and the next turn starts. On Windows the lock does not cover the
+    child, so it stays UNKNOWN_RESERVED there.
     """
     if (model is None) != (effort is None) or model is not None and (
             not _MODEL_ID.fullmatch(model) or effort not in _EFFORTS):
@@ -401,11 +403,21 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     lock = runner.acquire(state_dir / ("claude-" + instance + ".lock"))
     if lock is None:
         return "BUSY"
+    status = None
     try:
-        return _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
-                           model, effort, allow_devflow_read, github_repo)
+        if os.name != "nt":
+            # A child that outlives the turn keeps the lock, so the next one
+            # stays BUSY. A release after a known result unlocks every holder.
+            os.set_inheritable(lock.fileno(), True)
+        status = _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
+                             model, effort, allow_devflow_read, github_repo)
+        return status
     finally:
-        runner.release(lock)
+        # Unknown or interrupted: only close, so a surviving child keeps it.
+        if status in (None, "UNKNOWN"):
+            lock.close()
+        else:
+            runner.release(lock)
 
 
 def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort,
@@ -418,12 +430,21 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             return observed["status"]
         active = observed["state"]["active"]
         if active is not None:
-            if active["run_id"].startswith(_RUN_PREFIX):
-                # The loop stays stopped until someone reports this outcome.
+            if not active["run_id"].startswith(_RUN_PREFIX):
+                return "BUSY"
+            if os.name == "nt":
+                # A child does not keep the lock here, so it may still run.
                 print("unknown_run_id=%s generation=%s" % (active["run_id"], active["generation"]),
                       file=sys.stderr)
                 return "UNKNOWN_RESERVED"
-            return "BUSY"
+            # We hold this instance's adapter lock, so that run is over. Record
+            # it as failed; the next turn reassesses and checks what it left.
+            recorded = _command(state_dir, instance, "failure", run_id=active["run_id"],
+                                generation=active["generation"])
+            if recorded["status"] != "RECORDED":
+                return recorded["status"]
+            print("abandoned_run_id=%s" % active["run_id"], file=sys.stderr)
+            observed = recorded
         if observed["state"]["mode"] != "auto":
             return "PAUSED"
         if not auth_check(claude, cwd):

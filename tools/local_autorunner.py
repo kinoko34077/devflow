@@ -373,7 +373,8 @@ _CYCLE_INSTRUCTIONS = {
 }
 
 
-def cycle_transition(previous, event, *, run_id=None, generation=None, participation=None, draw=None):
+def cycle_transition(previous, event, *, run_id=None, generation=None, participation=None,
+                     draw=None, expected_kind=None):
     """Return (state, decision) for an explicitly local, verified lifecycle event.
 
     BEGIN reserves one launch; it does not authorize or perform it. SUCCESS and
@@ -390,6 +391,9 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
 
     if event not in ("status", "mode", "begin", "success", "failure", "idle", "reassess"):
         raise ValueError("invalid cycle event")
+    if expected_kind is not None and (event != "begin" or type(expected_kind) is not str
+                                      or expected_kind not in _CYCLE_INSTRUCTIONS):
+        raise ValueError("expected kind applies only to a begin reservation")
     if (event in ("begin", "success", "failure", "idle")) != (run_id is not None):
         raise ValueError("run id required only for lifecycle events")
     if (event in ("begin", "success", "failure", "idle")) != (generation is not None):
@@ -455,6 +459,8 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
             return state, {"status": "DUPLICATE"}
         if state["mode"] != "auto":
             return state, {"status": "PAUSED"}
+        if expected_kind is not None and kind != expected_kind:
+            return state, {"status": "KIND_CHANGED", "next_kind": kind}
         state["generation"] += 1
         if kind == "REASSESS":
             # Consume only the request observed at start. New requests remain
@@ -492,7 +498,7 @@ def validate_cycle_instance(instance):
 
 
 def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None,
-                  pause_on_failure=False, reassess_on_success=False, lock_timeout=0):
+                  pause_on_failure=False, reassess_on_success=False, lock_timeout=0, expected_kind=None):
     """Persist a verified lifecycle event and optional GitHub comment receipt.
 
     The trusted adapter must verify the source and terminal independently, e.g.
@@ -561,7 +567,8 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
                 return {"status": "DUPLICATE_RECEIPT", "state": previous}
             if terminal in terminals:
                 raise ValueError("terminal already bound to another source")
-        state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation, participation=participation)
+        state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation,
+                                           participation=participation, expected_kind=expected_kind)
         if pause_on_failure and decision["status"] == "RECORDED" and state["mode"] == "auto":
             # Pause under the same lock as the terminal result. Preserve an
             # operator's concurrent manual/stopped choice.

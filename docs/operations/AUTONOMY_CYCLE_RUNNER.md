@@ -36,7 +36,7 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 3. The existing launcher calls `python -B -m tools.local_autorunner tick --state-dir <state>`.
 
 The fixed-job example deliberately runs one turn. AutoRunner's timeout can
-kill a running turn and leave its reservation unknown. Its dispatch lock also
+kill a running turn; the next tick records that run as failed and goes on. Its dispatch lock also
 covers the job's lifetime. Do not configure `--continuous` in a timed fixed
 job.
 
@@ -172,24 +172,20 @@ Read the cycle status.
 
 - `active` is `null`: nothing is reserved. Check the login and settings
   (`AUTH_BLOCKED`) or the last failed turn.
-- `active` is not `null` and no adapter is running: the outcome is unknown
-  (`UNKNOWN_RESERVED`). This includes a job killed at its timeout. First check
-  what that run actually did and that its process has ended. The Claude adapter
-  keeps the latest CLI output in
-  `<state>/claude-<instance>.last-result.json`; use it only when its `run_id`
-  equals `active.run_id`. A run that left no output, such as a killed adapter,
-  leaves an earlier run's file in place. The file may hold private source text,
-  so do not copy it into Git or public records. Then report the verified outcome
-  with the reserved values:
+- `active` is not `null`: for the Claude adapter, nothing to do. The next tick
+  records a finished or killed run as failed (`abandoned_run_id=`) and the
+  following turn reassesses and checks what it left. While a child of that run
+  is still alive it keeps the adapter lock, so the tick stays `BUSY`. On Windows
+  the adapter stays `UNKNOWN_RESERVED`; check the process ended, then report it
+  with the command below. For a reservation made by
+  another launcher, that launcher reports it:
 
 ```sh
 python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-main \
-  --event success --run-id <active.run_id> --generation <active.generation>
+  --event failure --run-id <active.run_id> --generation <active.generation>
 ```
 
-Use `--event failure` for a failed turn. Use `--event idle` only for a verified
-explicit hold; it does not advance the linear count. Never report an outcome
-you have not verified, and do not edit `state.json` to release a reservation.
+Never report success you have not verified, and do not edit `state.json`.
 
 ## Existing Claude Cloud session
 
@@ -269,8 +265,17 @@ source with its preauthorized SHA256, a stable one-use run ID, the observed
 generation and a `revalidate_authority` callback; it acquires no grant or claim.
 Participation must already be `auto`. The default call asks for a structured
 source replacement. Pass `advisory_reassessment=True` only when `REASSESS` is
-due, for a plain read-only decision. Do not retry the same request under another
-run ID. After `UNKNOWN_RESERVED`, read the retained evidence (see
+due, for a plain read-only decision. For a due `LINEAR` step where no W target
+has yet been selected, `advisory_discovery=True` uses the same existing read-only,
+no-tool call with preauthorized current public Owner, Issue, PR and source
+observations rather than edit inputs. The AI chooses one concrete needed task,
+its actual references and proposed paths, or returns CYCLE_HOLD. A completed
+advisory is native analysis evidence only: the selected task and paths must go
+through the existing exact source/authority/duplicate qualification before any
+edit request. Do not add a separate selector, broaden tool or network access, or
+interpret a proposal as permission to act. The existing receipt identifies the
+advisory mode; an idle/unknown result never proves productive work. Do not retry
+the same request under another run ID. After `UNKNOWN_RESERVED`, read the retained evidence (see
 `read_retained_native_terminal`) instead of launching again.
 
 No standing production caller of this function is in the repository: selecting
