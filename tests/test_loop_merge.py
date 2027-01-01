@@ -1,6 +1,9 @@
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -130,11 +133,31 @@ class LoopMergeTests(unittest.TestCase):
                 self.assertEqual(loop_merge.main(extra), 2)
             run.assert_not_called()
 
-    def test_the_turn_can_remove_but_not_move_files(self):
-        _, argv = adapter._github_access("o/r", "claude-main", "run-1")
-        self.assertIn("Bash(git rm *)", argv)
-        self.assertNotIn("git mv *", " ".join(argv))
-        self.assertIn("Bash(git rm *.claude*)", argv[argv.index("--disallowedTools"):])
+    def test_removal_takes_one_tracked_file_outside_claude_settings(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git = lambda *a: subprocess.run(["git", "-C", repo, *a], check=True, capture_output=True)
+            git("init", "-q")
+            for name in (".claude/settings.json", "d/a.txt"):
+                Path(repo, name).parent.mkdir(exist_ok=True)
+                Path(repo, name).write_text("x")
+            git("add", "-A")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c")
+            previous = os.getcwd()
+            os.chdir(repo)
+            try:
+                with mock.patch("builtins.print"):
+                    for path in (".", "d", "*", ".claude/settings.json", ".CLAUDE/settings.json"):
+                        self.assertEqual(loop_merge.main(
+                            ["--repository", "o/r", "--remove", path]), 2, path)
+                    self.assertEqual(loop_merge.main(
+                        ["--repository", "o/r", "--remove", "d/a.txt"]), 0)
+            finally:
+                os.chdir(previous)
+            self.assertFalse(Path(repo, "d/a.txt").exists())
+            self.assertTrue(Path(repo, ".claude/settings.json").exists())
+        _, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
+        self.assertIn("loop_merge.py --repository o/r --remove *)", " ".join(argv))
+        self.assertNotIn("git rm", " ".join(argv))
 
     def test_command_names_the_runners_interpreter(self):
         command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
