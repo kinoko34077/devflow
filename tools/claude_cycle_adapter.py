@@ -21,7 +21,8 @@ A `--cloud` follow-up only acknowledges queueing, so it is never proof of a
 finished turn and is not supported here.
 
 The adapter adds no permission, model, credential or schedule of its own, except
-the single read command named by --allow-devflow-read.
+the single read command named by --allow-devflow-read and the owner-approved
+repository access of --github-repo, whose writes are signed.
 An instance may pin one with both --model (full ID) and --effort; see
 `_pin_environment` and `_used_only`.
 Register the instance first (`cycle --event mode --participation auto`).
@@ -55,6 +56,41 @@ _IDLE_INSTRUCTION = (
 # Opt-in, owner-approved read access for a headless turn: this one command only.
 _DEVFLOW_READ_TOOL = "--allowedTools=Bash(python -B -m tools.devflow_read_cli:*)"
 _DEVFLOW_READ_HINT = " Read GitHub with python -B -m tools.devflow_read_cli; run it as a single command."
+
+_REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
+
+
+def _github_access(repository, instance, run_id):
+    """Instruction and CLI rules for the owner-approved GitHub read/write (#541).
+
+    The rules are command-prefix matches, not a sandbox: `gh api` in the allowed
+    areas also accepts other methods and local file fields.
+    """
+    instruction = (
+        " GitHub access for " + repository + " is allowed: call `gh api repos/" + repository
+        + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches. Sign every write: "
+        "end each comment, review, Issue or PR body and commit message with the line "
+        "`Signed: Claude Code headless " + instance + " " + run_id + "`."
+    )
+    allowed = [
+        "Read", "Glob", "Grep", "Edit",
+        # Only where results are read and written; never settings, Actions or refs.
+        *("Bash(gh api repos/" + repository + "/" + area + "*)"
+          for area in ("issues", "pulls", "commits")),
+        "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git fetch *)",
+        "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)",
+        "Bash(git push -u origin claude/*)",
+    ]
+    denied = [
+        "Edit(.claude/**)", "Bash(git push *--force*)", "Bash(git push * -f*)",
+        # The allow rule sees only the first ref: refuse a destination or more refs.
+        "Bash(git push *:*)", "Bash(git push -u origin claude/* *)",
+        "Bash(gh api *DELETE*)", "Bash(gh api */merge*)",
+        # A dot segment would leave the allowed area.
+        "Bash(gh api *..*)",
+    ]
+    return instruction, ["--allowedTools", *allowed, "--disallowedTools", *denied]
+
 
 # Wait only for the shared state lock, never for an active reservation.
 _command = partial(runner.cycle_command, lock_timeout=5)
@@ -268,7 +304,7 @@ def approved_auth(claude, cwd):
 
 
 def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, auth_check=approved_auth,
-              model=None, effort=None, allow_devflow_read=False):
+              model=None, effort=None, allow_devflow_read=False, github_repo=None):
     """Run up to max_runs successive turns and return the last status.
 
     One adapter per instance holds an OS lock for as long as it runs, so a
@@ -279,6 +315,8 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     if (model is None) != (effort is None) or model is not None and (
             not _MODEL_ID.fullmatch(model) or effort not in _EFFORTS):
         raise ValueError("invalid model pin")
+    if github_repo is not None and not _REPOSITORY.fullmatch(github_repo):
+        raise ValueError("invalid repository")
     # Validate before constructing the lock path. Observe cycle state only
     # after acquiring the adapter lock, in _run_locked.
     runner.validate_cycle_instance(instance)
@@ -287,13 +325,13 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
         return "BUSY"
     try:
         return _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
-                           model, effort, allow_devflow_read)
+                           model, effort, allow_devflow_read, github_repo)
     finally:
         runner.release(lock)
 
 
 def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort,
-                allow_devflow_read):
+                allow_devflow_read, github_repo):
     status = "NOT_STARTED"
     for _ in (itertools.count() if max_runs is None else range(max_runs)):
         observed = _command(state_dir, instance, "status")
@@ -323,6 +361,10 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         argv = [claude, "-p", instruction, "--output-format", "json"]
         if allow_devflow_read:
             argv.append(_DEVFLOW_READ_TOOL)
+        if github_repo is not None:
+            access, rules = _github_access(github_repo, instance, run_id)
+            argv[2] += access
+            argv += rules
         extra = ()
         if model is not None:
             argv += ["--model", model, "--effort", effort]
@@ -383,7 +425,11 @@ def main(argv=None):
     p.add_argument("--effort", choices=_EFFORTS, help="Effort to pin; requires --model")
     p.add_argument("--allow-devflow-read", action="store_true",
                    help="Allow the turn to run python -B -m tools.devflow_read_cli")
+    p.add_argument("--github-repo",
+                   help="OWNER/NAME the turn may read and write; writes are signed")
     args = p.parse_args(argv)
+    if args.github_repo is not None and not _REPOSITORY.fullmatch(args.github_repo):
+        p.error("--github-repo must be OWNER/NAME")
     if (args.model is None) != (args.effort is None) or args.model is not None and not _MODEL_ID.fullmatch(args.model):
         p.error("--model (full ID) and --effort must be given together")
     state_dir = args.state_dir
@@ -397,7 +443,8 @@ def main(argv=None):
     status = run_cycle(state_dir, args.instance, args.claude, str(args.cwd),
                        max_runs=None if args.continuous else args.max_runs,
                        model=args.model, effort=args.effort,
-                       allow_devflow_read=args.allow_devflow_read)
+                       allow_devflow_read=args.allow_devflow_read,
+                       github_repo=args.github_repo)
     print(json.dumps({"status": status}))
     return 0 if status in ("SUCCESS", "PAUSED", "BUSY", "IDLE") else 1
 

@@ -112,6 +112,22 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                          runner._CYCLE_INSTRUCTIONS["LINEAR"] + adapter._IDLE_INSTRUCTION,
                          "--output-format", "json"])
 
+    def test_github_access_is_opt_in_scoped_and_signed(self):
+        self.assertEqual(self.run_cycle(OK, github_repo="owner/repo"), "SUCCESS")
+        argv = self.calls[0]
+        self.assertIn("Signed: Claude Code headless claude " + adapter._RUN_PREFIX, argv[2])
+        self.assertNotIn("\n", argv[2])
+        allowed = argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")]
+        self.assertIn("Bash(gh api repos/owner/repo/issues*)", allowed)
+        self.assertNotIn("Bash(gh api repos/owner/repo/*)", allowed)
+        self.assertNotIn("Bash", allowed)
+        denied = argv[argv.index("--disallowedTools") + 1:]
+        for rule in ("Bash(gh api */merge*)", "Bash(git push *:*)", "Bash(git push -u origin claude/* *)",
+                     "Bash(gh api *..*)"):
+            self.assertIn(rule, denied)
+        with self.assertRaises(ValueError):
+            self.run_cycle(OK, github_repo="owner/repo *")
+
     def test_refused_tool_calls_request_one_reassessment(self):
         denied = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False,
                                  "permission_denials": [{"tool_name": "Bash"}]}), "")
