@@ -91,7 +91,7 @@ class LoopMergeTests(unittest.TestCase):
         for name in ("docs/a.md", "tools/maintenance_coverage.py", "tests/test_maintenance_coverage.py"):
             self.assertTrue(admitted(name), name)
         for name in ("tools/loop_merge.py", "tools/review_readiness.py", "tests/test_loop_merge.py",
-                     "tools/pr_scope_effect.py", "tools/bootstrap_token_probe.py", "tools/json.py",
+                     "tools/pr_scope_effect.py", "tools/reference_seed_provider.py", "tools/bootstrap_token_probe.py", "tools/json.py",
                      "tools/__init__.py", "tools/diagnostics/a.py", "tests/helpers.py",
                      ".github/workflows/a.yml", "AGENTS.md", "docs/a.py"):
             self.assertFalse(admitted(name), name)

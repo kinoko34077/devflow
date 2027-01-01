@@ -56,6 +56,9 @@ def _protected(source=_SOURCE):
     todo = list(_GATES)
     for workflow in (source / ".github" / "workflows").glob("*.y*ml"):
         todo += re.findall(r"tools[./](\w+)", workflow.read_text(encoding="utf-8"))
+    # Workflows also run scripts/, which import tools of their own.
+    for script in (source / "scripts").rglob("*.py"):
+        todo += _imports(script)
     seen = set()
     while todo:
         name = todo.pop()
