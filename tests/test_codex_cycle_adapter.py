@@ -224,6 +224,70 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         self.assertEqual(next_result["state"]["linear_completed"], 1)
         self.assertEqual(self.calls(), ["probe","exec","probe","exec"])
 
+    def test_historical_receipt_survives_later_turn(self):
+        from tools.codex_cycle_adapter import read_retained_native_terminal
+        digest = hashlib.sha256(self.prepared.encode()).hexdigest()
+        self.settings("success")
+        tap = self.invoke("historical-first")
+        self.assertEqual(tap["status"], "RECORDED")
+        evidence = Path(tap["evidence_dir"])
+        receipt_path = evidence / "terminal-receipt.json"
+        self.assertEqual(hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+                         tap["terminal_receipt_sha256"])
+        def history():
+            return read_retained_native_terminal(self.state,run_id="historical-first",
+                                                 generation=tap["generation"],prepared_sha256=digest)
+        prior = history()
+        self.assertEqual(prior["status"],"RETAINED_NATIVE_TERMINAL_EVIDENCE")
+        self.assertEqual(prior["receipt"]["outcome"],"success")
+        self.assertEqual(prior["receipt"]["stdout_sha256"],tap["stdout_sha256"])
+        self.assertEqual(prior["receipt"]["result_sha256"],
+                         hashlib.sha256((evidence/"result.json").read_bytes()).hexdigest())
+        self.assertFalse(prior["quality_accepted"])
+        self.assertFalse(prior["can_authorize_execution"])
+        self.assertTrue(prior["terminal_proven"])
+        self.assertEqual(read_retained_native_terminal(self.state,run_id="historical-first",
+            generation=tap["generation"],prepared_sha256=digest,
+            expected_receipt_sha256=tap["terminal_receipt_sha256"]),prior)
+        self.assertEqual(read_retained_native_terminal(self.state,run_id="historical-first",
+            generation=tap["generation"],prepared_sha256=digest,expected_receipt_sha256="0"*64)["status"],"UNKNOWN")
+        self.settings("idle")
+        self.invoke("historical-second")
+        self.assertEqual(self.state_now()["last"]["run_id"],"historical-second")
+        self.assertEqual(history(),prior)
+        before = self.state_now()
+        raw = (evidence/"result.json").read_bytes()
+        (evidence/"result.json").write_bytes(raw+b" ")
+        self.assertEqual(history()["status"],"UNKNOWN")
+        (evidence/"result.json").write_bytes(raw)
+        receipt = receipt_path.read_bytes()
+        data = json.loads(receipt)
+        data["generation"] += 1
+        receipt_path.write_text(json.dumps(data))
+        self.assertEqual(history()["status"],"UNKNOWN")
+        receipt_path.write_bytes(receipt)
+        self.assertEqual(history(),prior)
+        self.assertEqual(self.state_now(),before)
+        self.assertEqual(self.calls(),["probe","exec","probe","exec"])
+
+    def test_receipt_write_failure_leaves_active_no_replay(self):
+        from tools import codex_cycle_adapter as adapter
+        write = adapter._write_retained
+        self.settings("success")
+        def broken(path, raw):
+            if path.name=="terminal-receipt.json":
+                raise OSError("fixture disk failure")
+            return write(path,raw)
+        with patch.object(adapter,"_write_retained",side_effect=broken):
+            first=self.invoke("receipt-write-failure")
+        self.assertEqual(first["status"],"UNKNOWN_RESERVED")
+        self.assertEqual(self.state_now()["active"]["run_id"],"receipt-write-failure")
+        self.assertEqual(adapter.read_retained_native_terminal(
+            self.state,run_id="receipt-write-failure",generation=first["generation"],
+            prepared_sha256=hashlib.sha256(self.prepared.encode()).hexdigest())["status"],"UNKNOWN")
+        self.assertEqual(self.invoke("receipt-write-failure")["status"],"ALREADY_RETAINED_NO_REPLAY")
+        self.assertEqual(self.calls(),["probe","exec"])
+
     def test_status_blocks_before_reservation_authority_blocks_after_retention(self):
         self.settings("idle", credits=True)
         initial = self.state_now()
@@ -262,6 +326,12 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         self.settings("unknown")
         first = self.invoke("unknown-first")
         self.assertEqual(first["status"],"UNKNOWN")
+        from tools.codex_cycle_adapter import read_retained_native_terminal
+        receipt=read_retained_native_terminal(self.state,run_id="unknown-first",generation=first["generation"],
+                    prepared_sha256=hashlib.sha256(self.prepared.encode()).hexdigest())
+        self.assertEqual(receipt["receipt"]["outcome"],"unknown")
+        self.assertEqual(receipt["status"],"RETAINED_NATIVE_TERMINAL_EVIDENCE")
+        self.assertFalse(receipt["terminal_proven"])
         self.assertTrue((Path(first["evidence_dir"])/"events.jsonl").is_file())
         self.assertEqual(self.state_now()["active"]["run_id"],"unknown-first")
         self.assertEqual(self.invoke("unknown-first")["status"],"ALREADY_RETAINED_NO_REPLAY")
