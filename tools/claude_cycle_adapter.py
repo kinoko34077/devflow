@@ -10,7 +10,9 @@ an already authenticated `claude -p`, and reports what the CLI itself proved:
 - anything else (killed, no result, unparseable): unknown, stays reserved
 
 Success means the turn ended normally, not that its work was accepted; CI and
-review stay with the owning Issue/PR. After an unknown result, check what the
+review stay with the owning Issue/PR. A linear turn whose result lists
+permission_denials also requests a reassessment, so the next turn can reroute
+around the refused action; the adapter grants nothing. After an unknown result, check what the
 run did and report it with `local_autorunner cycle --event success|failure`.
 Until then every later invocation exits non-zero with UNKNOWN_RESERVED, so a
 fixed job keeps showing the stall; an overlapping live run is BUSY, exit 0.
@@ -170,6 +172,12 @@ def _pin_conflict(cwd, model, effort):
     return False
 
 
+def _denials(stdout):
+    """Number of tool calls the CLI reports as refused in this turn."""
+    denied = json.loads(stdout).get("permission_denials")
+    return len(denied) if type(denied) is list else 0
+
+
 def _used_only(stdout, model):
     """True when the CLI reports that exactly the pinned model was used."""
     usage = json.loads(stdout).get("modelUsage")
@@ -305,6 +313,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             argv += ["--model", model, "--effort", effort]
             extra = (_pin_environment(model, effort),)
         idle = mismatch = expired = False
+        denied = 0
         try:
             result = launch(argv, cwd, *extra)
             outcome = classify(*result)
@@ -312,6 +321,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             if outcome == "success":
                 response = json.loads(result[1]).get("result")
                 idle = isinstance(response, str) and response.strip() == _IDLE_RESULT
+                denied = _denials(result[1])
             if model is not None and outcome == "success" and not _used_only(result[1], model):
                 outcome, idle, mismatch = "failure", False, True
         except OSError:
@@ -326,6 +336,11 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             return "UNKNOWN"
         if expired:
             return "AUTH_BLOCKED"
+        if denied:
+            print("permission_denials=%d" % denied, file=sys.stderr)
+            # A reassessment that is itself refused must not requeue forever.
+            if not idle and reserved["state"]["active"]["kind"] == "LINEAR":
+                _command(state_dir, instance, "reassess")
         if mismatch:
             # Do not spend again on an unproven model until an operator looks.
             _command(state_dir, instance, "mode", participation="manual")

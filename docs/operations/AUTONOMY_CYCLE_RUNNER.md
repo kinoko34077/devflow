@@ -53,6 +53,10 @@ mode after the current turn. No such launcher is installed by this procedure.
 `--max-runs N` remains available for bounded runs. Check any interrupted
 reservation before reporting its outcome.
 
+A turn can end normally after the CLI refused some of its tool calls. The
+adapter writes `permission_denials=<count>` to stderr and, after a linear turn,
+requests a reassessment. Permissions stay as the host configured them.
+
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 
