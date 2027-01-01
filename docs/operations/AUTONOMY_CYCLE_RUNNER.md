@@ -123,8 +123,13 @@ Read the cycle status.
   (`AUTH_BLOCKED`) or the last failed turn.
 - `active` is not `null` and no adapter is running: the outcome is unknown
   (`UNKNOWN_RESERVED`). This includes a job killed at its timeout. First check
-  what that run actually did and that its process has ended. Then report the
-  verified outcome with the reserved values:
+  what that run actually did and that its process has ended. The Claude adapter
+  keeps the latest CLI output in
+  `<state>/claude-<instance>.last-result.json`; use it only when its `run_id`
+  equals `active.run_id`. A run that left no output, such as a killed adapter,
+  leaves an earlier run's file in place. The file may hold private source text,
+  so do not copy it into Git or public records. Then report the verified outcome
+  with the reserved values:
 
 ```sh
 python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-main \
