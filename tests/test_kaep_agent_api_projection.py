@@ -264,6 +264,26 @@ class AgentProjectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(InvalidMessage, "AGENT_API_INVALID_ROW"):
                     api.project_agent_view(s, now=NOW)
 
+    def test_expected_head_projection_preserves_presence_and_rejects_invalid_values(self):
+        s = sample()
+        row = s["live_rows"][0]
+        out = api.project_agent_view(s, now=NOW)
+        self.assertNotIn("expected_head", out["rows"][0])
+
+        for expected_head in (None, "0123456789abcdef0123456789abcdef01234567"):
+            with self.subTest(expected_head=expected_head):
+                row["expected_head"] = expected_head
+                projected = api.project_agent_view(s, now=NOW)["rows"][0]
+                self.assertIn("expected_head", projected)
+                self.assertIs(projected["expected_head"], expected_head)
+
+        for expected_head in (True, 1, "", "0123456789ABCDEF0123456789ABCDEF01234567",
+                              "0123456789abcdef0123456789abcdef0123456"):
+            with self.subTest(expected_head=expected_head):
+                row["expected_head"] = expected_head
+                with self.assertRaisesRegex(InvalidMessage, "AGENT_API_INVALID_ROW"):
+                    api.project_agent_view(s, now=NOW)
+
     def test_wrong_root_count_or_forged_candidate_url_or_grant_rejected(self):
         for key, value in [
             ("issue_url", "https://another-site.com/"),
