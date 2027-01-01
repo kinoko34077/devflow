@@ -318,6 +318,12 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertIn("conflicts with main", instruction)
         self.assertIn("`git switch -c claude/<new-name> origin/main`", instruction)
 
+    def test_advisory_review_check_is_not_sent_back_as_work(self):
+        note = "review-readiness check is advisory"
+        self.assertIn(note, adapter._github_access("kinoko34077/devflow", "i", "run-1")[0])
+        # Another repository may require a check of that name.
+        self.assertNotIn(note, adapter._github_access("o/r", "i", "run-1")[0])
+
     def test_refused_arguments_are_a_known_failure(self):
         refused = "error: unknown option '--effort'\n"
         self.assertEqual(adapter.classify(1, "", refused), "failure")
