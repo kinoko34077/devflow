@@ -109,12 +109,21 @@ class LoopMergeTests(unittest.TestCase):
         # Only the review itself is still missing.
         self.assertEqual(result.reason, "No formal review provenance found", body)
 
-    def test_failed_ci_logs_are_readable_for_this_repository_only(self):
-        _, argv = adapter._github_access("o/r", "claude-main", "run-1")
-        denied = argv[argv.index("--disallowedTools"):]
-        self.assertIn("Bash(gh run view --repo o/r *)", argv)
-        self.assertIn("Bash(gh run view --repo o/r * --repo*)", denied)
-        self.assertIn("Bash(gh run view --repo o/r * -R*)", denied)
+    def test_failed_ci_logs_take_exactly_a_repository_and_a_run(self):
+        _, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
+        self.assertIn("loop_merge.py --repository o/r --log *)", " ".join(argv))
+        self.assertNotIn("gh run", " ".join(argv))
+        done = mock.Mock(returncode=0, stdout=b"boom", stderr=b"")
+        with mock.patch.object(loop_merge.subprocess, "run", return_value=done) as run, \
+                mock.patch("builtins.print"):
+            self.assertEqual(loop_merge.main(["--repository", "o/r", "--log", "7"]), 0)
+            self.assertEqual(run.call_args[0][0],
+                             ["gh", "run", "view", "7", "--repo", "o/r", "--log-failed"])
+            run.reset_mock()
+            for extra in (["--repository", "o/r", "--log", "7", "--repo", "x/y"],
+                          ["--repository", "o/r", "--log", "--repo=x/y"]):
+                self.assertEqual(loop_merge.main(extra), 2)
+            run.assert_not_called()
 
     def test_command_names_the_runners_interpreter(self):
         command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
