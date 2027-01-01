@@ -220,7 +220,9 @@ class ScopeSourceTests(unittest.TestCase):
                 else:
                     body="Trusted new owner instruction needs assessment"
                 self.append_comment(data,body)
-                self.assertEqual(self.run_fixture(pr,data)["status"],"NEEDS_EVIDENCE")
+                result=self.run_fixture(pr,data)
+                self.assertEqual(result["status"],"NEEDS_EVIDENCE")
+                self.assertEqual(result["blocking_comment_id"],10)
 
     def test_newer_explicit_unrelated_scope_or_untrusted_comment_not_revocation(self):
         pr,source,data=self.fixture()

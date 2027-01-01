@@ -304,7 +304,8 @@ def _evidence_only_progress_ids(rows: dict, task_ref: str) -> set[int]:
 
 
 def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str,
-                       digest: str, refs: dict[int, tuple[str, str]], now: datetime) -> None:
+                       digest: str, refs: dict[int, tuple[str, str]], now: datetime,
+                       examined: dict | None = None) -> None:
     selected_id = decision["id"]
     current = rows.get(selected_id)
     _require(isinstance(current, dict) and github_issue_trust.is_trusted_issue_author(current)
@@ -323,6 +324,8 @@ def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str
     for number, row in rows.items():
         if number == selected_id or number in refs or not github_issue_trust.is_trusted_issue_author(row):
             continue
+        if examined is not None:
+            examined["comment_id"] = number  # names the cause if the check below holds
         created, updated = _time(row.get("created_at")), _time(row.get("updated_at"))
         _require(created <= updated <= now, "OWNER_COMMENT_TIME_UNVERIFIED")
         newer = ((created, number) > (selected_at, selected_id)
@@ -358,6 +361,8 @@ def _reconcile_mailbox(rows: dict, decision: dict, *, task_ref: str, pr_ref: str
         other_gates = other["reconciliation_facts"]
         _require(not any(other_gates[key] for key in ("owning_blocker", "human_gate", "external_wait")),
                  "NEWER_OWNER_BLOCKER_OBSERVED")
+    if examined is not None:
+        examined.clear()
 
 
 def _pr_identity(pr: dict, repository: str, number: int) -> tuple:
@@ -519,6 +524,7 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
     clock = clock or (lambda: datetime.now(timezone.utc))
     output = {"status": "NEEDS_EVIDENCE", "can_authorize_execution": False,
               "read_only": True, "canonical_pr_ref": None}
+    examined: dict = {}
     try:
         _require(isinstance(repository, str) and _REPO.fullmatch(repository) is not None
                  and type(pr_number) is int and pr_number > 0
@@ -600,7 +606,7 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
         mailbox_at = clock()
         _reconcile_mailbox(mailbox, decision_comment, task_ref=task_ref,
                            pr_ref=output["canonical_pr_ref"], digest=digest,
-                           refs=bound_refs, now=mailbox_at)
+                           refs=bound_refs, now=mailbox_at, examined=examined)
         current_issue = get_json(f"{_API}{owner_repo}/issues/{owner_number}")
         verify_observed_issue_identity(current_issue, owner_repo, owner_number)
         owner_at = clock()
@@ -632,7 +638,8 @@ def collect_scope_candidate(*, repository: str, pr_number: int, comment_id: int,
                 "review_id": readiness.matched_review_id, "required_checks": required_checks,
                 "decision": asdict(decision)}
     except ScopeSourceError as exc:
-        return {**output, "reason": str(exc)}
+        return {**output, "reason": str(exc),
+                **({"blocking_comment_id": examined["comment_id"]} if examined else {})}
     except (DevflowMCPError, ValueError, OSError, subprocess.SubprocessError, KeyError,
             TypeError, AttributeError, RecursionError):
         return {**output, "reason": "SCOPE_SOURCE_UNAVAILABLE_OR_INVALID"}
