@@ -1,4 +1,5 @@
 import json
+import re
 from contextlib import redirect_stdout, redirect_stderr
 from io import StringIO
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 from tools import claude_cycle_adapter as adapter
 from tools import local_autorunner as runner
+from tools import local_result_publication
 
 OK = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False}), "")
 ERROR = (1, json.dumps({"type": "result", "subtype": "success", "is_error": True}), "")
@@ -34,6 +36,12 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
 
         return adapter.run_cycle(self.root, "claude", "/bin/claude", str(self.root),
                                  launch=launch, auth_check=lambda *_: True, **kwargs)
+
+    @staticmethod
+    def unsigned(instruction):
+        """The instruction without its per-run commit signature sentence."""
+        return re.sub(r" End every commit message with the line `Signed: [^`]+`\.", "",
+                      instruction, count=1)
 
     def state(self):
         return runner.cycle_command(self.root, "claude", "status")["state"]
@@ -108,7 +116,9 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(OK), "SUCCESS")
         self.assertEqual(self.state()["linear_completed"], 1)
         self.assertIsNone(self.state()["active"])
-        self.assertEqual(self.calls[0], ["/bin/claude", "-p",
+        argv = self.calls[0]
+        argv[2] = self.unsigned(argv[2])
+        self.assertEqual(argv, ["/bin/claude", "-p",
                          runner._CYCLE_INSTRUCTIONS["LINEAR"] + adapter._IDLE_INSTRUCTION,
                          "--output-format", "json"])
 
@@ -209,6 +219,8 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                                "is_error": False, "result": "CYCLE_HOLD"}), "")
         self.assertEqual(self.run_cycle(OK, hold, hold, max_runs=None), "IDLE")
         self.assertEqual(len(self.calls), 3)
+        self.assertRegex(self.calls[0][2], local_result_publication._SIGNATURE.pattern[1:-1].replace(
+            "Signed", "`Signed"))
         self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"], self.calls[2][2])
         self.assertIn("CYCLE_HOLD", self.calls[0][2])
         self.assertIsNone(self.state()["active"])
@@ -297,7 +309,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
     def test_successive_runs_reach_reassessment(self):
         self.assertEqual(self.run_cycle(*[OK] * 9, max_runs=9), "SUCCESS")
         self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"] + adapter._IDLE_INSTRUCTION,
-                      [call[2] for call in self.calls])
+                      [self.unsigned(call[2]) for call in self.calls])
 
     def test_error_result_and_launch_failure_are_failures_and_stop(self):
         for result in (ERROR, FileNotFoundError("claude")):

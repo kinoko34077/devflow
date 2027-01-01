@@ -377,6 +377,9 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         generation = reserved["state"]["active"]["generation"]
         instruction = reserved["instruction"]
         instruction += _IDLE_INSTRUCTION
+        # The publisher refuses an unsigned commit (tools.local_result_publication).
+        instruction += (" End every commit message with the line `Signed: Claude Code headless "
+                        + instance + " " + run_id + "`.")
         if allow_devflow_read:
             instruction += _DEVFLOW_READ_HINT
         argv = [claude, "-p", instruction, "--output-format", "json"]
