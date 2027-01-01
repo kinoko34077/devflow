@@ -54,7 +54,7 @@ Apply the mandatory development order in Drive `03_Development_Specification_Pri
 | Owning PR / Actions / tests | Diff, review and test evidence |
 | GitHub Project | Display only; **never authority** |
 
-**One-PR work writes no separate record.** When one run delivers the whole unit as one owner-linked PR, that PR (Owning-Issue, branch, head, checks) is its Session Record, progress record and cursor; check open PRs and live Sessions for overlap and do not post the others. Create them only when the work must survive without that PR (more than one run, blocked before a PR, or no diff).
+**One-PR work writes no separate record.** When one run delivers the whole unit as one owner-linked PR, that PR (Owning-Issue, branch, head, checks) is its Session Record and progress record; check open PRs and live Sessions for overlap and do not post those separately. Cursor rules (§2.2) are unchanged. Create them only when the work must survive without that PR (more than one run, blocked before a PR, or no diff).
 
 **Before nontrivial mutation:** inspect overlapping Execution Sessions; establish/resume one worker-owned Session Record on the owner Issue with bounded plan/provenance/checkpoint/next action. For every new ChatGPT, Codex or Claude record capture `Conversation-Title-At-Start` once from the exact visible title, else `UNAVAILABLE`; never infer/edit after rename or use it as identity, Claim, reviewer, timing or collision authority. Manual Sessions are **soft coordination, not atomic exclusion**.
 
