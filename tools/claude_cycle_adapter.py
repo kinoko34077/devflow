@@ -150,6 +150,9 @@ def classify(returncode, stdout, stderr=""):
         return None
     if _login_expired(returncode, stdout, stderr):
         return "failure"
+    # The CLI refused its own arguments before any turn, so nothing ran.
+    if returncode == 1 and not stdout.strip() and stderr.startswith("error: unknown option "):
+        return "failure"
     try:
         result = json.loads(stdout)
     except ValueError:

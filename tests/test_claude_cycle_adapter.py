@@ -308,6 +308,13 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertIn("open PRs signed by instance claude-main", instruction)
         self.assertIn("leave merging to others", instruction)
 
+    def test_refused_arguments_are_a_known_failure(self):
+        refused = "error: unknown option '--effort'\n"
+        self.assertEqual(adapter.classify(1, "", refused), "failure")
+        # Anything that may have started a turn stays unknown.
+        self.assertIsNone(adapter.classify(1, "{", refused))
+        self.assertIsNone(adapter.classify(-9, "", ""))
+
     def test_latest_output_is_retained_including_unknown(self):
         first = (0, json.dumps({"type": "result", "subtype": "success",
                                 "is_error": False, "result": "first answer"}), "")
