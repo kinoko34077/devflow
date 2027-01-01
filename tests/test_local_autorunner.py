@@ -27,27 +27,27 @@ class RunnerTests(unittest.TestCase):
                 release.join()
 
 
-    def test_cycle_instructions_include_discovery_without_selected_work(self):
+    def test_cycle_returns_shared_natural_language_instructions(self):
         with TemporaryDirectory() as d:
             root = Path(d)
             runner.cycle_command(root, "claude-main", "mode", participation="auto")
-            for index in range(2):
+            for index, kind in enumerate(("LINEAR", "REASSESS")):
                 observed = runner.cycle_command(root, "claude-main", "status")
-                run_id = "discovery-" + str(index)
+                run_id = "dictionary-" + str(index)
                 reserved = runner.cycle_command(
                     root, "claude-main", "begin", run_id=run_id,
                     generation=observed["state"]["generation"])
+                self.assertEqual(reserved["kind"], kind)
                 instruction = reserved["instruction"]
-                for required in ("no work is selected", "#1045", "#1416",
-                                 "active sessions", "incomplete discovery", "INCOMPLETE",
-                                 "read the body and the newest comments",
-                                 "unresolved_issue_discovery.role_review_issue_numbers",
-                                 "verify each relevant original Issue", "no TASK or execution authority"):
+                for required in ("続けて", "再開", "継続", "イーロン式で", "大局判断",
+                                 "ほんとにそれ書いてんの", "ほんとにそれ必要なの",
+                                 "AGENTS.md", "Drive 03", "necessity",
+                                 "independent work", "required CI/review"):
                     self.assertIn(required, instruction)
-                generation = reserved["state"]["active"]["generation"]
                 runner.cycle_command(root, "claude-main", "success",
-                                     run_id=run_id, generation=generation)
+                                     run_id=run_id, generation=reserved["state"]["active"]["generation"])
                 runner.cycle_command(root, "claude-main", "reassess")
+
     def test_daily_slots_and_midnight(self):
         self.assertEqual(runner.slot_for({"type":"daily","at":"04:00"},T),"2026-11-24T04:00:00+09:00")
         self.assertEqual(runner.slot_for({"type":"daily","at":"04:00"},T.replace(hour=3)),"2026-11-23T04:00:00+09:00")
