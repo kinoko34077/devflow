@@ -137,6 +137,16 @@ Use the repository's own template when present. Otherwise include, at minimum:
 
 Repository-local naming does not have to be exactly `Work Order:`. Information ownership matters more than identical labels.
 
+**Before writing or revising a roadmap or acceptance list (#1007)**, sort each item; only the first kind is this Issue's own unfinished work:
+
+- **Own:** what this Issue changes and accepts. List it here.
+- **Dependency:** another owner's result is needed. Link it with the minimum condition; do not copy its steps or progress.
+- **Impact check:** the smallest verification of effects this change directly causes.
+- **Follow-up link:** what comes next. It is not a completion condition.
+- **Out of scope:** related but not needed. Do not add it.
+
+Keep every condition the user set explicitly, including one that holds the Issue open until another owner finishes; waiting for that result does not make its work yours. Include cross-repository work when the user asks for it or the change cannot be split, and state why.
+
 ### Generic mechanism development and existing-repository rollout
 
 For a reusable mechanism intended to serve multiple managed repositories, its
