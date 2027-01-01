@@ -133,6 +133,9 @@ def _github_access(repository, instance, run_id, cwd=None):
         + ("Merge one only with `" + command + " <number>`; it merges after another system's "
            "clean review and the required checks, otherwise leave it. " if command
            else "Leave merging to others. ")
+        # Otherwise a fresh session redoes work that still waits for another merger.
+        + "Do not redo what any open PR already covers; one that only waits for a merger "
+        "needs nothing more from you, so take other work. "
         + "A PR body must contain "
         # The required pr-owner-metadata check fails without the owning Issue.
         "the lines `- Owning-Issue: #<number>`, `- Formal review required: yes`, "
