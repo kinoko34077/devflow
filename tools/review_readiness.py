@@ -616,6 +616,31 @@ def evaluate(
     return ReadinessResult(False, "Different reviewer is required but no differing current-head signature qualifies")
 
 
+def _checked_codex_result(repository: str, pr: dict, comments: list, get_json) -> ReadinessResult | None:
+    """Where editor history cannot be read (no GraphQL), use CI's own verdict.
+
+    Only for a current-head clean Codex summary whose latest review-readiness
+    check succeeded; that job verified the editor history itself.
+    """
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    summary = _latest_codex_summary(comments)
+    if summary is None or not _verified_codex_summary(summary, head_sha):
+        return None
+    try:
+        page = get_json(f"https://api.github.com/repos/{repository}/commits/{head_sha}"
+                        "/check-runs?check_name=review-readiness&filter=all&per_page=100")
+        runs = [r for r in page["check_runs"] if r["app"]["slug"] == "github-actions"]
+        if not runs or page["total_count"] > len(page["check_runs"]):
+            return None
+        newest = max(runs, key=lambda r: (r["started_at"], r["id"]))
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    if newest.get("conclusion") != "success":
+        return None
+    return ReadinessResult(True, "Current-head clean Codex review, confirmed by the review-readiness check",
+                           summary.get("id"))
+
+
 def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
     """Advisory readiness of every open PR, so a reviewer can pick work with one command."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
@@ -630,6 +655,8 @@ def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
         (pr, reviews, comments, verified), _, _ = _github_review_packet_with_reader(
             repository, row["number"], readers=readers, advisory_only=True)
         result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
+        if not result.ready:
+            result = _checked_codex_result(repository, pr, comments, readers[0]) or result
         body = str(pr.get("body") or "")
         queue.append({
             "pr": row["number"], "head": (pr.get("head") or {}).get("sha"),

@@ -36,3 +36,23 @@ class ReviewQueueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CheckedCodexVerdictTests(unittest.TestCase):
+    def test_uses_newest_ci_verdict_only_for_current_clean_summary(self):
+        from tests.test_review_readiness import HEAD, codex_summary
+        from tools.review_readiness import _checked_codex_result
+
+        def run(conclusion, started, app="github-actions"):
+            return {"id": 1, "app": {"slug": app}, "started_at": started, "conclusion": conclusion}
+
+        def check(comment, *runs):
+            return _checked_codex_result(
+                "o/r", {"head": {"sha": HEAD}}, [comment],
+                lambda url: {"total_count": len(runs), "check_runs": list(runs)})
+
+        self.assertTrue(check(codex_summary(), run("failure", "1"), run("success", "2")).ready)
+        self.assertIsNone(check(codex_summary(), run("success", "1"), run("failure", "2")))
+        self.assertIsNone(check(codex_summary(), run("success", "1", app="other")))
+        self.assertIsNone(check(codex_summary(unresolved=True), run("success", "1")))
+        self.assertIsNone(check(codex_summary(head="f" * 40), run("success", "1")))
