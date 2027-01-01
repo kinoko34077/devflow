@@ -93,10 +93,12 @@ def _merge_command(repository, instance, cwd):
     work = Path(cwd).resolve()
     if script.is_relative_to(work) or work.is_relative_to(script.parents[1]):
         return None
-    # Both go unquoted into a shell command and its allow rule: plain characters only.
-    if not all(re.fullmatch(r"[\w./:-]+", part) for part in (script.as_posix(), instance)):
+    # The runner's own interpreter: a host may have `python3` but no `python`.
+    python = Path(sys.executable).as_posix()
+    # All go unquoted into a shell command and its allow rule: plain characters only.
+    if not all(re.fullmatch(r"[\w./:-]+", part) for part in (python, script.as_posix(), instance)):
         return None
-    return "python -B " + script.as_posix() + " --repository " + repository + " --instance " + instance + " --pull"
+    return python + " -B " + script.as_posix() + " --repository " + repository + " --instance " + instance + " --pull"
 
 
 def _source_deny_rule():

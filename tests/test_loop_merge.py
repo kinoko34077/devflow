@@ -1,4 +1,5 @@
 from pathlib import Path
+import sys
 import unittest
 from unittest import mock
 
@@ -98,6 +99,12 @@ class LoopMergeTests(unittest.TestCase):
     def test_shell_syntax_in_the_instance_withholds_the_command(self):
         for instance in ("a;id", "a b", "a$x", "a*"):
             self.assertIsNone(adapter._merge_command("o/r", instance, "/tmp/elsewhere"))
+
+    def test_command_names_the_runners_interpreter(self):
+        command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
+        self.assertTrue(command.startswith(Path(sys.executable).as_posix() + " -B "))
+        with mock.patch.object(adapter.sys, "executable", "/opt/my python/bin/python3"):
+            self.assertIsNone(adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere"))
 
     def test_command_is_offered_only_outside_the_turn_checkout(self):
         offered, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
