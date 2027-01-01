@@ -616,6 +616,31 @@ def evaluate(
     return ReadinessResult(False, "Different reviewer is required but no differing current-head signature qualifies")
 
 
+def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
+    """Advisory readiness of every open PR, so a reviewer can pick work with one command."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError("repository must be owner/name")
+    readers = readers if readers is not None else _github_source_readers()
+    rows = readers[0](f"https://api.github.com/repos/{repository}/pulls?state=open&per_page=100")
+    # A full page could hide more open PRs: report that instead of a partial queue.
+    if not isinstance(rows, list) or len(rows) >= 100:
+        raise ValueError("open PR list incomplete")
+    queue = []
+    for row in rows:
+        (pr, reviews, comments, verified), _, _ = _github_review_packet_with_reader(
+            repository, row["number"], readers=readers, advisory_only=True)
+        result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
+        body = str(pr.get("body") or "")
+        queue.append({
+            "pr": row["number"], "head": (pr.get("head") or {}).get("sha"),
+            "draft": bool(pr.get("draft")),
+            "implementer_system": _single_field(body, "Implementer-System")[0],
+            "last_implementer_system": _single_field(body, "Last-Implementer-System")[0],
+            "ready": result.ready, "reason": result.reason,
+        })
+    return queue
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr-json", type=Path)
@@ -627,9 +652,19 @@ def main() -> int:
                         help="Optional live read-only typed Owner scope decision comment ID; never authorizes a merge.")
     parser.add_argument("--scope-acceptance-event", action="store_true",
                         help="Observe the existing trusted public Owner issue_comment event, read-only.")
+    parser.add_argument("--open", action="store_true",
+                        help="With --repository: one advisory readiness line per open PR.")
     args = parser.parse_args()
 
     try:
+        if args.open:
+            if (args.repository is None or args.pr_number is not None
+                    or args.pr_json or args.reviews_json or args.comments_json
+                    or args.scope_acceptance_comment is not None or args.scope_acceptance_event):
+                parser.error("--open takes --repository only")
+            for row in open_review_queue(args.repository):
+                print(json.dumps(row, ensure_ascii=True, separators=(",", ":")))
+            return 0
         if args.scope_acceptance_comment is not None or args.scope_acceptance_event:
             if args.scope_acceptance_event:
                 if (args.repository is not None or args.pr_number is not None
