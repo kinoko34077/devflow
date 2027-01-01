@@ -576,6 +576,7 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
         self.assertIn('test "$BASE_REF" = main', source)
         self.assertNotIn("ci_metadata_edit_gate", source)
         self.assertNotIn(": write", source)
+        self.assertIn("shell: bash\n", source)
 
     def test_pr_template_changes_run_the_main_push_required_gate(self):
         paths = self.text.split("    paths:\n", 1)[1].split("\n\npermissions:", 1)[0]
