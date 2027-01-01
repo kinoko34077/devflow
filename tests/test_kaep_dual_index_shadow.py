@@ -3,10 +3,13 @@
 The successor Issue number is synthetic. No GitHub Issue/comment is created,
 and neither recipient processing nor full source coverage is proven.
 """
+import io
 import json
 import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
-from tools.kaep_discovery_reader import discover_batch, discover_dual_index_shadow
+from tools.kaep_discovery_reader import discover_batch, discover_dual_index_shadow, main
 from tools.kaep_inbox_reader import InvalidMessage
 from tools.kaep_mailbox_codec import encode_comment
 from tools.kaep_request_sender import make_request
@@ -226,6 +229,23 @@ class DualIndexShadowTests(unittest.TestCase):
         self.assertTrue(diagnostics["index_scan_exhausted"])
         # An unreadable original is requested once per scan.
         self.assertEqual(fetched.count("kinoko34077/unreadable"), 1)
+
+    def test_pending_only_omits_answered_roots(self):
+        root, legacy = source_and_pointer(DISCOVERY_ISSUE)
+        reply = {**root, "message_id": "msg_dual_index_reply001", "in_reply_to": root["message_id"],
+                 "kind": "ACK", "recipient": "chatgpt",
+                 "idempotency_key": "kaep.dual.index.reply001"}
+        for comments, kept in (([comment(SOURCE_CID, root)], 1),
+                               ([comment(SOURCE_CID, root), comment(SOURCE_CID + 1, reply)], 0)):
+            values = [pages([comment(1, legacy)]), pages([]), pages(comments)]
+            with (self.subTest(kept=kept),
+                  patch("tools.kaep_discovery_reader.fetch_gh_pages", side_effect=values),
+                  redirect_stdout(io.StringIO()) as out):
+                main(["--dual-shadow", "--pending-only",
+                      "--expect-notice-actor", ACTOR, "--expect-source-actor", ACTOR])
+            result = json.loads(out.getvalue())
+            self.assertEqual(len(result["source_verified_roots"]), kept)
+            self.assertEqual(result["omitted_answered_or_cancelled_count"], 1 - kept)
 
     def test_truncated_index_does_not_claim_complete(self):
         root, old = source_and_pointer(DISCOVERY_ISSUE)

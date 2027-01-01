@@ -628,6 +628,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Read only approved #503 legacy or #789 successor")
     parser.add_argument("--dual-shadow", action="store_true",
                         help="GET-only #503 + approved #789 original-verifying bounded union")
+    parser.add_argument("--pending-only", action="store_true",
+                        help="Dual shadow only: output just verified roots with no "
+                             "observed reply or cancellation")
     parser.add_argument("--expect-notice-actor", required=True)
     parser.add_argument("--expect-source-actor", required=True)
     args = parser.parse_args(argv)
@@ -637,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
         # retire legacy #503. Other caller-provided Issue IDs are rejected.
         if args.index_issue not in (DISCOVERY_ISSUE, 789) or type(args.index_issue) is not int:
             fail("DISCOVERY_INDEX_NOT_APPROVED")
+        if args.pending_only and not args.dual_shadow:
+            fail("PENDING_ONLY_REQUIRES_DUAL_SHADOW")
         if args.dual_shadow:
             if args.index_issue != DISCOVERY_ISSUE or args.after_id != 0 or args.shadow_all:
                 fail("INVALID_DUAL_INDEX_ARGUMENTS")
@@ -648,6 +653,12 @@ def main(argv: list[str] | None = None) -> int:
                 expected_source_actor=args.expect_source_actor,
                 fetch_source=fetch_gh_pages,
             )
+            if args.pending_only:
+                roots = result["source_verified_roots"]
+                kept = [r for r in roots if not r["observed_reply_kinds"]
+                        and "cancellation_observation" not in r]
+                result = {**result, "omitted_answered_or_cancelled_count": len(roots) - len(kept),
+                          "source_verified_roots": kept}
             print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
             return 0 if result["status"] == "BOUNDED_DUAL_INDEX_READ" else 2
         index_pages = fetch_gh_pages(DISCOVERY_REPOSITORY, args.index_issue)
