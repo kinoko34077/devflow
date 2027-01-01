@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timezone
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from tools.generated_artifact_packager import package_generated_bytes
 from tools.generated_artifact_pr_bootstrap import (
@@ -256,7 +257,10 @@ class BootstrapTests(unittest.TestCase):
 
     def test_primary_owner_real_schema_reuses_readonly_plan(self):
         observed, now = self.primary_observation()
-        got = self.primary_plan(observed, now)
+        with patch("tools.generated_artifact_pr_bootstrap.package_generated_bytes",
+                   wraps=package_generated_bytes) as package:
+            got = self.primary_plan(observed, now)
+        self.assertEqual(package.call_count, 1)
         self.assertEqual(got, {**self.plan(), "primary_attempt_sha256": "1"*64,
             "oracle_receipt_sha256": hashlib.sha256(observed.oracle_bytes).hexdigest(),
             "acceptance_receipt_sha256": hashlib.sha256(observed.acceptance_bytes).hexdigest()})
