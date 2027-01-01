@@ -139,6 +139,10 @@ def _github_access(repository, instance, run_id, cwd=None):
            if repository == "kinoko34077/devflow" else "")
         + "Do not redo what any open PR already covers; one that only waits for a merger "
         "needs nothing more from you, so take other work. "
+        # Issues stay open after a merge (no closing keyword), so open PRs alone miss finished work.
+        + "Nor what a merged PR already did: list recent ones with `gh api repos/" + repository
+        + "/pulls -X GET -f state=closed -f sort=updated -f direction=desc -f per_page=30 "
+        "--jq '.[]|[.number,.merged_at,.title]'`. "
         + "A PR body must contain "
         # The required pr-owner-metadata check fails without the owning Issue.
         "the lines `- Owning-Issue: #<number>`, `- Formal review required: yes`, "
