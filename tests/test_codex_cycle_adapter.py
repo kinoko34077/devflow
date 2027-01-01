@@ -138,9 +138,20 @@ import time
 
 root = Path(__file__).parent
 settings = json.loads((root / "provider.json").read_text())
+args = sys.argv[1:]
+probe = "app-server" in args
+command = "app-server" if probe else "exec"
+prefix = args[:args.index(command)]
+if not probe:
+    assert prefix[:2] == ["-a", "never"]
+    prefix = prefix[2:]
+assert len(prefix) % 2 == 0 and all(k == "-c" for k in prefix[::2])
+overrides = dict(value.split("=",1) for value in prefix[1::2])
 with (root / "calls.txt").open("a") as log:
-    log.write(("probe" if sys.argv[1] == "app-server" else "exec") + "\n")
-if sys.argv[1] == "app-server":
+    log.write(("probe" if probe else "exec") + "\n")
+with (root / "isolation.txt").open("a") as log:
+    log.write(json.dumps(prefix) + "\n")
+if probe:
     for line in sys.stdin:
         req = json.loads(line)
         if "id" not in req:
@@ -161,6 +172,23 @@ if sys.argv[1] == "app-server":
             continue
         if method == "initialize":
             result = {"initialized": True}
+        elif method == "config/read":
+            if settings.get("malformed_config"):
+                result = {"config": {"mcp_servers": []}}
+            else:
+                servers = {name: {"enabled": overrides.get("mcp_servers."+name+".enabled") != "false",
+                                  "env": {"PRIVATE_FIXTURE": "do-not-return"}}
+                           for name in settings.get("configured_servers", [])}
+                features = {key.removeprefix("features."): value == "true"
+                            for key,value in overrides.items() if key.startswith("features.")}
+                if settings.get("managed_feature"):
+                    features[settings["managed_feature"]] = True
+                if settings.get("missing_feature"):
+                    features.pop(settings["missing_feature"], None)
+                if settings.get("managed_server"):
+                    servers[settings["managed_server"]]["enabled"] = True
+                result = {"config": {"mcp_servers": servers, "features": features,
+                                     "web_search": "disabled" if overrides.get("web_search") == '"disabled"' else None}}
         elif method == "account/rateLimits/read":
             if settings.get("missing_rate"):
                 raise SystemExit(0)
@@ -177,9 +205,9 @@ if sys.argv[1] == "app-server":
         print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}), flush=True)
     raise SystemExit(0)
 
-args = sys.argv[1:]
-assert args[:4] == ["-a", "never", "-c", 'web_search="disabled"']
-assert args[4] == "exec"
+assert overrides.get("web_search") == '"disabled"'
+assert overrides.get("features.apps") == "false" and overrides.get("features.plugins") == "false"
+assert "exec" in args
 assert args[args.index("--model")+1] == "gpt-6-luna"
 assert args[args.index("--sandbox")+1] == "read-only"
 assert "--ephemeral" in args and "--json" in args and args[-1] == "-"
@@ -280,7 +308,7 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         return True
 
     def invoke(self, run_id, *, generation=None, authority=None, expected_digest=None,
-               advisory_reassessment=False, advisory_discovery=False):
+               advisory_reassessment=False, advisory_discovery=False, disabled_mcp_servers=()):
         return run_authorized_source_once(
             self.state, "codex", run_id=run_id,
             generation=self.state_now()["generation"] if generation is None else generation,
@@ -289,7 +317,8 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
                              if expected_digest is None else expected_digest),
             codex=str(self.codex),
             revalidate_authority=self.authority if authority is None else authority,
-            advisory_reassessment=advisory_reassessment, advisory_discovery=advisory_discovery)
+            advisory_reassessment=advisory_reassessment, advisory_discovery=advisory_discovery,
+            disabled_mcp_servers=disabled_mcp_servers)
 
     def retained(self, run_id, result, *, advisory=True, discovery=False):
         return read_retained_native_terminal(
@@ -376,8 +405,8 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         self.settings("success")
         before = self.state_now()
         probe = adapter._probe_native_status
-        def concurrent_reassessment(*args):
-            result = probe(*args)
+        def concurrent_reassessment(*args, **kwargs):
+            result = probe(*args, **kwargs)
             self.due()
             return result
         with patch.object(adapter, "_probe_native_status", side_effect=concurrent_reassessment):
@@ -626,13 +655,13 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         for index, (method, fault, reason, calls) in enumerate((
             ("initialize", -32600, "STATUS_RPC_INVALID_REQUEST", ["initialize"]),
             ("account/rateLimits/read", -32603, "RATE_STATUS_RPC_INTERNAL_ERROR",
-             ["initialize", "account/rateLimits/read"]),
+             ["initialize", "config/read", "account/rateLimits/read"]),
             ("account/rateLimits/read", 400123, "RATE_STATUS_RPC_ERROR",
-             ["initialize", "account/rateLimits/read"]),
+             ["initialize", "config/read", "account/rateLimits/read"]),
             ("account/rateLimits/read", "timeout", "RATE_STATUS_TIMEOUT",
-             ["initialize", "account/rateLimits/read"]),
+             ["initialize", "config/read", "account/rateLimits/read"]),
             ("model/list", "missing", "MODEL_LIST_RESULT_MISSING",
-             ["initialize", "account/rateLimits/read", "model/list"]),
+             ["initialize", "config/read", "account/rateLimits/read", "model/list"]),
         )):
             with self.subTest(reason=reason):
                 if log.exists():
@@ -644,6 +673,58 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
                 self.assertEqual(self.state_now(), initial)
         self.assertEqual(self.calls(), ["probe"] * 5)
         self.assertEqual(self.grants, [])
+
+    def test_native_tool_isolation_matches_preflight_and_exec(self):
+        self.settings("success", configured_servers=["fixture-a", "fixture_b"])
+        response = self.invoke("isolated-native", disabled_mcp_servers=("fixture_b", "fixture-a"))
+        self.assertEqual(response["status"], "RECORDED")
+        args = [json.loads(line) for line in (self.root/"isolation.txt").read_text().splitlines()]
+        self.assertEqual(len(args), 2)
+        self.assertEqual(args[0], args[1])
+        self.assertIn("mcp_servers.fixture-a.enabled=false", args[0])
+        self.assertIn("mcp_servers.fixture_b.enabled=false", args[0])
+        self.assertNotIn("--ignore-user-config", args[0])
+        self.assertNotIn("PRIVATE_FIXTURE", str(response))
+        history = self.retained("isolated-native", response, advisory=False)
+        self.assertTrue(history["terminal_proven"])
+        digest = hashlib.sha256(json.dumps(args[0], ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+        self.assertEqual(history["receipt"]["tool_isolation_sha256"], digest)
+        reserved = Path(response["evidence_dir"])/"reservation.json"
+        value = json.loads(reserved.read_text())
+        value["tool_isolation_sha256"] = "0"*64
+        reserved.write_text(json.dumps(value))
+        self.assertEqual(self.retained("isolated-native", response, advisory=False)["status"], "UNKNOWN")
+
+    def test_native_tool_isolation_holds_before_model_or_reservation(self):
+        before = self.state_now()
+        log = self.root/"rpc.txt"
+        cases = (
+            {"configured_servers":["fixture-a", "new-server"]},
+            {"configured_servers":["fixture-a"], "managed_server":"fixture-a"},
+            {"configured_servers":["fixture-a"], "managed_feature":"apps"},
+            {"configured_servers":["fixture-a"], "managed_feature":"image_generation"},
+            {"configured_servers":["fixture-a"], "managed_feature":"send_message_to_user_async"},
+            {"configured_servers":["fixture-a"], "managed_feature":"deferred_executor"},
+            {"configured_servers":["fixture-a"], "missing_feature":"plugins"},
+            {"malformed_config":True},
+        )
+        for index, settings in enumerate(cases):
+            with self.subTest(settings=settings):
+                if log.exists():
+                    log.unlink()
+                self.settings("success", **settings)
+                result = self.invoke("isolation-blocked-"+str(index), disabled_mcp_servers=("fixture-a",))
+                self.assertEqual(result, {"status":"TOOL_ISOLATION_BLOCKED","reason":"CONFIG_NOT_ISOLATED"})
+                self.assertEqual(log.read_text().splitlines(), ["initialize", "config/read"])
+                self.assertEqual(self.state_now(), before)
+        self.settings("success", fault_method="config/read", fault=-32603)
+        self.assertEqual(self.invoke("isolation-rpc-failure", disabled_mcp_servers=("fixture-a",)),
+                         {"status":"TOOL_ISOLATION_BLOCKED","reason":"CONFIG_RPC_INTERNAL_ERROR"})
+        self.assertEqual(self.calls(), ["probe"]*(len(cases)+1))
+        self.assertEqual(self.grants, [])
+        with self.assertRaises(ValueError):
+            self.invoke("bad-name", disabled_mcp_servers=("x.y",))
+        self.assertEqual(self.calls(), ["probe"]*(len(cases)+1))
 
     def test_unknown_retains_reservation_and_never_relaunches(self):
         self.settings("unknown")
