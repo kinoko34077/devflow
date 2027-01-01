@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import subprocess
 import sys
 from pathlib import Path
@@ -147,9 +148,12 @@ def failed_log(repository, run_id):
 
 
 def remove_file(path):
-    """Remove one tracked file of the turn's checkout, never anything under .claude."""
+    """Remove one tracked file of the turn's checkout, never .claude or the gate."""
     # Literal pathspec and no -r: a directory or glob cannot reach other files.
-    if ".claude" in path.replace("\\", "/").casefold().split("/"):
+    # The same files the turn may not edit (claude_cycle_adapter's deny rules).
+    parts = posixpath.normpath(path.replace("\\", "/")).casefold().split("/")
+    if ".claude" in parts or "/".join(parts[-2:]) in ("tools/loop_merge.py",
+                                                      "tools/review_readiness.py"):
         print(json.dumps({"verdict": "ERROR", "reason": "PROTECTED_PATH"}))
         return 2
     done = subprocess.run(["git", "--literal-pathspecs", "rm", "--", path],
