@@ -49,7 +49,7 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
         raise ValueError("invalid native terminal format")
     # The CLI refused its own arguments: no thread started, so nothing ran. Exit 2
     # with no event is not enough by itself; the refusal has to be on stderr.
-    if not rows and returncode == 2 and stderr.startswith(b"error: unexpected argument "):
+    if not stdout and returncode == 2 and stderr.startswith(b"error: unexpected argument "):
         return "failure"
     if not rows or any(type(row) is not dict for row in rows):
         return None

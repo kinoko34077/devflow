@@ -222,6 +222,8 @@ class RefusedArgumentsTests(unittest.TestCase):
         self.assertEqual(native_outcome(b"", 2, stderr=refused), "failure")
         # Without the refusal, or with any event, the outcome stays unproven.
         self.assertIsNone(native_outcome(b"", 2))
+        # Only truly empty stdout: the receipt binds stderr on that same condition.
+        self.assertIsNone(native_outcome(b"\n", 2, stderr=refused))
         self.assertIsNone(native_outcome(b"", 2, stderr=b"thread panicked\n"))
         self.assertIsNone(native_outcome(b"", 1, stderr=refused))
         self.assertIsNone(native_outcome(b'{"type":"thread.started"}\n', 2, stderr=refused))
