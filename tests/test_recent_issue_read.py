@@ -84,3 +84,11 @@ class RecentIssueTests(unittest.TestCase):
         from tools.local_autorunner import _CYCLE_DISCOVERY
         self.assertIn("tools.devflow_read_cli issue-recent", _CYCLE_DISCOVERY)
         self.assertIn("newest comments", _CYCLE_DISCOVERY)
+
+    def test_other_operation_payloads_are_rejected(self):
+        reader, _, _ = self.reader(0)
+        for option in ("candidate_request", "artifact_request", "mapped_request",
+                       "allowed_repositories"):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                read_operation(SimpleNamespace(reader=reader), operation="issue-recent",
+                               repository=REPO, issue_number=1416, **{option: {}})
