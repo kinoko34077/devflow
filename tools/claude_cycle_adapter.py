@@ -63,18 +63,20 @@ _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 def _github_access(repository, instance, run_id):
     """Instruction and CLI rules for the owner-approved GitHub read/write (#541).
 
-    The rules are command-prefix matches, not a sandbox: `gh api` under the
-    repository path also accepts other methods. Branch protection still applies.
+    The rules are command-prefix matches, not a sandbox: `gh api` in the allowed
+    areas also accepts other methods and local file fields.
     """
     instruction = (
         " GitHub access for " + repository + " is allowed: call `gh api repos/" + repository
-        + "/...` with the path first, and push only claude/ branches. Sign every write: "
+        + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches. Sign every write: "
         "end each comment, review, Issue or PR body and commit message with the line "
         "`Signed: Claude Code headless " + instance + " " + run_id + "`."
     )
     allowed = [
         "Read", "Glob", "Grep", "Edit",
-        "Bash(gh api repos/" + repository + "/*)",
+        # Only where results are read and written; never settings, Actions or refs.
+        *("Bash(gh api repos/" + repository + "/" + area + "*)"
+          for area in ("issues", "pulls", "commits")),
         "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git fetch *)",
         "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)",
         "Bash(git push -u origin claude/*)",
@@ -84,8 +86,8 @@ def _github_access(repository, instance, run_id):
         # The allow rule sees only the first ref: refuse a destination or more refs.
         "Bash(git push *:*)", "Bash(git push -u origin claude/* *)",
         "Bash(gh api *DELETE*)", "Bash(gh api */merge*)",
-        # These endpoints write branches or files without a push or PR.
-        "Bash(gh api */git/*)", "Bash(gh api */contents/*)",
+        # A dot segment would leave the allowed area.
+        "Bash(gh api *..*)",
     ]
     return instruction, ["--allowedTools", *allowed, "--disallowedTools", *denied]
 

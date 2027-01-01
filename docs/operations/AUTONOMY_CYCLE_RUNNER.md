@@ -71,12 +71,11 @@ A headless turn that cannot read GitHub ends without work. The owner approved
 The owner approved GitHub reads and result writes for this direct loop on
 2027-01-01 (#541), with a signature on every write. To enable it for a job, add
 `--github-repo <owner>/<name>` to its `argv`. That turn alone gets allow rules
-for local edits, commits, `claude/` branch pushes and `gh api` under that
-repository, and is told to end every write with
-`Signed: Claude Code headless <instance> <run_id>`. The host settings are not
-changed. Test execution is not allowed; CI runs the tests. The rules match
-command prefixes and are not a sandbox. A push takes one `claude/` branch name
-without a `:` destination, and the branch and file write endpoints are denied, but `gh api` under the repository also
+for local edits, commits, `claude/` branch pushes and `gh api` on that
+repository's `issues`, `pulls` and `commits` paths, and is told to end every
+write with `Signed: Claude Code headless <instance> <run_id>`. The host settings
+are not changed. Test execution is not allowed; CI runs the tests. The rules
+match command prefixes and are not a sandbox: `gh api` on those paths also
 accepts other methods and can attach local files, so keep the checkout and the
 account free of anything that must not be published.
 
