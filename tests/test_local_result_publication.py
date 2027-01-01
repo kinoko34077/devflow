@@ -1,0 +1,128 @@
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from tools import local_result_publication as publication
+
+SIGNED = "Signed: Claude Code headless claude-main run-1"
+# Assembled so this file does not itself match the patterns.
+TOKEN = "gh" + "p_" + "a" * 36
+
+
+class LocalResultPublicationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Claude")
+        self.git("config", "user.email", "noreply@anthropic.com")
+        self.git("config", "commit.gpgsign", "false")
+        self.commit({"tools/a.py": "x = 1\n"}, "base")
+        self.base = self.git("rev-parse", "HEAD")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files, subject="change", signature=SIGNED):
+        for name, text in files.items():
+            path = self.root / name
+            if text is None:
+                path.unlink()
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", subject + "\n\n" + signature)
+
+    def check(self):
+        return publication.check(str(self.root), self.base, "HEAD")
+
+    def test_signed_in_scope_text_change_passes(self):
+        self.commit({"tools/a.py": "x = 2\n", "tests/t.py": "y = 1\n"})
+        result = self.check()
+        self.assertEqual((result["verdict"], result["reasons"]), ("PASS", []))
+        self.assertEqual(result["files"], ["tests/t.py", "tools/a.py"])
+
+    def test_each_rule_blocks(self):
+        cases = {
+            "TOKEN": {"tools/b.py": TOKEN + "\n"},
+            "HOME_PATH": {"docs/b.md": "/ho" + "me/someone/notes\n"},
+            "EMAIL": {"docs/b.md": "someone" + "@" + "mail.test\n"},
+            "PATH_OUTSIDE_SCOPE": {".github/workflows/x.yml": "on: push\n"},
+            "DELETION": {"tools/a.py": None},
+            "NOT_TEXT": {"tools/b.bin": "a\0b"},
+        }
+        for reason, files in cases.items():
+            with self.subTest(reason):
+                self.git("reset", "-q", "--hard", self.base)
+                self.commit(files)
+                self.assertIn(reason, self.check()["reasons"])
+
+    def test_diff_attribute_cannot_hide_added_text(self):
+        self.commit({"tools/.gitattributes": "*.py -diff\n", "tools/a.py": TOKEN + "\n"})
+        self.assertIn("TOKEN", self.check()["reasons"])
+
+    def test_carriage_return_cannot_hide_added_text(self):
+        self.commit({"tools/a.py": "x = 2\r" + TOKEN + "\n"})
+        self.assertIn("TOKEN", self.check()["reasons"])
+
+    def test_shallow_boundary_cannot_hide_an_ancestor(self):
+        self.commit({"tools/a.py": TOKEN + "\n"})
+        self.commit({"tools/a.py": "x = 2\n"})
+        (self.root / ".git" / "shallow").write_text(self.git("rev-parse", "HEAD") + "\n")
+        self.assertIn("TOKEN", self.check()["reasons"])
+
+    def test_content_removed_by_a_later_commit_still_blocks(self):
+        self.commit({"tools/a.py": TOKEN + "\n"})
+        self.commit({"tools/a.py": "x = 2\n"})
+        self.assertIn("TOKEN", self.check()["reasons"])
+
+    def test_unsigned_commit_and_empty_range_block(self):
+        self.assertIn("NO_COMMITS", self.check()["reasons"])
+        self.commit({"tools/a.py": "x = 2\n"}, signature="")
+        self.assertIn("UNSIGNED_COMMIT", self.check()["reasons"])
+
+    def test_publish_pushes_only_the_checked_commit_and_opens_a_draft(self):
+        self.commit({"tools/a.py": "x = 2\n"}, "Fix a")
+        head, calls = self.git("rev-parse", "HEAD"), []
+
+        self.git("config", "url./elsewhere/.insteadOf", "https://github.com/")
+
+        def run(argv, cwd):
+            if argv[0] == "git":
+                local = subprocess.run(["git", "config", "--local", "--list"], cwd=cwd,
+                                       check=True, capture_output=True, text=True).stdout
+                self.assertNotIn("insteadof", local.lower())
+                subprocess.run(["git", "cat-file", "-e", head + "^{commit}"],
+                               cwd=cwd, check=True)
+            if argv[-1] == ".sha":
+                return self.base.encode()
+            calls.append(argv)
+            return json.dumps({"number": 7}).encode()
+
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541, run=run)
+        self.assertEqual((result["verdict"], result["pull_request"]), ("PUBLISHED", 7))
+        self.assertEqual(calls[0][-2:], ["https://github.com/o/r.git",
+                                         head + ":refs/heads/claude/direct-" + head[:12]])
+        self.assertIn("--no-follow-tags", calls[0])
+        self.assertIn("draft=true", calls[1])
+        self.assertIn("title=Fix a", calls[1])
+        self.assertIn(SIGNED, calls[1][-1])
+
+    def test_blocked_result_is_not_pushed(self):
+        self.commit({"tools/a.py": TOKEN + "\n"})
+        def run(argv, cwd):
+            if argv[-1] != ".sha":
+                self.fail("must not run")
+            return self.base.encode()
+
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541, run=run)
+        self.assertEqual(result["verdict"], "BLOCK")
+
+
+if __name__ == "__main__":
+    unittest.main()
