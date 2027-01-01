@@ -68,6 +68,17 @@ A headless turn that cannot read GitHub ends without work. The owner approved
 `run_cycle(..., allow_devflow_read=True)`) allows only
 `python -B -m tools.devflow_read_cli`. It is off by default and grants no write.
 
+The owner approved GitHub reads and result writes for this direct loop on
+2027-01-01 (#541), with a signature on every write. To enable it for a job, add
+`--github-repo <owner>/<name>` to its `argv`. That turn alone gets allow rules
+for local edits, commits, `claude/` branch pushes and `gh api` under that
+repository, and is told to end every write with
+`Signed: Claude Code headless <instance> <run_id>`. The host settings are not
+changed. Test execution is not allowed; CI runs the tests. The rules match
+command prefixes and are not a sandbox: `gh api` under the repository also
+accepts other methods and can attach local files, so keep the checkout and the
+account free of anything that must not be published.
+
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 
