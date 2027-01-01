@@ -166,7 +166,10 @@ Read the cycle status.
   (`AUTH_BLOCKED`) or the last failed turn.
 - `active` is not `null`: for the Claude adapter, nothing to do. The next tick
   records a finished or killed run as failed (`abandoned_run_id=`) and the
-  following turn reassesses and checks what it left. For a reservation made by
+  following turn reassesses and checks what it left. While a child of that run
+  is still alive it keeps the adapter lock, so the tick stays `BUSY`. On Windows
+  the adapter stays `UNKNOWN_RESERVED`; check the process ended, then report it
+  with the command below. For a reservation made by
   another launcher, that launcher reports it:
 
 ```sh

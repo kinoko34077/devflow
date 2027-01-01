@@ -282,7 +282,9 @@ def _launch(argv, cwd, env=None):
     done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                           env=None if env is None else {**os.environ, **env},
                           capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", check=False)
+                          errors="replace", check=False,
+                          # The child keeps the adapter lock (see run_cycle).
+                          close_fds=os.name == "nt")
     return done.returncode, done.stdout, done.stderr
 
 
@@ -357,7 +359,8 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     One adapter per instance holds an OS lock for as long as it runs, so a
     second one is BUSY. A reservation this adapter made that is still active
     while the lock is free belongs to a run that is over: it is recorded as a
-    failure and the next turn starts.
+    failure and the next turn starts. On Windows the lock does not cover the
+    child, so it stays UNKNOWN_RESERVED there.
     """
     if (model is None) != (effort is None) or model is not None and (
             not _MODEL_ID.fullmatch(model) or effort not in _EFFORTS):
@@ -371,6 +374,10 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     if lock is None:
         return "BUSY"
     try:
+        if os.name != "nt":
+            # A child that outlives a killed adapter keeps the lock, so the next
+            # one stays BUSY. A normal release unlocks it for every holder.
+            os.set_inheritable(lock.fileno(), True)
         return _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
                            model, effort, allow_devflow_read, github_repo)
     finally:
@@ -389,6 +396,11 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if active is not None:
             if not active["run_id"].startswith(_RUN_PREFIX):
                 return "BUSY"
+            if os.name == "nt":
+                # A child does not keep the lock here, so it may still run.
+                print("unknown_run_id=%s generation=%s" % (active["run_id"], active["generation"]),
+                      file=sys.stderr)
+                return "UNKNOWN_RESERVED"
             # We hold this instance's adapter lock, so that run is over. Record
             # it as failed; the next turn reassesses and checks what it left.
             recorded = _command(state_dir, instance, "failure", run_id=active["run_id"],

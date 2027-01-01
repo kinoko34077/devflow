@@ -5,6 +5,10 @@ from io import StringIO
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+import os
+import signal
+import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -489,6 +493,40 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
 
         self.assertEqual(self.run_cycle(overlap), "SUCCESS")
         self.assertEqual(self.state()["linear_completed"], 1)
+
+    @unittest.skipIf(os.name == "nt", "a Windows child does not keep the lock")
+    def test_child_of_a_killed_adapter_keeps_the_next_one_busy(self):
+        pid_file = self.root / "child.pid"
+        child = self.root / "fake-claude"
+        child.write_text("#!%s\nimport os, time\nopen(%r, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+                         % (sys.executable, str(pid_file)))
+        child.chmod(0o755)
+        code = ("from tools import claude_cycle_adapter as a\nfrom pathlib import Path\n"
+                "a.run_cycle(Path(%r), 'claude', %r, %r, auth_check=lambda *_: True)\n"
+                % (str(self.root), str(child), str(self.root)))
+        parent = subprocess.Popen([sys.executable, "-B", "-c", code],
+                                  cwd=Path(__file__).resolve().parents[1])
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.kill)
+        deadline = time.monotonic() + 20
+        while not (pid_file.exists() and pid_file.read_text()):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        try:
+            parent.kill()
+            parent.wait()
+            self.assertEqual(self.run_cycle(), "BUSY")
+        finally:
+            os.kill(pid, signal.SIGKILL)
+        while True:
+            with redirect_stderr(StringIO()):
+                status = self.run_cycle(OK)
+            if status != "BUSY":
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.assertEqual(status, "SUCCESS")
 
     def test_killed_adapter_does_not_stop_the_loop_and_other_launchers_stay_busy(self):
         with self.assertRaises(KeyboardInterrupt):
