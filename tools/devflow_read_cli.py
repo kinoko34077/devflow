@@ -350,9 +350,11 @@ def main(argv: list[str] | None = None) -> int:
             include_published_supply=args.include_published_supply)
         # Preserve the native MCP core's exact data, including partial/unknown
         # coverage diagnostics and null-valued unavailable sources.
-        # JSON semantics are unchanged; ASCII escapes prevent cp932 stdout
-        # from raising UnicodeEncodeError on non-ASCII Issue content.
-        text = json.dumps(result, ensure_ascii=args.operation != "issue-recent",
+        # JSON semantics are unchanged. Escapes triple the size of Japanese
+        # content, so use them only when stdout is not UTF-8 (cp932 consumers);
+        # issue-recent always prefers the raw text.
+        utf8 = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "") == "utf8"
+        text = json.dumps(result, ensure_ascii=not utf8 and args.operation != "issue-recent",
                           separators=(",", ":"))
         try:
             print(text)

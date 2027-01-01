@@ -606,6 +606,16 @@ class CloudReadCLITests(unittest.TestCase):
             {"repository": self.REPOSITORY, "label": "\u65e5\u672c\u8a9e \U0001f3b5"},
         )
 
+    def test_main_utf8_stdout_gets_unescaped_japanese(self):
+        service = FakeService()
+        service.bootstrap_repository = lambda repository: {"label": "\u65e5\u672c\u8a9e"}
+        output_buffer = io.BytesIO()
+        stdout = io.TextIOWrapper(output_buffer, encoding="utf-8", write_through=True)
+        with patch("tools.devflow_read_cli.default_service", return_value=service):
+            with patch("sys.stdout", stdout):
+                self.assertEqual(cli.main(["bootstrap", "--repository", self.REPOSITORY]), 0)
+        self.assertIn("\u65e5\u672c\u8a9e".encode("utf-8"), output_buffer.getvalue())
+
     def test_invalid_cli_options_rejected_before_service_access(self):
         cases = [
             ["bootstrap", "--repository", ""],
