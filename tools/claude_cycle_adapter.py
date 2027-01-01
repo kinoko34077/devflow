@@ -42,6 +42,7 @@ from tools import local_autorunner as runner
 
 
 _RUN_PREFIX = "claude-adapter-"
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _IDLE_RESULT = "CYCLE_HOLD"
 # No newline: a Windows .cmd launcher would cut the remaining arguments there.
 _IDLE_INSTRUCTION = (
@@ -174,9 +175,13 @@ def _held(response):
 
 
 def _denials(stdout):
-    """Number of tool calls the CLI reports as refused in this turn."""
+    """Tool name of each call the CLI reports as refused; inputs are not kept."""
     denied = json.loads(stdout).get("permission_denials")
-    return len(denied) if type(denied) is list else 0
+    if type(denied) is not list:
+        return []
+    names = (item.get("tool_name") if type(item) is dict else None for item in denied)
+    return [name if type(name) is str and _TOOL_NAME.fullmatch(name) else "unknown"
+            for name in names]
 
 
 def _used_only(stdout, model):
@@ -313,7 +318,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             argv += ["--model", model, "--effort", effort]
             extra = (_pin_environment(model, effort),)
         idle = mismatch = expired = False
-        denied = 0
+        denied = []
         try:
             result = launch(argv, cwd, *extra)
             outcome = classify(*result)
@@ -339,7 +344,8 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if expired:
             return "AUTH_BLOCKED"
         if denied:
-            print("permission_denials=%d" % denied, file=sys.stderr)
+            print("permission_denials=%d tools=%s" % (len(denied), ",".join(sorted(set(denied)))),
+                  file=sys.stderr)
         if mismatch:
             # Do not spend again on an unproven model until an operator looks.
             _command(state_dir, instance, "mode", participation="manual")

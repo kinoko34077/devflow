@@ -121,7 +121,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             # The reassessment runs once even when it is refused as well.
             self.assertEqual(self.run_cycle(denied), "SUCCESS")
         self.assertFalse(self.state()["reassess"])
-        self.assertIn("permission_denials=1", log.getvalue())
+        self.assertIn("permission_denials=1 tools=Bash", log.getvalue())
         with self.assertRaises(ValueError):
             runner.cycle_command(self.root, "claude", "idle", run_id="x", generation=1,
                                  reassess_on_success=True)
