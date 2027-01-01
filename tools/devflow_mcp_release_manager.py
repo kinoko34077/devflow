@@ -402,14 +402,15 @@ def trusted_latest(repo: Path, gh: Path, *, active_sha: str | None = None) -> st
     return github_sha
 
 
-def source_archive(repo: Path, sha: str, destination: Path) -> None:
-    """Export a commit without mutating any checked-out source or .venv."""
+def source_archive(repo: Path, sha: str, destination: Path, *, paths: tuple[str, ...] = ()) -> None:
+    """Export a commit or caller-fixed paths without mutating the checkout."""
     validate_sha(sha)
     package = destination.parent / "source.zip"
-    run(
-        ["git", "-C", str(repo), "archive", "--format=zip",
-         "--output=" + str(package), sha], timeout=90,
-    )
+    args = ["git", "-C", str(repo), "archive", "--format=zip",
+            "--output=" + str(package), sha]
+    if paths:
+        args.extend(["--", *paths])
+    run(args, timeout=90)
     with zipfile.ZipFile(package) as archive:
         for entry in archive.infolist():
             posix = PurePosixPath(entry.filename)
