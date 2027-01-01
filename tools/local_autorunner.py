@@ -482,6 +482,12 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
     return state, {"status": "RECORDED"}
 
 
+def validate_cycle_instance(instance):
+    """Validate a cycle name before using it in a state key or lock path."""
+    if type(instance) is not str or not _CYCLE_ID.fullmatch(instance):
+        raise ValueError("invalid cycle instance")
+
+
 def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None,
                   pause_on_failure=False, reassess_on_success=False, lock_timeout=0):
     """Persist a verified lifecycle event and optional GitHub comment receipt.
@@ -500,8 +506,7 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
         or not 0 < receipt[0] < receipt[1] <= 2**63 - 1
     ):
         raise ValueError("invalid cycle receipt")
-    if type(instance) is not str or not _CYCLE_ID.fullmatch(instance):
-        raise ValueError("invalid cycle instance")
+    validate_cycle_instance(instance)
     lock = acquire(state_dir / "state.lock", timeout=lock_timeout)
     if lock is None:
         return {"status": "BUSY"}
