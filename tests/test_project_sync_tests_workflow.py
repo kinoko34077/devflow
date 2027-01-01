@@ -180,7 +180,8 @@ class ProjectSyncTestsWorkflowTests(unittest.TestCase):
             " ".join(gate.group("expr").split()),
             "(github.event_name != 'pull_request' || github.event.pull_request.draft == false) && "
             "(github.event_name != 'issue_comment' || "
-            "(github.event.issue.pull_request != null && github.event.comment.user.id == 199175422))",
+            "(github.event.issue.pull_request != null && github.event.comment.user.id == 199175422 && "
+            "!contains(github.event.comment.body, '\"status\":\"running\"')))",
         )
         self.assertIn("python tools/review_readiness.py", source)
         self.assertNotIn("continue-on-error:", source)
