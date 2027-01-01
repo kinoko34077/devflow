@@ -38,26 +38,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class CheckedCodexVerdictTests(unittest.TestCase):
-    def test_uses_newest_ci_verdict_only_for_current_clean_summary(self):
+class UnverifiedCodexReasonTests(unittest.TestCase):
+    def test_names_clean_codex_without_ever_reporting_ready(self):
         from tests.test_review_readiness import HEAD, codex_summary
-        from tools.review_readiness import _checked_codex_result
+        from tools.review_readiness import _codex_clean_unverified
 
-        def run(conclusion, started, app="github-actions"):
-            return {"id": 1, "app": {"slug": app}, "started_at": started, "conclusion": conclusion}
-
-        body = pr(1, "yes")["body"]
-
-        def check(comment, *runs, reviews=()):
-            return _checked_codex_result(
-                "o/r", {"head": {"sha": HEAD}, "body": body}, list(reviews), [comment],
-                lambda url: {"total_count": len(runs), "check_runs": list(runs)})
-
-        self.assertTrue(check(codex_summary(), run("failure", "1"), run("success", "2")).ready)
-        self.assertIsNone(check(codex_summary(), run("success", "1"), run("failure", "2")))
-        self.assertIsNone(check(codex_summary(), run("success", "1", app="other")))
-        self.assertIsNone(check(codex_summary(unresolved=True), run("success", "1")))
-        self.assertIsNone(check(codex_summary(head="f" * 40), run("success", "1")))
-        # A blocker submitted after the successful check still wins.
-        self.assertIsNone(check(codex_summary(), run("success", "1"),
-                                reviews=[{"state": "CHANGES_REQUESTED", "body": ""}]))
+        target = {"head": {"sha": HEAD}, "body": pr(1, "yes")["body"]}
+        result = _codex_clean_unverified(target, [], [codex_summary()])
+        self.assertFalse(result.ready)
+        self.assertIn("review-readiness", result.reason)
+        self.assertIsNone(_codex_clean_unverified(target, [], [codex_summary(unresolved=True)]))
+        self.assertIsNone(_codex_clean_unverified(target, [], [codex_summary(head="f" * 40)]))
+        self.assertIsNone(_codex_clean_unverified(
+            target, [{"state": "CHANGES_REQUESTED", "body": ""}], [codex_summary()]))

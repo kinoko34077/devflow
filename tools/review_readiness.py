@@ -616,34 +616,19 @@ def evaluate(
     return ReadinessResult(False, "Different reviewer is required but no differing current-head signature qualifies")
 
 
-def _checked_codex_result(repository: str, pr: dict, reviews: list, comments: list, get_json) -> ReadinessResult | None:
-    """Where editor history cannot be read (no GraphQL), use CI's own verdict.
+def _codex_clean_unverified(pr: dict, reviews: list, comments: list) -> ReadinessResult | None:
+    """Name the case where only Codex editor history is missing here.
 
-    Only for a current-head clean Codex summary whose latest review-readiness
-    check succeeded; that job verified the editor history itself.
+    The queue stays not-ready; the PR's review-readiness check decides.
     """
-    head_sha = str((pr.get("head") or {}).get("sha") or "")
     summary = _latest_codex_summary(comments)
     if summary is None:
         return None
-    # Editor history is the only missing input: every other gate and current
-    # blocker is still decided by evaluate().
     result = evaluate(pr, reviews, comments, verified_codex_ids={summary.get("id")})
     if not result.ready or result.matched_review_id != summary.get("id"):
         return None
-    try:
-        page = get_json(f"https://api.github.com/repos/{repository}/commits/{head_sha}"
-                        "/check-runs?check_name=review-readiness&filter=all&per_page=100")
-        runs = [r for r in page["check_runs"] if r["app"]["slug"] == "github-actions"]
-        if not runs or page["total_count"] > len(page["check_runs"]):
-            return None
-        newest = max(runs, key=lambda r: (r["started_at"], r["id"]))
-    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
-        return None
-    if newest.get("conclusion") != "success":
-        return None
-    return ReadinessResult(True, "Current-head clean Codex review, confirmed by the review-readiness check",
-                           result.matched_review_id)
+    return ReadinessResult(False, "Codex reports no findings for this head, but its edit history is "
+                                  "unverified here; read the PR's review-readiness check")
 
 
 def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
@@ -661,7 +646,7 @@ def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
             repository, row["number"], readers=readers, advisory_only=True)
         result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
         if not result.ready:
-            result = _checked_codex_result(repository, pr, reviews, comments, readers[0]) or result
+            result = _codex_clean_unverified(pr, reviews, comments) or result
         body = str(pr.get("body") or "")
         queue.append({
             "pr": row["number"], "head": (pr.get("head") or {}).get("sha"),
