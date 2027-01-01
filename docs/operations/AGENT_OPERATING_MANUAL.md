@@ -343,7 +343,7 @@ The same read-only validator runs on GitHub Actions or on **an already authorize
 python tools/review_readiness.py --repository OWNER/REPO --pr-number N
 ```
 
-To pick review work, `--repository OWNER/REPO --open` prints one advisory line per open PR (head, declared Implementer system, readiness reason). It grants no review or merge permission, and a reviewer must still differ from the declared implementer.
+To pick review work, `--repository OWNER/REPO --open` prints one advisory line per open PR (head, declared Implementer system, readiness reason). It grants no review or merge permission; the existing formal and different-reviewer rules apply (for a mixed PR that requires a different reviewer, compare against the last implementer).
 
 In an Actions workflow, the existing \`GH_TOKEN\` is used. The Codex summary must also pass a GitHub GraphQL check that the original bot authored it **and that all recorded edits were by that same bot**. GraphQL unavailability, ambiguous/incomplete edit history, or REST/GraphQL body mismatch must not authorize the bot path.
 

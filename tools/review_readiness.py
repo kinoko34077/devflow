@@ -617,7 +617,7 @@ def evaluate(
 
 
 def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
-    """Advisory readiness of every open PR, so a reviewer can pick work in one read."""
+    """Advisory readiness of every open PR, so a reviewer can pick work with one command."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("repository must be owner/name")
     readers = readers if readers is not None else _github_source_readers()
