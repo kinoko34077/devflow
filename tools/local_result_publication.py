@@ -23,7 +23,8 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 _PRIVATE = {
     "TOKEN": re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[A-Za-z0-9_-]{20,}"
-                        r"|xox[abp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}"),
+                        r"|xox[abp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}"
+                        r"|AIza[0-9A-Za-z_-]{35}|ya29\.[0-9A-Za-z_-]{20,}"),
     "PRIVATE_KEY": re.compile(r"BEGIN [A-Z ]*PRIVATE KEY"),
     "HOME_PATH": re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+|[A-Za-z]:\\+Users\\+[^\\\s\"']+"),
     "EMAIL": re.compile(r"(?<![\w.+-])(?!(?:noreply|git)@)[\w.+-]+@(?![\w-]*\.?(?:users\.noreply|example)\b)"

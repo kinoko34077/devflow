@@ -67,6 +67,11 @@ class LocalResultPublicationTests(unittest.TestCase):
                 self.commit(files)
                 self.assertIn(reason, self.check()["reasons"])
 
+    def test_google_credentials_are_tokens(self):
+        # Built here so that this file holds nothing a scanner would flag.
+        for value in ("AI" + "za" + "x" * 35, "ya" + "29." + "x" * 20):
+            self.assertTrue(publication._PRIVATE["TOKEN"].search(value))
+
     def test_diff_attribute_cannot_hide_added_text(self):
         self.commit({"tools/.gitattributes": "*.py -diff\n", "tools/a.py": TOKEN + "\n"})
         self.assertIn("TOKEN", self.check()["reasons"])
