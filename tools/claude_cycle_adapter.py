@@ -81,7 +81,11 @@ def _github_access(repository, instance, run_id):
     ]
     denied = [
         "Edit(.claude/**)", "Bash(git push *--force*)", "Bash(git push * -f*)",
+        # The allow rule sees only the first ref: refuse a destination or more refs.
+        "Bash(git push *:*)", "Bash(git push -u origin claude/* *)",
         "Bash(gh api *DELETE*)", "Bash(gh api */merge*)",
+        # These endpoints write branches or files without a push or PR.
+        "Bash(gh api */git/*)", "Bash(gh api */contents/*)",
     ]
     return instruction, ["--allowedTools", *allowed, "--disallowedTools", *denied]
 

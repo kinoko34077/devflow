@@ -120,7 +120,10 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         allowed = argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")]
         self.assertIn("Bash(gh api repos/owner/repo/*)", allowed)
         self.assertNotIn("Bash", allowed)
-        self.assertIn("Bash(gh api */merge*)", argv[argv.index("--disallowedTools") + 1:])
+        denied = argv[argv.index("--disallowedTools") + 1:]
+        for rule in ("Bash(gh api */merge*)", "Bash(git push *:*)", "Bash(git push -u origin claude/* *)",
+                     "Bash(gh api */git/*)", "Bash(gh api */contents/*)"):
+            self.assertIn(rule, denied)
         with self.assertRaises(ValueError):
             self.run_cycle(OK, github_repo="owner/repo *")
 
