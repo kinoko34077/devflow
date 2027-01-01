@@ -69,7 +69,7 @@ exit, so the fixed job does not show the stall as a success.
 A headless turn that cannot read GitHub ends without work. The owner approved
 (2027-01-01) one read command for it: `--allow-devflow-read` (or
 `run_cycle(..., allow_devflow_read=True)`) allows only
-`python -B -m tools.devflow_read_cli`. It is off by default and grants no write.
+`<runner's Python> -B -m tools.devflow_read_cli`. It is off by default and grants no write.
 
 The owner approved GitHub reads and result writes for this direct loop on
 2027-01-01 (#541), with a signature on every write. To enable it for a job, add

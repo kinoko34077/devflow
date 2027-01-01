@@ -195,7 +195,8 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(OK, allow_devflow_read=True), "SUCCESS")
         argv = self.calls[-1]
         self.assertEqual([arg for arg in argv if "allowedTools" in arg],
-                         ["--allowedTools=Bash(python -B -m tools.devflow_read_cli:*)"])
+                         ["--allowedTools=Bash(" + Path(sys.executable).as_posix()
+                          + " -B -m tools.devflow_read_cli:*)"])
         self.assertIn("tools.devflow_read_cli", argv[2])
 
     def test_continuous_cli_is_explicit(self):

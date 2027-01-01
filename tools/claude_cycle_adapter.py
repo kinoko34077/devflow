@@ -71,9 +71,15 @@ _AFTER_FAILURE = (
 )
 
 # Opt-in, owner-approved read access for a headless turn: this one command only.
-_DEVFLOW_READ_TOOL = "--allowedTools=Bash(python -B -m tools.devflow_read_cli:*)"
+# The runner's own interpreter, like the merge command: a host may lack `python`.
+# A path the shell would split (spaces) keeps the bare name.
+_PYTHON = Path(sys.executable).as_posix()
+if not re.fullmatch(r"[\w./:-]+", _PYTHON):
+    _PYTHON = "python"
+_DEVFLOW_READ = _PYTHON + " -B -m tools.devflow_read_cli"
+_DEVFLOW_READ_TOOL = "--allowedTools=Bash(" + _DEVFLOW_READ + ":*)"
 _DEVFLOW_READ_HINT = (
-    " Read GitHub with python -B -m tools.devflow_read_cli; run it as a single command."
+    " Read GitHub with " + _DEVFLOW_READ + "; run it as a single command."
     # Task records cover only classified issues, often none of them runnable.
     " The work-view task records are partial: when none is runnable, choose from its"
     " unresolved issue titles and read one with issue-recent --repository OWNER/NAME"
