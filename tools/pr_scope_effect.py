@@ -135,11 +135,11 @@ def read_intent(path, number):
         raise Hold('PR_EFFECT_INTENT_INVALID') from None
 
 
-def native_merged_receipt(get_json, pr, *, base, tree):
+def native_merged_receipt(get_json, pr, *, base, tree, repository=REPO):
     require(pr.get('state') == 'closed' and pr.get('merged') is True, 'NATIVE_MERGE_NOT_CONFIRMED')
     commit_sha = pr.get('merge_commit_sha')
     require(isinstance(commit_sha, str) and SHA.fullmatch(commit_sha), 'MERGED_SHA_UNKNOWN')
-    commit = get_json(f'{API}/git/commits/{commit_sha}')
+    commit = get_json(f'https://api.github.com/repos/{repository}/git/commits/{commit_sha}')
     require(commit.get('sha') == commit_sha and (commit.get('tree') or {}).get('sha') == tree
             and [p.get('sha') for p in commit.get('parents', [])] == [base],
             'POSTMERGE_TREE_OR_PARENT_UNCONFIRMED')
