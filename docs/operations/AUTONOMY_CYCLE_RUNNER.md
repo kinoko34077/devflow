@@ -96,6 +96,8 @@ python -B -m tools.local_result_publication publish --cwd <checkout> \
 Every published commit must be linear and signed, change only
 regular text files under `tools/`, `tests/`, `docs/` or `features/`, delete
 nothing, and add no recognized token, private key, personal path or email.
+The checkout may be behind `main`: `publish` fetches the current `main` itself
+and checks every commit the push adds to it.
 `publish` takes the base from the repository's current `main`, checks and pushes
 from an empty repository that only borrows the checkout's objects, and pushes
 exactly the checked commit to `claude/direct-<sha>`. Run it from trusted code,
