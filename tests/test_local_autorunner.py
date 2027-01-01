@@ -252,7 +252,7 @@ class AutonomyCycleTests(unittest.TestCase):
                                      generation=gen2, receipt=(102, 201))
             with self.assertRaises(ValueError):
                 runner.cycle_command(root, "other", "failure", run_id="two",
-                                     generation=gen2, receipt=(102, 202))
+                                     generation=gen2, receipt=(101, 201))
             with self.assertRaises(ValueError):
                 runner.cycle_command(root, "other", "success", run_id="two",
                                      generation=gen2, receipt=(202, 102))
@@ -264,6 +264,74 @@ class AutonomyCycleTests(unittest.TestCase):
                                           generation=gen, receipt=(101, 201))
             self.assertEqual(replay["status"], "DUPLICATE_RECEIPT")
             self.assertEqual((root/"state.json").read_bytes(), saved)
+
+    def test_verified_nonsuccess_receipts_bind_outcome_and_exact_run_once(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            for instance in ("deepseek", "other"):
+                runner.cycle_command(root, instance, "mode", participation="auto")
+            self.command(root, "deepseek", "begin", run_id="success-one")
+            self.command(root, "deepseek", "success", run_id="success-one", receipt=(101, 201))
+            first = self.command(root, "deepseek", "begin", run_id="failure-one")
+            gen = first["state"]["active"]["generation"]
+            failed = runner.cycle_command(root, "deepseek", "failure", run_id="failure-one",
+                                          generation=gen, receipt=(102, 202))
+            self.assertEqual(failed["status"], "RECORDED")
+            self.assertEqual(failed["state"]["linear_completed"], 1)
+            self.assertTrue(failed["state"]["reassess"])
+            self.assertIsNone(failed["state"]["active"])
+            self.assertEqual(failed["state"]["last"]["outcome"], "FAILURE")
+            self.assertEqual(runner.load(root/"state.json", {})[runner._CYCLE_RECEIPTS_KEY], {
+                "101": 201, "102": {"terminal_comment_id": 202, "event": "failure",
+                                    "instance": "deepseek", "run_id": "failure-one", "generation": gen}})
+            next_run = self.command(root, "deepseek", "begin", run_id="idle-one")
+            next_gen = next_run["state"]["active"]["generation"]
+            idle = runner.cycle_command(root, "deepseek", "idle", run_id="idle-one",
+                                        generation=next_gen, receipt=(103, 203))
+            self.assertEqual(idle["status"], "RECORDED")
+            self.assertEqual(idle["state"]["linear_completed"], 1)
+            self.assertTrue(idle["state"]["reassess"])
+            self.assertIsNone(idle["state"]["active"])
+            self.command(root, "other", "begin", run_id="other-one")
+            before = (root/"state.json").read_bytes()
+            self.assertEqual(runner.cycle_command(root, "deepseek", "failure",
+                              run_id="failure-one", generation=gen, receipt=(102, 202))["status"],
+                             "DUPLICATE_RECEIPT")
+            self.assertEqual(runner.cycle_command(root, "deepseek", "idle",
+                              run_id="idle-one", generation=next_gen, receipt=(103, 203))["status"],
+                             "DUPLICATE_RECEIPT")
+            for instance, event, run_id, generation, receipt in (
+                ("deepseek", "success", "failure-one", gen, (102, 202)),
+                ("deepseek", "idle", "failure-one", gen, (102, 202)),
+                ("deepseek", "failure", "other-run", gen, (102, 202)),
+                ("deepseek", "failure", "failure-one", gen+1, (102, 202)),
+                ("other", "failure", "failure-one", gen, (102, 202)),
+                ("deepseek", "failure", "failure-one", gen, (102, 204)),
+                ("other", "idle", "other-one", 1, (104, 202)),
+                ("deepseek", "failure", "failure-one", gen, (101, 201)),
+                ("other", "failure", "other-one", 99, (104, 204)),
+            ):
+                with self.subTest(instance=instance, event=event, run_id=run_id, receipt=receipt):
+                    with self.assertRaises(ValueError):
+                        runner.cycle_command(root, instance, event, run_id=run_id,
+                                             generation=generation, receipt=receipt)
+                    self.assertEqual((root/"state.json").read_bytes(), before)
+            self.command(root, "other", "success", run_id="other-one", receipt=(104, 204))
+
+    def test_malformed_nonsuccess_receipt_ledger_fails_closed(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            self.command(root, "deepseek", "mode", participation="auto")
+            self.command(root, "deepseek", "begin", run_id="one")
+            state = runner.load(root/"state.json", {})
+            state[runner._CYCLE_RECEIPTS_KEY] = {"101": {
+                "terminal_comment_id": 201, "event": "success", "instance": "deepseek",
+                "run_id": "prior", "generation": 1}}
+            runner.save(root/"state.json", state)
+            before = (root/"state.json").read_bytes()
+            with self.assertRaises(ValueError):
+                self.command(root, "deepseek", "failure", run_id="one", receipt=(102, 202))
+            self.assertEqual((root/"state.json").read_bytes(), before)
 
     def test_receipt_cli_requires_both_ids_and_persists(self):
         import subprocess
@@ -283,6 +351,21 @@ class AutonomyCycleTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["status"], "RECORDED")
             self.assertEqual(runner.load(root/"state.json", {})[runner._CYCLE_RECEIPTS_KEY], {"101": 201})
+            self.assertEqual(invoke("begin", "--run-id", "two", "--generation", "1").returncode, 0)
+            args = ("--run-id", "two", "--generation", "2", "--source-comment-id", "102")
+            self.assertNotEqual(invoke("failure", *args).returncode, 0)
+            result = invoke("failure", *args, "--terminal-comment-id", "202")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["state"]["linear_completed"], 1)
+            self.assertEqual(invoke("begin", "--run-id", "three", "--generation", "2").returncode, 0)
+            args = ("--run-id", "three", "--generation", "3", "--source-comment-id", "103",
+                    "--terminal-comment-id", "203")
+            result = invoke("idle", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["state"]["linear_completed"], 1)
+            replay = invoke("idle", *args)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertEqual(json.loads(replay.stdout)["status"], "DUPLICATE_RECEIPT")
 
     def transition(self, state, event, **kwargs):
         if event in ("begin", "success", "failure"):
