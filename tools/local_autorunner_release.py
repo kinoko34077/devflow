@@ -2,7 +2,7 @@
 
 This selector never fetches, promotes, schedules, or grants execution rights.
 The root must be protected by the existing operator and explicitly approved
-for AutoRunner source (formal main/CI/Owner adoption); an MCP marker alone is
+for AutoRunner source (formally reviewed main, CI, PR Owner); an MCP marker alone is
 not that approval. A one-time protected unit configuration is separate.
 """
 from __future__ import annotations
