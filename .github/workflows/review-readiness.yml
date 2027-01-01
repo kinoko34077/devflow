@@ -20,12 +20,14 @@ jobs:
   review-readiness:
     # Draft lifecycle events are preparation, not a merge-readiness decision.
     # Keep review evidence events and the ready_for_review evaluation.
-    # Limit read-only bot reevaluation to the verified GitHub actor.
+    # Limit read-only bot reevaluation to the verified GitHub actor. A summary
+    # that still says "running" has no result to evaluate; Codex edits it again.
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
       (github.event_name != 'issue_comment' ||
        (github.event.issue.pull_request != null &&
-        github.event.comment.user.id == 199175422))
+        github.event.comment.user.id == 199175422 &&
+        !contains(github.event.comment.body, '"status":"running"')))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
