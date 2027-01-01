@@ -36,9 +36,9 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 3. The existing launcher calls `python -B -m tools.local_autorunner tick --state-dir <state>`.
 
 The fixed-job example deliberately runs one turn. AutoRunner's timeout can
-kill a running turn. Outside Windows the next tick records that run as failed and goes on. On Windows
-the reservation stays `UNKNOWN_RESERVED` and no further turn starts until the run is reported (see the
-recovery steps below). The job's dispatch lock also
+kill a running turn; the next tick records that run as failed and goes on. On Windows a run made
+without the adapter's job object stays `UNKNOWN_RESERVED` until reported (see the recovery steps
+below). The job's dispatch lock also
 covers its lifetime. Do not configure `--continuous` in a timed fixed
 job.
 
