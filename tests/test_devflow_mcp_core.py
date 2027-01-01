@@ -356,7 +356,9 @@ class DevflowMCPServiceTests(unittest.TestCase):
         self.assertEqual(result["reporting"], "https://github.com/kinoko34077/devflow/issues/49")
         control = devflow_mcp_core.DevflowService(FakeReader([self.control])).get_repository_control(repo)
         self.assertEqual({key: value for key, value in result.items()
-                          if key not in {"authority", "read_order", "reporting"}}, control)
+                          if key not in {"authority", "read_order", "reporting", "sections"}},
+                         {key: value for key, value in control.items() if key != "sections"})
+        self.assertLessEqual(result["sections"].items(), control["sections"].items())
         self.assertEqual(reader.calls, [(repo, "open")])
 
         # The actual CLI forwards this same live result, without re-reading
@@ -2103,6 +2105,26 @@ class BootstrapDerivedControlTrustTests(unittest.TestCase):
         }
         result = self._service(control=control).get_repository_control(self.repository)
         self.assertEqual(result["issue_number"], 314)
+
+    def test_bootstrap_returns_each_control_section_once(self):
+        control = {
+            "number": 314,
+            "title": "[REPO] UniverseGenome",
+            "html_url": "https://github.com/kinoko34077/devflow/issues/314",
+            "state": "open",
+            "author_association": "NONE",
+            "body": self._actual_legacy_control_body(),
+        }
+        service = self._service(control=control)
+        full = service.get_repository_control(self.repository)
+        result = service.bootstrap_repository(self.repository)
+        self.assertTrue(full["control_notes"])
+        self.assertEqual(result["control_notes"], full["control_notes"])
+        self.assertNotIn("Control Notes", result["sections"])
+        # Nothing is lost: every section is still reachable exactly once.
+        for name, text in full["sections"].items():
+            key = name.lower().replace(" ", "_")
+            self.assertEqual(result["sections"].get(name, result.get(key)), text)
 
     def test_list_managed_repositories_accepts_verified_bootstrap_control(self):
         self.assertEqual(
