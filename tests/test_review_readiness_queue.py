@@ -36,3 +36,18 @@ class ReviewQueueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnverifiedCodexReasonTests(unittest.TestCase):
+    def test_names_clean_codex_without_ever_reporting_ready(self):
+        from tests.test_review_readiness import HEAD, codex_summary
+        from tools.review_readiness import _codex_clean_unverified
+
+        target = {"head": {"sha": HEAD}, "body": pr(1, "yes")["body"]}
+        result = _codex_clean_unverified(target, [], [codex_summary()])
+        self.assertFalse(result.ready)
+        self.assertIn("review-readiness", result.reason)
+        self.assertIsNone(_codex_clean_unverified(target, [], [codex_summary(unresolved=True)]))
+        self.assertIsNone(_codex_clean_unverified(target, [], [codex_summary(head="f" * 40)]))
+        self.assertIsNone(_codex_clean_unverified(
+            target, [{"state": "CHANGES_REQUESTED", "body": ""}], [codex_summary()]))

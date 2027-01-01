@@ -616,6 +616,21 @@ def evaluate(
     return ReadinessResult(False, "Different reviewer is required but no differing current-head signature qualifies")
 
 
+def _codex_clean_unverified(pr: dict, reviews: list, comments: list) -> ReadinessResult | None:
+    """Name the case where only Codex editor history is missing here.
+
+    The queue stays not-ready; the PR's review-readiness check decides.
+    """
+    summary = _latest_codex_summary(comments)
+    if summary is None:
+        return None
+    result = evaluate(pr, reviews, comments, verified_codex_ids={summary.get("id")})
+    if not result.ready or result.matched_review_id != summary.get("id"):
+        return None
+    return ReadinessResult(False, "Codex reports no findings for this head, but its edit history is "
+                                  "unverified here; read the PR's review-readiness check")
+
+
 def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
     """Advisory readiness of every open PR, so a reviewer can pick work with one command."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
@@ -630,6 +645,8 @@ def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
         (pr, reviews, comments, verified), _, _ = _github_review_packet_with_reader(
             repository, row["number"], readers=readers, advisory_only=True)
         result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
+        if not result.ready:
+            result = _codex_clean_unverified(pr, reviews, comments) or result
         body = str(pr.get("body") or "")
         queue.append({
             "pr": row["number"], "head": (pr.get("head") or {}).get("sha"),
