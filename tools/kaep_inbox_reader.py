@@ -114,12 +114,14 @@ def inspect_pages(
         if cid > after_id and msg["recipient"] == recipient
         and msg["message_id"] in accepted_ids
     ]
-    actors = {c["id"]: c["actor_login"] for c in comments}
+    actors = {c["id"]: c for c in comments}
     messages: list[dict[str, Any]] = []
     for cid, msg in accepted:
         item = {
             "comment_id": cid,
-            "github_actor_login": actors[cid],
+            "github_actor_login": actors[cid]["actor_login"],
+            # Trust decisions key on the numeric id; a login can be renamed.
+            "github_actor_id": actors[cid]["actor_id"],
             "provider_identity_verified": False,
             "exchange_id": msg["exchange_id"],
             "message_id": msg["message_id"],

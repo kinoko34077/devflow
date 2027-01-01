@@ -41,7 +41,7 @@ def envelope(*, kind="REQUEST", recipient="claude-code", message_id="msg_msg001"
 
 
 def comment(cid, body, actor="kinoko34077"):
-    return {"id": cid, "body": body, "user": {"login": actor}}
+    return {"id": cid, "body": body, "user": {"login": actor, "id": 7}}
 
 
 def pages(*groups):
@@ -117,6 +117,7 @@ class ReadOnlyInboxTests(unittest.TestCase):
                           repository=REPO, issue=503, recipient="chatgpt")
         self.assertEqual(len(d["messages"]), 1)
         self.assertEqual(d["messages"][0]["github_actor_login"], "shared-user")
+        self.assertEqual(d["messages"][0]["github_actor_id"], 7)
         self.assertFalse(d["messages"][0]["provider_identity_verified"])
 
     def test_missing_reply_parent_fails_closed(self):
