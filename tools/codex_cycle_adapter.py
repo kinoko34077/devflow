@@ -257,7 +257,7 @@ def run_authorized_source_once(
         return {"status": "PAUSED"}
     # The local subscription route must not inherit an alternate API/token provider.
     if any(os.environ.get(name) for name in (
-            "ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE")):
+            "ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE")):
         return {"status": "AUTH_PATH_BLOCKED"}
     if not _ordinary_luna_available(_probe_native_status(codex, state_dir)):
         return {"status": "USAGE_MODEL_BLOCKED"}

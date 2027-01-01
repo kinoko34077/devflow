@@ -156,7 +156,7 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         clean_env = patch.dict(os.environ)
         clean_env.start()
         self.addCleanup(clean_env.stop)
-        for key in ("ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        for key in ("ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
             os.environ.pop(key, None)
         self.state = self.root / "state"
         self.state.mkdir()
@@ -227,8 +227,9 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
     def test_status_blocks_before_reservation_authority_blocks_after_retention(self):
         self.settings("idle", credits=True)
         initial = self.state_now()
-        with patch.dict(os.environ, {"ACCESS_TOKEN": "fixture-only"}):
-            self.assertEqual(self.invoke("alternate-auth")["status"],"AUTH_PATH_BLOCKED")
+        for key in ("ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "fixture-only"}):
+                self.assertEqual(self.invoke("alternate-auth")["status"],"AUTH_PATH_BLOCKED")
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.invoke("credit-denied")["status"],"USAGE_MODEL_BLOCKED")
         self.settings("idle", default=False)
