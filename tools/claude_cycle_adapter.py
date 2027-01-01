@@ -85,18 +85,42 @@ _DEVFLOW_READ_HINT = (
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 
 
-def _github_access(repository, instance, run_id):
+def _merge_command(repository):
+    """The one guarded merge command, or None where a prefix rule cannot name it."""
+    script = Path(__file__).with_name("loop_merge.py").resolve().as_posix()
+    if any(c.isspace() or c in "*()" for c in script):
+        return None
+    return "python -B " + script + " --repository " + repository + " --pull"
+
+
+def _merge_command(repository, cwd):
+    """The one guarded merge command, or None where it cannot be offered safely."""
+    script = Path(__file__).with_name("loop_merge.py").resolve()
+    # Inside the turn's checkout the turn could change what judges it.
+    if cwd is None or script.is_relative_to(Path(cwd).resolve()):
+        return None
+    if any(c.isspace() or c in "*()" for c in script.as_posix()):
+        return None
+    return "python -B " + script.as_posix() + " --repository " + repository + " --pull"
+
+
+def _github_access(repository, instance, run_id, cwd=None):
     """Instruction and CLI rules for the owner-approved GitHub read/write (#541).
 
     The rules are command-prefix matches, not a sandbox: `gh api` in the allowed
     areas also accepts other methods and local file fields.
     """
+    command = _merge_command(repository, cwd)
     instruction = (
         " GitHub access for " + repository + " is allowed: call `gh api repos/" + repository
         + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches, written exactly as `git push -u origin claude/<name>`. Run each command on its own: chained or piped commands are refused. "
         # A fresh session does not know what an earlier turn left open.
         "Before new work, check the open PRs signed by instance " + instance + ": fix failed checks "
-        "or review findings on them first, and leave merging to others. A PR body must contain "
+        "or review findings on them first. "
+        + ("Merge one only with `" + command + " <number>`; it merges after another system's "
+           "clean review and the required checks, otherwise leave it. " if command
+           else "Leave merging to others. ")
+        + "A PR body must contain "
         # The required pr-owner-metadata check fails without the owning Issue.
         "the lines `- Owning-Issue: #<number>`, `- Formal review required: yes`, "
         "`- Different reviewer required: yes` and `- Implementer-System: Claude Code`. "
@@ -114,9 +138,12 @@ def _github_access(repository, instance, run_id):
         "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git fetch *)",
         "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)",
         "Bash(git push -u origin claude/*)",
+        *(["Bash(" + command + " *)"] if command else []),
     ]
     denied = [
-        "Edit(.claude/**)", "Bash(git push *--force*)", "Bash(git push * -f*)",
+        "Edit(.claude/**)",
+        # The gate is not rewritten by the turns it judges.
+        "Edit(tools/loop_merge.py)", "Edit(tools/review_readiness.py)", "Bash(git push *--force*)", "Bash(git push * -f*)",
         # The allow rule sees only the first ref: refuse a destination or more refs.
         "Bash(git push *:*)", "Bash(git push -u origin claude/* *)",
         "Bash(gh api *DELETE*)", "Bash(gh api */merge*)",
@@ -424,7 +451,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if allow_devflow_read:
             argv.append(_DEVFLOW_READ_TOOL)
         if github_repo is not None:
-            access, rules = _github_access(github_repo, instance, run_id)
+            access, rules = _github_access(github_repo, instance, run_id, cwd)
             argv[2] += access
             argv += rules
         extra = ()

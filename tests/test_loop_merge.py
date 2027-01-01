@@ -1,0 +1,70 @@
+from pathlib import Path
+import unittest
+from unittest import mock
+
+from tools import claude_cycle_adapter as adapter, loop_merge
+
+SHA = "a" * 40
+SIGNED = "Signed: Claude Code headless claude-main run-1"
+
+
+def pr(**over):
+    value = {"state": "open", "draft": False, "base": {"ref": "main"}, "body": SIGNED,
+             "head": {"sha": SHA, "ref": "claude/x", "repo": {"full_name": "o/r"}}}
+    value.update(over)
+    return value
+
+
+class LoopMergeTests(unittest.TestCase):
+    def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
+                  files=("tools/a.py",)):
+        calls = []
+
+        def run(argv):
+            calls.append(argv)
+            if argv[0].endswith("/commits/" + SHA):
+                return {"commit": {"message": "x\n\n" + SIGNED}}
+            if "check-runs" in argv[0]:
+                return {"check_runs": [
+                    {"id": i, "name": n, "conclusion": check, "app": {"slug": "github-actions"}}
+                    for i, n in enumerate(loop_merge.REQUIRED_CHECKS)]}
+            if "/files" in argv[0]:
+                return [{"filename": f} for f in files]
+            return {}
+
+        packet = ((pull or pr(), [], [], {7}), None, None)
+        result = mock.Mock(ready=ready, matched_review_id=matched)
+        with mock.patch.object(loop_merge.review_readiness, "_github_review_packet_with_reader",
+                               return_value=packet), \
+             mock.patch.object(loop_merge.review_readiness, "evaluate", return_value=result):
+            outcome = loop_merge.merge("o/r", 5, run=run)
+        merged = [c for c in calls if c[0].endswith("/merge")]
+        return outcome, merged
+
+    def test_merges_the_exact_head_when_review_and_checks_pass(self):
+        outcome, merged = self.run_merge()
+        self.assertEqual(outcome["verdict"], "MERGED")
+        self.assertIn("sha=" + SHA, merged[0])
+
+    def test_refuses_everything_else(self):
+        cases = [
+            {"ready": False}, {"matched": None}, {"check": "failure"},
+            {"files": (".github/workflows/x.yml",)}, {"files": ("tools/loop_merge.py",)},
+            {"pull": pr(draft=True)}, {"pull": pr(body="unsigned")},
+        ]
+        for case in cases:
+            with self.subTest(case=str(case)):
+                outcome, merged = self.run_merge(**case)
+                self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+
+    def test_command_is_offered_only_outside_the_turn_checkout(self):
+        offered, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
+        self.assertIn("loop_merge.py --repository o/r --pull <number>", offered)
+        self.assertIn("loop_merge.py --repository o/r --pull *)", " ".join(argv))
+        root = Path(loop_merge.__file__).parents[1]
+        self.assertIn("Leave merging to others",
+                      adapter._github_access("o/r", "claude-main", "run-1", root)[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

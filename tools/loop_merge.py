@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Let the unattended direct loop merge its own pull request (#541).
+
+Owner-approved 2027-01-01, only when another system's review is clean and the
+required checks pass. Everything else is refused; a merge is undone by a revert PR.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+# Run as a file so that the code comes from the runner's source, not the turn's cwd.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import review_readiness  # noqa: E402
+
+SIGNATURE = "Signed: Claude Code headless "
+REQUIRED_CHECKS = ("verify", "pr-owner-metadata")
+_ROOTS = ("tools/", "tests/", "docs/", "features/")
+# A pull request must not merge a change to the gate that admits it.
+_GATE = frozenset({
+    "tools/loop_merge.py", "tools/review_readiness.py", "tools/github_issue_trust.py",
+    "tools/github_http_boundary.py", "tools/claude_cycle_adapter.py",
+})
+
+
+def _gh(argv):
+    done = subprocess.run(["gh", "api", *argv], stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=120)
+    if done.returncode != 0:
+        raise RuntimeError("gh api failed")
+    return json.loads(done.stdout)
+
+
+def blockers(repository, number, *, run=_gh, readers=None):
+    """Return (head sha, reasons). No reasons means the loop may merge it."""
+    (pr, reviews, comments, verified), _, _ = review_readiness._github_review_packet_with_reader(
+        repository, number, readers=readers)
+    head = pr.get("head") or {}
+    sha = str(head.get("sha") or "")
+    reasons = []
+    if pr.get("state") != "open" or pr.get("draft") is not False:
+        reasons.append("NOT_OPEN_AND_READY")
+    if ((pr.get("base") or {}).get("ref") != "main"
+            or (head.get("repo") or {}).get("full_name") != repository
+            or not str(head.get("ref") or "").startswith("claude/")):
+        reasons.append("NOT_A_CLAUDE_BRANCH_TO_MAIN")
+    root = "repos/" + repository
+    message = run([root + "/commits/" + sha])["commit"]["message"]
+    if SIGNATURE not in str(pr.get("body") or "") or SIGNATURE not in message:
+        reasons.append("NOT_SIGNED_BY_THE_LOOP")
+    result = review_readiness.evaluate(pr, reviews, comments, verified_codex_ids=verified)
+    # Only the other system's clean review of this head counts, whatever the body claims.
+    if not result.ready or result.matched_review_id not in verified:
+        reasons.append("NO_CLEAN_OTHER_SYSTEM_REVIEW")
+    checks = run([root + "/commits/" + sha + "/check-runs?per_page=100"])["check_runs"]
+    for name in REQUIRED_CHECKS:
+        found = [c for c in checks if c.get("name") == name
+                 and (c.get("app") or {}).get("slug") == "github-actions"]
+        if not found or max(found, key=lambda c: c["id"]).get("conclusion") != "success":
+            reasons.append("CHECK_NOT_PASSED:" + name)
+    files = run([root + "/pulls/" + str(number) + "/files?per_page=100"])
+    paths = [p for f in files for p in (f.get("filename"), f.get("previous_filename")) if p]
+    if len(files) >= 100 or not paths or any(
+            not p.startswith(_ROOTS) or p in _GATE for p in paths):
+        reasons.append("PATHS_NEED_ANOTHER_MERGER")
+    return sha, reasons
+
+
+def merge(repository, number, *, run=_gh, readers=None):
+    sha, reasons = blockers(repository, number, run=run, readers=readers)
+    if reasons:
+        return {"verdict": "BLOCK", "reasons": reasons, "head": sha}
+    # A neutral message: a closing keyword must not close an Issue on merge.
+    run(["repos/%s/pulls/%d/merge" % (repository, number), "-X", "PUT",
+         "-f", "merge_method=squash", "-f", "sha=" + sha,
+         "-f", "commit_title=Merge direct loop result (#%d)" % number,
+         "-f", "commit_message=Merged by the direct loop after review and checks."])
+    return {"verdict": "MERGED", "head": sha}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--repository", required=True)
+    p.add_argument("--pull", required=True, type=int)
+    args = p.parse_args(argv)
+    try:
+        result = merge(args.repository, args.pull)
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError,
+            subprocess.SubprocessError) as error:
+        print(json.dumps({"verdict": "ERROR", "reason": str(error)}))
+        return 2
+    print(json.dumps(result))
+    return 0 if result["verdict"] == "MERGED" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
