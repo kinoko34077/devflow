@@ -547,7 +547,7 @@ Physical successor [devflow #789](https://github.com/kinoko34077/devflow/issues/
 python -m tools.kaep_discovery_reader --dual-shadow --expect-notice-actor kinoko34077 --expect-source-actor kinoko34077
 ```
 
-Add `--pending-only` to print only verified roots with no observed reply or cancellation; `omitted_answered_or_cancelled_count` records the rest. It does not change the partial/unknown status, prove absence of work, or authorize an answer.
+Add `--pending-only` to retain verified roots without an observed answer, including receipt-only ACKs and BLOCKED reports that need attention. Roots with a cancellation observation are omitted. An ANSWER alongside BLOCKED remains visible for reconciliation. `omitted_answered_or_cancelled_count` records the omitted roots. This does not change the partial/unknown status, prove absence of work, or authorize an answer.
 
 This reuses the strict original source verifier against bounded #503 + #789 inputs, not a second Inbox. The malformed old #503 may produce `PARTIAL_UNKNOWN` with **exit code 2** even when verified `source_verified_roots` are present; parse and inspect the returned JSON instead of discarding those candidates based solely on the exit status. `index_diagnostics`/`index_status` preserve rejected/blocked/unknown information. An unreadable original does not stop the scan of later index entries: it stays listed under `blocked`, `next_after_id` does not pass it, and `index_scan_exhausted` says whether the bounded scan reached the end of that index. An empty, filtered, or recipient-mismatched #789 read does not prove no work; a pointer alone proves neither model pickup nor current HEAD. Re-read candidate original Issue/actor/recipient/current HEAD and owning Control before any work.
 

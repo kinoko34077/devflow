@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from tools.kaep_discovery_reader import discover_batch, discover_dual_index_shadow, main
 from tools.kaep_inbox_reader import InvalidMessage
-from tools.kaep_mailbox_codec import encode_comment
+from tools.kaep_mailbox_codec import encode_comment, FIXED_ACK
+from tools.kaep_reply_sender import make_reply
 from tools.kaep_request_sender import make_request
 from tools.kaep_route_notice import DISCOVERY_ISSUE, DISCOVERY_REPOSITORY
 
@@ -232,13 +233,20 @@ class DualIndexShadowTests(unittest.TestCase):
 
     def test_pending_only_omits_answered_roots(self):
         root, legacy = source_and_pointer(DISCOVERY_ISSUE)
-        reply = {**root, "message_id": "msg_dual_index_reply001", "in_reply_to": root["message_id"],
-                 "kind": "ACK", "recipient": "chatgpt",
-                 "idempotency_key": "kaep.dual.index.reply001"}
-        for comments, kept in (([comment(SOURCE_CID, root)], 1),
-                               ([comment(SOURCE_CID, root), comment(SOURCE_CID + 1, reply)], 0)):
-            values = [pages([comment(1, legacy)]), pages([]), pages(comments)]
-            with (self.subTest(kept=kept),
+        cases = [((), 1), (("ACK",), 1), (("BLOCKED",), 1), (("ANSWER",), 0),
+                 (("ANSWER", "BLOCKED"), 1)]
+        for kinds, kept in cases:
+            original = [comment(SOURCE_CID, root)]
+            for offset, kind in enumerate(kinds, 1):
+                reply, _ = make_reply(
+                    pages([comment(SOURCE_CID, root)]), repository=SOURCE_REPO, issue=SOURCE_ISSUE,
+                    parent_message_id=root["message_id"], kind=kind,
+                    response_text=FIXED_ACK if kind == "ACK" else "test response",
+                    expect_actor=ACTOR,
+                )
+                original.append(comment(SOURCE_CID + offset, reply))
+            values = [pages([comment(1, legacy)]), pages([]), pages(original)]
+            with (self.subTest(kinds=kinds),
                   patch("tools.kaep_discovery_reader.fetch_gh_pages", side_effect=values),
                   redirect_stdout(io.StringIO()) as out):
                 main(["--dual-shadow", "--pending-only",

@@ -629,8 +629,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dual-shadow", action="store_true",
                         help="GET-only #503 + approved #789 original-verifying bounded union")
     parser.add_argument("--pending-only", action="store_true",
-                        help="Dual shadow only: output just verified roots with no "
-                             "observed reply or cancellation")
+                        help="Dual shadow only: retain roots without an answer or "
+                             "with a blocker requiring attention")
     parser.add_argument("--expect-notice-actor", required=True)
     parser.add_argument("--expect-source-actor", required=True)
     args = parser.parse_args(argv)
@@ -655,7 +655,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.pending_only:
                 roots = result["source_verified_roots"]
-                kept = [r for r in roots if not r["observed_reply_kinds"]
+                kept = [r for r in roots
+                        if ("ANSWER" not in r["observed_reply_kinds"]
+                            or "BLOCKED" in r["observed_reply_kinds"])
                         and "cancellation_observation" not in r]
                 result = {**result, "omitted_answered_or_cancelled_count": len(roots) - len(kept),
                           "source_verified_roots": kept}
