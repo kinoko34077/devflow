@@ -117,6 +117,8 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         argv = self.calls[0]
         self.assertIn("Signed: Claude Code headless claude " + adapter._RUN_PREFIX, argv[2])
         self.assertNotIn("\n", argv[2])
+        # Any other spelling of the push is refused by the allow rule.
+        self.assertIn("`git push -u origin claude/<name>`", argv[2])
         allowed = argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")]
         self.assertIn("Bash(gh api repos/owner/repo/issues*)", allowed)
         self.assertNotIn("Bash(gh api repos/owner/repo/*)", allowed)
