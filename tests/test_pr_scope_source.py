@@ -11,7 +11,7 @@ from unittest import mock
 from io import StringIO
 from contextlib import redirect_stdout
 
-from tools.pr_scope_source import classify_diff_scope, collect_scope_candidate, locate_scope_event, ScopeSourceError, SCOPE_EVENT_MARKER
+from tools.pr_scope_source import classify_diff_scope, classify_source_scope, collect_scope_candidate, locate_scope_event, ScopeSourceError, SCOPE_EVENT_MARKER
 from tools import review_readiness, kaep_mailbox_codec
 from tools.review_readiness import ReadinessResult
 
@@ -531,3 +531,22 @@ class DiffScopeTests(unittest.TestCase):
         for value in bad:
             with self.subTest(value=str(value)[:80]):
                 self.check("UNKNOWN", value, good)
+
+    def test_source_scope_dependency_does_not_turn_all_prs_into_policy_changes(self):
+        scope = [".devflow/WORKFLOW.yaml", "AGENTS.md", "tools/a.py"]
+        self.assertEqual(classify_source_scope(scope, self.diff("tools/b.py")), "INDEPENDENT")
+        for changed in ("tools/A.py", ".devflow/WORKFLOW.yaml", "sub/requirements.txt",
+                        "pyproject.toml", "deps/Pipfile.lock", ".gitmodules", ".gitattributes"):
+            self.assertEqual(classify_source_scope(scope, self.diff(changed)), "OVERLAP")
+            self.check("OVERLAP", self.diff("tools/a.py"), self.diff(changed))
+
+    def test_source_scope_invalid_or_incomplete_is_unknown(self):
+        good = self.diff("b.py")
+        for scope in (None, [], ["../a"], ["a", "a"], ["a\nb"], [None]):
+            self.assertEqual(classify_source_scope(scope, good), "UNKNOWN")
+        for bad in (None, self.diff("b.py", count=2), self.diff("bad\tpath")):
+            self.assertEqual(classify_source_scope(["a.py"], bad), "UNKNOWN")
+            self.check("UNKNOWN", self.diff("a.py"), bad)
+        renamed = self.diff({"filename": "b.py", "previous_filename": "old/a.py",
+                             "status": "renamed"})
+        self.assertEqual(classify_source_scope(["old"], renamed), "OVERLAP")
