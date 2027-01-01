@@ -7,6 +7,7 @@ permission, stable request identity and next-work selection. Never treat model
 output as execution authority.
 """
 from datetime import datetime, timezone
+from enum import Enum
 import hashlib
 import json
 import os
@@ -133,6 +134,19 @@ def _record_observed_terminal(state_dir, instance, run_id, generation, raw, even
 _NATIVE_MODEL = "gpt-6-luna"
 
 
+class _StatusFailure(Enum):
+    """In-process markers; never retain a raw RPC error or account response."""
+
+    SPAWN_FAILED = "SPAWN_FAILED"
+    TIMEOUT = "TIMEOUT"
+    EOF = "EOF"
+    IO_ERROR = "IO_ERROR"
+    RPC_INVALID_REQUEST = "RPC_INVALID_REQUEST"
+    RPC_INTERNAL_ERROR = "RPC_INTERNAL_ERROR"
+    RPC_ERROR = "RPC_ERROR"
+    RESULT_MISSING = "RESULT_MISSING"
+
+
 def _probe_native_status(codex: str, cwd: Path):
     """Observe the existing local Codex account/model using status-only RPCs."""
     try:
@@ -141,7 +155,7 @@ def _probe_native_status(codex: str, cwd: Path):
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             encoding="utf-8", bufsize=1)
     except OSError:
-        return None
+        return _StatusFailure.SPAWN_FAILED
     responses: queue.Queue = queue.Queue()
 
     def read():
@@ -154,9 +168,9 @@ def _probe_native_status(codex: str, cwd: Path):
                 if type(row) is dict and "id" in row:
                     responses.put(row)
         except (OSError, UnicodeError):
-            pass
-        finally:
-            responses.put(None)
+            responses.put(_StatusFailure.IO_ERROR)
+        else:
+            responses.put(_StatusFailure.EOF)
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
@@ -169,29 +183,46 @@ def _probe_native_status(codex: str, cwd: Path):
         row = {"jsonrpc": "2.0", "id": number, "method": method}
         if params is not None:
             row["params"] = params
-        send(row)
-        deadline = time.monotonic() + 9
-        while True:
-            response = responses.get(timeout=max(0, deadline - time.monotonic()))
-            if response is None:
-                return None
-            if response.get("id") == number:
-                return response.get("result") if "error" not in response else None
-    initialized = False
-    rate = models = None
+        try:
+            send(row)
+            deadline = time.monotonic() + 9
+            while True:
+                response = responses.get(timeout=max(0, deadline - time.monotonic()))
+                if isinstance(response, _StatusFailure):
+                    return response
+                if response.get("id") != number:
+                    continue
+                if "error" in response:
+                    error = response["error"]
+                    code = error.get("code") if type(error) is dict else None
+                    if type(code) is int and code == -32600:
+                        return _StatusFailure.RPC_INVALID_REQUEST
+                    if type(code) is int and code == -32603:
+                        return _StatusFailure.RPC_INTERNAL_ERROR
+                    return _StatusFailure.RPC_ERROR
+                result = response.get("result")
+                return _StatusFailure.RESULT_MISSING if result is None else result
+        except queue.Empty:
+            return _StatusFailure.TIMEOUT
+        except (OSError, ValueError):
+            return _StatusFailure.IO_ERROR
+
+    rate = None
     try:
-        if request(1, "initialize", {"clientInfo": {
-                "name": "devflow-native-codex-status", "version": "1.0.0"}}) is None:
-            return None
+        initialized = request(1, "initialize", {"clientInfo": {
+            "name": "devflow-native-codex-status", "version": "1.0.0"}})
+        if isinstance(initialized, _StatusFailure):
+            return initialized
         send({"jsonrpc": "2.0", "method": "initialized"})
-        initialized = True
         rate = request(2, "account/rateLimits/read")
+        if isinstance(rate, _StatusFailure):
+            # This missing prerequisite already blocks the caller; a model
+            # listing cannot change that result. No extra request or retry.
+            return rate, None
         models = request(3, "model/list", {"limit": 100, "includeHidden": False})
         return rate, models
-    except (OSError, ValueError, queue.Empty):
-        # Keep only the partial existing observation in memory. Either missing
-        # endpoint still fails closed; do not retry or make another request.
-        return (rate, models) if initialized else None
+    except (OSError, ValueError):
+        return _StatusFailure.IO_ERROR if rate is None else (rate, _StatusFailure.IO_ERROR)
     finally:
         try:
             process.stdin.close()
@@ -217,9 +248,15 @@ def _ordinary_luna_block_reason(observation):
     The eligibility predicate is unchanged: no additional status API request,
     raw account/model data, model substitute, or permission fallback.
     """
+    if isinstance(observation, _StatusFailure):
+        return "STATUS_" + observation.value
     if not isinstance(observation, tuple) or len(observation) != 2:
         return "STATUS_UNAVAILABLE"
     rate, models = observation
+    if isinstance(rate, _StatusFailure):
+        return "RATE_STATUS_" + rate.value
+    if isinstance(models, _StatusFailure):
+        return "MODEL_LIST_" + models.value
     if rate is None:
         return "RATE_STATUS_UNAVAILABLE"
     if models is None:

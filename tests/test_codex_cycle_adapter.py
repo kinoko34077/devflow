@@ -134,6 +134,7 @@ _NATIVE_FIXTURE = r'''
 import json
 from pathlib import Path
 import sys
+import time
 
 root = Path(__file__).parent
 settings = json.loads((root / "provider.json").read_text())
@@ -145,6 +146,19 @@ if sys.argv[1] == "app-server":
         if "id" not in req:
             continue
         method = req["method"]
+        with (root / "rpc.txt").open("a") as log:
+            log.write(method + "\n")
+        if settings.get("fault_method") == method:
+            fault = settings["fault"]
+            if fault == "timeout":
+                time.sleep(30)
+                raise AssertionError("caller should terminate timed-out fixture")
+            if fault == "missing":
+                print(json.dumps({"jsonrpc":"2.0","id":req["id"]}), flush=True)
+                continue
+            print(json.dumps({"jsonrpc":"2.0","id":req["id"],"error":{
+                "code":fault,"message":"private message","data":{"token":"private data"}}}), flush=True)
+            continue
         if method == "initialize":
             result = {"initialized": True}
         elif method == "account/rateLimits/read":
@@ -494,12 +508,37 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         initial = self.state_now()
         self.settings("idle", missing_rate=True)
         self.assertEqual(self.invoke("rate-unavailable"),
-                         {"status":"USAGE_MODEL_BLOCKED","reason":"RATE_STATUS_UNAVAILABLE"})
+                         {"status":"USAGE_MODEL_BLOCKED","reason":"RATE_STATUS_EOF"})
         self.settings("idle", missing_models=True)
         self.assertEqual(self.invoke("model-unavailable"),
-                         {"status":"USAGE_MODEL_BLOCKED","reason":"MODEL_LIST_UNAVAILABLE"})
+                         {"status":"USAGE_MODEL_BLOCKED","reason":"MODEL_LIST_EOF"})
         self.assertEqual(self.state_now(), initial)
         self.assertEqual(self.calls(), ["probe","probe"])
+        self.assertEqual(self.grants, [])
+
+    def test_native_status_exact_failure_reason_no_extra_rpc(self):
+        initial = self.state_now()
+        log = self.root / "rpc.txt"
+        for index, (method, fault, reason, calls) in enumerate((
+            ("initialize", -32600, "STATUS_RPC_INVALID_REQUEST", ["initialize"]),
+            ("account/rateLimits/read", -32603, "RATE_STATUS_RPC_INTERNAL_ERROR",
+             ["initialize", "account/rateLimits/read"]),
+            ("account/rateLimits/read", 400123, "RATE_STATUS_RPC_ERROR",
+             ["initialize", "account/rateLimits/read"]),
+            ("account/rateLimits/read", "timeout", "RATE_STATUS_TIMEOUT",
+             ["initialize", "account/rateLimits/read"]),
+            ("model/list", "missing", "MODEL_LIST_RESULT_MISSING",
+             ["initialize", "account/rateLimits/read", "model/list"]),
+        )):
+            with self.subTest(reason=reason):
+                if log.exists():
+                    log.unlink()
+                self.settings("idle", fault_method=method, fault=fault)
+                self.assertEqual(self.invoke(f"fault-{index}"),
+                                 {"status":"USAGE_MODEL_BLOCKED","reason":reason})
+                self.assertEqual(log.read_text().splitlines(), calls)
+                self.assertEqual(self.state_now(), initial)
+        self.assertEqual(self.calls(), ["probe"] * 5)
         self.assertEqual(self.grants, [])
 
     def test_unknown_retains_reservation_and_never_relaunches(self):
