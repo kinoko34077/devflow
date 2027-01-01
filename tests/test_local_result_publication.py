@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from tools import local_result_publication as publication
+from tools.control_semantic_postmerge_event import validate_pr_owner_metadata_event
 
 SIGNED = "Signed: Claude Code headless claude-main run-1"
 # Assembled so this file does not itself match the patterns.
@@ -90,7 +91,7 @@ class LocalResultPublicationTests(unittest.TestCase):
         self.commit({"tools/a.py": "x = 2\n"}, signature="")
         self.assertIn("UNSIGNED_COMMIT", self.check()["reasons"])
 
-    def test_publish_pushes_only_the_checked_commit_and_opens_a_draft(self):
+    def test_publish_pushes_only_the_checked_commit_and_opens_a_reviewable_pr(self):
         self.commit({"tools/a.py": "x = 2\n"}, "Fix a")
         head, calls = self.git("rev-parse", "HEAD"), []
 
@@ -115,7 +116,13 @@ class LocalResultPublicationTests(unittest.TestCase):
         self.assertEqual(calls[0][-2:], ["https://github.com/o/r.git",
                                          head + ":refs/heads/claude/direct-" + head[:12]])
         self.assertIn("--no-follow-tags", calls[0])
-        self.assertIn("draft=true", calls[1])
+        # A draft would start no review; the body must pass the required gate.
+        self.assertFalse([arg for arg in calls[1] if arg.startswith("draft=")])
+        event = {"repository": {"full_name": "o/r"},
+                 "pull_request": {"number": 7, "base": {"ref": "main"},
+                                  "body": calls[1][-1].partition("body=")[2]}}
+        self.assertEqual(
+            validate_pr_owner_metadata_event(event, "o/r")["status"], "VALID")
         self.assertIn("title=Fix a", calls[1])
         self.assertIn(SIGNED, calls[1][-1])
 

@@ -83,7 +83,7 @@ account free of anything that must not be published.
 ### Publishing a turn's local commits
 
 Without `--github-repo`, a turn's local commits stay in the checkout. A
-publisher that holds GitHub write access can check them and open a draft PR:
+publisher that holds GitHub write access can check them and open a PR, ready for review so that CI and review start:
 
 ```sh
 python -B -m tools.local_result_publication check --cwd <checkout>

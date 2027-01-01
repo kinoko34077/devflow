@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check an unattended turn's local commits, then open a draft PR for them (#541).
+"""Check an unattended turn's local commits, then open a PR for them (#541).
 
 `check` reads only git objects. `publish` repeats the check and pushes exactly
 the checked commit to a new claude/ branch. A PASS is not review or acceptance:
@@ -147,7 +147,7 @@ def _earlier_attempt(cwd, repository, branch, sha, run):
 
 
 def publish(cwd, head, repository, issue, reviewed_head, run=_run):
-    """Push the checked commit to claude/direct-<sha> and open a draft PR."""
+    """Push the checked commit to claude/direct-<sha> and open a PR."""
     if not _REPOSITORY.fullmatch(repository) or issue < 1:
         raise ValueError("repository and owning issue are required")
     sha = _resolve(cwd, head)
@@ -182,7 +182,7 @@ def publish(cwd, head, repository, issue, reviewed_head, run=_run):
     title, _, body = message.partition("\0")
     signature = _SIGNATURE.search(body).group(0)
     pr = run(["gh", "api", "repos/" + repository + "/pulls", "-f", "title=" + title,
-              "-f", "head=" + branch, "-f", "base=main", "-F", "draft=true", "-f",
+              "-f", "head=" + branch, "-f", "base=main", "-f",
               "body=- Owning-Issue: #%d\n- Formal review required: yes\n"
               "- Different reviewer required: yes\n- Implementer-System: Claude Code\n"
               "- Implementer-Model: unknown\n\nUnattended local commits %s. "
