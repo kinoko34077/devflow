@@ -24,7 +24,7 @@ from tools.mapped_github_read import github_source_maps
 from devflow_mapped_read import BATCH_SCHEMA, read_mapped, read_mapped_batch
 
 OPERATIONS = (
-    "portfolio", "human-portfolio", "bootstrap", "work-view", "native-owner-work-view", "scoped-task", "inbox", "workspace", "issue-goal-context",
+    "issue-recent", "portfolio", "human-portfolio", "bootstrap", "work-view", "native-owner-work-view", "scoped-task", "inbox", "workspace", "issue-goal-context",
     "assess-issue-plan", "assess-outcome-observation", "mapped-read",
     "ci-pr-evidence", "ci-run-evidence", "ci-artifact-evidence", "ci-candidate-evidence",
 )
@@ -91,6 +91,16 @@ def read_operation(
         return read_native_ci_observation(
             service.reader, ci_target[0], pr_number=pr_number, run_id=run_id,
         )
+    if operation == "issue-recent":
+        if (type(repository) is not str or not repository.strip()
+                or type(issue_number) is not int or issue_number < 1):
+            raise ValueError("INVALID_ISSUE_NUMBER")
+        if (recipient != "codex" or type(limit) is not int or not 1 <= limit <= 100
+                or offset != 0 or work_status is not None or plan is not None or outcome is not None
+                or include_recent_kaep is not False or include_published_supply is not False
+                or mapped_request is not None or allowed_repositories is not None):
+            raise ValueError("INVALID_RECENT_DISCOVERY_OPTION")
+        return service.reader.read_recent_issue(repository, issue_number, limit=limit)
     if operation == "mapped-read":
         if (repository is not None or recipient != "codex" or limit != MAX_INBOX_LIMIT
                 or offset != 0 or work_status is not None or issue_number is not None
@@ -170,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recipient", default="codex")
     parser.add_argument(
         "--limit", type=int, default=MAX_INBOX_LIMIT,
-        help=f"TASK Issues per page (1..{MAX_INBOX_LIMIT}; default {MAX_INBOX_LIMIT}).",
+        help=f"TASK Issues per page (1..{MAX_INBOX_LIMIT}; default {MAX_INBOX_LIMIT}); "
+             "issue-recent comments (1..100).",
     )
     parser.add_argument(
         "--offset", type=int, default=0,
@@ -257,13 +268,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("REPOSITORY_ON_PORTFOLIO_OPERATION")
         elif args.repository is None or not args.repository.strip():
             raise ValueError("INVALID_REPOSITORY")
-        if not 1 <= args.limit <= MAX_INBOX_LIMIT or args.offset < 0:
+        limit_max = 100 if args.operation == "issue-recent" else MAX_INBOX_LIMIT
+        if not 1 <= args.limit <= limit_max or args.offset < 0:
             raise ValueError("INVALID_PAGINATION")
         if args.include_recent_kaep and args.operation != "workspace":
             raise ValueError("INVALID_RECENT_DISCOVERY_OPTION")
         if args.include_published_supply and args.operation != "workspace":
             raise ValueError("INVALID_SUPPLY_OBSERVATION_OPTION")
-        if args.operation not in {"inbox", "workspace"} and (
+        if args.operation not in {"inbox", "workspace", "issue-recent"} and (
             args.recipient != "codex" or args.limit != MAX_INBOX_LIMIT
             or args.offset != 0 or args.work_status is not None
         ):
@@ -273,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
             agent_inbox.validate_inbox_options(
                 args.recipient, args.limit, args.offset, args.work_status
             )
-        if args.operation in {"scoped-task", "issue-goal-context", "assess-issue-plan", "assess-outcome-observation"}:
+        if args.operation in {"issue-recent", "scoped-task", "issue-goal-context", "assess-issue-plan", "assess-outcome-observation"}:
             if args.issue_number is None or args.issue_number < 1:
                 raise ValueError("INVALID_ISSUE_NUMBER")
         elif args.issue_number is not None:
