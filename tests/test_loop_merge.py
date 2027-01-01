@@ -57,6 +57,12 @@ class LoopMergeTests(unittest.TestCase):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
 
+    def test_appended_arguments_are_refused(self):
+        with mock.patch.object(loop_merge, "merge") as merge:
+            self.assertEqual(loop_merge.main(
+                ["--repository", "o/r", "--pull", "5", "--repository", "other/repo"]), 2)
+        merge.assert_not_called()
+
     def test_command_is_offered_only_outside_the_turn_checkout(self):
         offered, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
         self.assertIn("loop_merge.py --repository o/r --pull <number>", offered)

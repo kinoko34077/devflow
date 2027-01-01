@@ -82,6 +82,11 @@ def merge(repository, number, *, run=_gh, readers=None):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # The allow rule ends in a wildcard: an appended second --repository would win.
+    if len(argv) != 4 or argv[0] != "--repository" or argv[2] != "--pull":
+        print(json.dumps({"verdict": "ERROR", "reason": "USAGE"}))
+        return 2
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repository", required=True)
     p.add_argument("--pull", required=True, type=int)
