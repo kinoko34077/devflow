@@ -69,9 +69,10 @@ class LoopMergeTests(unittest.TestCase):
         offered, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
         self.assertIn("loop_merge.py --repository o/r --instance claude-main --pull <number>", offered)
         self.assertIn("loop_merge.py --repository o/r --instance claude-main --pull *)", " ".join(argv))
-        root = Path(loop_merge.__file__).parents[1]
-        self.assertIn("Leave merging to others",
-                      adapter._github_access("o/r", "claude-main", "run-1", root)[0])
+        root = Path(loop_merge.__file__).resolve().parents[1]
+        for inside in (root, root / "docs", root.parent):
+            self.assertIn("Leave merging to others",
+                          adapter._github_access("o/r", "claude-main", "run-1", inside)[0])
 
 
 if __name__ == "__main__":

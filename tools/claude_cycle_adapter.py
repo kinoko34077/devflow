@@ -87,8 +87,11 @@ _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 def _merge_command(repository, instance, cwd):
     """The one guarded merge command, or None where it cannot be offered safely."""
     script = Path(__file__).with_name("loop_merge.py").resolve()
-    # Inside the turn's checkout the turn could change what judges it.
-    if cwd is None or script.is_relative_to(Path(cwd).resolve()):
+    # Sharing a checkout in either direction lets the turn change what judges it.
+    if cwd is None:
+        return None
+    work = Path(cwd).resolve()
+    if script.is_relative_to(work) or work.is_relative_to(script.parents[1]):
         return None
     if any(c.isspace() or c in "*()" for c in script.as_posix() + instance):
         return None
