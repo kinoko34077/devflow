@@ -122,6 +122,9 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             self.assertEqual(self.run_cycle(denied), "SUCCESS")
         self.assertFalse(self.state()["reassess"])
         self.assertIn("permission_denials=1", log.getvalue())
+        with self.assertRaises(ValueError):
+            runner.cycle_command(self.root, "claude", "idle", run_id="x", generation=1,
+                                 reassess_on_success=True)
 
     def test_launch_arguments_have_no_newline(self):
         # cmd.exe ends a .cmd launcher's command line at a newline.

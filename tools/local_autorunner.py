@@ -483,7 +483,7 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
 
 
 def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None,
-                  pause_on_failure=False, lock_timeout=0):
+                  pause_on_failure=False, reassess_on_success=False, lock_timeout=0):
     """Persist a verified lifecycle event and optional GitHub comment receipt.
 
     The trusted adapter must verify the source and terminal independently, e.g.
@@ -492,6 +492,8 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
     """
     if type(pause_on_failure) is not bool or (pause_on_failure and event != "failure"):
         raise ValueError("pause applies only to a verified failure")
+    if type(reassess_on_success) is not bool or (reassess_on_success and event != "success"):
+        raise ValueError("reassessment applies only to a verified success")
     if receipt is not None and (
         event not in ("success", "failure", "idle") or type(receipt) is not tuple or len(receipt) != 2
         or any(type(value) is not int for value in receipt)
@@ -556,6 +558,11 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
             # Pause under the same lock as the terminal result. Preserve an
             # operator's concurrent manual/stopped choice.
             state = {**state, "mode": "manual", "generation": state["generation"] + 1}
+        if (reassess_on_success and decision["status"] == "RECORDED"
+                and state["last"]["kind"] == "LINEAR"):
+            # Saved with the terminal result, so contention cannot drop it.
+            # A refused reassessment does not queue another one.
+            state = {**state, "reassess": True}
         if receipt is not None:
             if decision["status"] != "RECORDED":
                 raise ValueError("receipt does not match a new terminal result")

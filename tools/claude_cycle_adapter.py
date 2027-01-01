@@ -322,16 +322,15 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             return "UNKNOWN"
         recorded = _command(state_dir, instance, "idle" if idle else outcome,
                             run_id=run_id, generation=generation,
-                            **({"pause_on_failure": True} if expired else {}))
+                            **({"pause_on_failure": True} if expired else {}),
+                            **({"reassess_on_success": True}
+                               if denied and not idle and outcome == "success" else {}))
         if recorded["status"] != "RECORDED":
             return "UNKNOWN"
         if expired:
             return "AUTH_BLOCKED"
         if denied:
             print("permission_denials=%d" % denied, file=sys.stderr)
-            # A reassessment that is itself refused must not requeue forever.
-            if not idle and reserved["state"]["active"]["kind"] == "LINEAR":
-                _command(state_dir, instance, "reassess")
         if mismatch:
             # Do not spend again on an unproven model until an operator looks.
             _command(state_dir, instance, "mode", participation="manual")
