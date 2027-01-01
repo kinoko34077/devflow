@@ -20,8 +20,8 @@ class NativeProjectSyncCommandTests(unittest.TestCase):
         cls.admission = PREFLIGHT.read_text(encoding="utf-8")
         cls.cli = SCRIPT.read_text(encoding="utf-8")
 
-    def test_preserves_existing_issue_and_manual_dispatch(self):
-        self.assertIn("issues:\n    types: [opened, edited, reopened, closed]", self.source)
+    def test_no_automatic_issue_trigger_and_keeps_explicit_entries(self):
+        self.assertNotIn("\n  issues:\n", self.source)
         self.assertIn("workflow_dispatch:", self.source)
         self.assertIn("issue_comment:\n    types: [created]", self.source)
         self.assertIn("if: github.event_name == 'issues' && github.event.issue.title", self.source)
