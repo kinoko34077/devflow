@@ -197,8 +197,13 @@ if "--output-schema" in args:
         result["edits"] = [{"path":"a.py","before_sha256":"0"*64,"before":"a","after":"b"}]
     text = json.dumps(result)
 else:
-    assert "Read-only reassessment only" in prompt and "CYCLE_HOLD" in prompt
-    text = "CYCLE_HOLD" if mode == "idle" else "Reassess: continue concrete scoped work; evidence supports it."
+    assert "CYCLE_HOLD" in prompt
+    if "Read-only discovery only" in prompt:
+        assert "proposed edit paths as advice" in prompt and "do not use tools" in prompt
+        text = "CYCLE_HOLD" if mode == "idle" else "Owner #541: concrete independent task; source a.py; proposed path a.py."
+    else:
+        assert "Read-only reassessment only" in prompt
+        text = "CYCLE_HOLD" if mode == "idle" else "Reassess: continue concrete scoped work; evidence supports it."
 if mode != "missing":
     Path(args[args.index("-o")+1]).write_text("changed result" if mode == "mismatch" else text)
 rows = [{"type":"thread.started","thread_id":"fixture-thread"},
@@ -275,7 +280,7 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         return True
 
     def invoke(self, run_id, *, generation=None, authority=None, expected_digest=None,
-               advisory_reassessment=False):
+               advisory_reassessment=False, advisory_discovery=False):
         return run_authorized_source_once(
             self.state, "codex", run_id=run_id,
             generation=self.state_now()["generation"] if generation is None else generation,
@@ -284,14 +289,14 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
                              if expected_digest is None else expected_digest),
             codex=str(self.codex),
             revalidate_authority=self.authority if authority is None else authority,
-            advisory_reassessment=advisory_reassessment)
+            advisory_reassessment=advisory_reassessment, advisory_discovery=advisory_discovery)
 
-    def retained(self, run_id, result, *, advisory=True):
+    def retained(self, run_id, result, *, advisory=True, discovery=False):
         return read_retained_native_terminal(
             self.state, run_id=run_id, generation=result["generation"],
             prepared_sha256=hashlib.sha256(self.prepared.encode()).hexdigest(),
             expected_receipt_sha256=result["terminal_receipt_sha256"],
-            advisory_reassessment=advisory)
+            advisory_reassessment=advisory, advisory_discovery=discovery)
 
     def due(self):
         runner.cycle_command(self.state, "codex", "reassess")
@@ -340,6 +345,58 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         self.assertEqual(self.retained("actual-reassess", result), retained)
         (root/"result.json").write_text("tampered")
         self.assertEqual(self.retained("actual-reassess", result)["status"], "UNKNOWN")
+
+    def test_native_linear_discovery_can_choose_before_w_scope(self):
+        # Plain public source context, no preselected editable path or schema.
+        self.prepared = "Current public Owner #541; current issue/PR observations; no W scope selected."
+        self.settings("success")
+        result = self.invoke("actual-discovery", advisory_discovery=True)
+        self.assertEqual(result["status"], "RECORDED")
+        self.assertEqual(result["state"]["last"]["kind"], "LINEAR")
+        self.assertEqual(result["state"]["last"]["outcome"], "SUCCESS")
+        root = Path(result["evidence_dir"])
+        self.assertFalse((root/"schema.json").exists())
+        self.assertTrue(json.loads((root/"reservation.json").read_text())["advisory_discovery"])
+        retained = self.retained("actual-discovery", result, advisory=False, discovery=True)
+        self.assertTrue(retained["terminal_proven"])
+        self.assertFalse(retained["quality_accepted"])
+        self.assertFalse(retained["can_authorize_execution"])
+        self.assertTrue(retained["receipt"]["advisory_discovery"])
+        self.assertEqual(self.retained("actual-discovery", result, advisory=False)["status"], "UNKNOWN")
+        self.assertEqual(self.invoke("actual-discovery", advisory_discovery=True)["status"],
+                         "ALREADY_RETAINED_NO_REPLAY")
+        self.assertEqual(self.calls(), ["probe", "exec"])
+        (root/"result.json").write_text("tampered")
+        self.assertEqual(self.retained("actual-discovery", result, advisory=False, discovery=True)["status"],
+                         "UNKNOWN")
+
+    def test_discovery_wrong_kind_hold_and_tool_activity(self):
+        self.prepared = "Public Owner context only."
+        self.settings("idle")
+        idle = self.invoke("discovery-idle", advisory_discovery=True)
+        self.assertEqual(idle["state"]["last"]["outcome"], "IDLE")
+        self.assertEqual(idle["state"]["linear_completed"], 0)
+        self.assertTrue(self.retained("discovery-idle", idle, advisory=False, discovery=True)["terminal_proven"])
+        self.due()
+        before = self.state_now()
+        self.assertEqual(self.invoke("discovery-due", advisory_discovery=True)["status"], "LINEAR_NOT_DUE")
+        self.assertEqual(self.state_now(), before)
+        self.assertEqual(self.calls(), ["probe", "exec"])
+        with self.assertRaises(ValueError):
+            self.invoke("ambiguous", advisory_reassessment=True, advisory_discovery=True)
+        for case in ("tool", "mismatch"):
+            with self.subTest(case=case):
+                other = "codex-discovery-" + case
+                runner.cycle_command(self.state, other, "mode", participation="auto")
+                self.settings(case)
+                observed = runner.cycle_command(self.state, other, "status")["state"]
+                result = run_authorized_source_once(
+                    self.state, other, run_id=other, generation=observed["generation"],
+                    prepared_source=self.prepared, prepared_sha256=hashlib.sha256(self.prepared.encode()).hexdigest(),
+                    codex=str(self.codex), revalidate_authority=lambda *args: True, advisory_discovery=True)
+                self.assertEqual(result["status"], "UNKNOWN")
+                self.assertFalse(self.retained(other, result, advisory=False, discovery=True)["terminal_proven"])
+                self.assertEqual(runner.cycle_command(self.state, other, "status")["state"]["active"]["run_id"], other)
 
     def test_advisory_wrong_kind_and_stale_generation_no_probe(self):
         self.settings("success")
