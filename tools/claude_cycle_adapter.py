@@ -377,6 +377,9 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         active = observed["state"]["active"]
         if active is not None:
             if active["run_id"].startswith(_RUN_PREFIX):
+                # The loop stays stopped until someone reports this outcome.
+                print("unknown_run_id=%s generation=%s" % (active["run_id"], active["generation"]),
+                      file=sys.stderr)
                 return "UNKNOWN_RESERVED"
             return "BUSY"
         if observed["state"]["mode"] != "auto":
