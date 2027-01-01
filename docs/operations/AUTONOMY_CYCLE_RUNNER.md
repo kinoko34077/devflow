@@ -53,6 +53,10 @@ mode after the current turn. No such launcher is installed by this procedure.
 `--max-runs N` remains available for bounded runs. Check any interrupted
 reservation before reporting its outcome.
 
+A turn can end normally after the CLI refused some of its tool calls. The
+adapter writes `permission_denials=<count>` to stderr and, after a linear turn,
+requests a reassessment. Permissions stay as the host configured them.
+
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 
@@ -122,6 +126,9 @@ continues through its own scheduled check-ins.
    instruction (`LINEAR` or `REASSESS`).
 3. When that unit of work ends, report it with `--event success` (or `failure`,
    `idle`) `--run-id <reserved run id> --generation <reserved generation>`.
+4. After `success`, if another eligible item is known, `begin` it at once. The
+   scheduled check-in is for resuming, not a delay between items. Waiting on CI,
+   review or a reply is not a reason to stop while independent work remains.
 
 Before reporting `idle`, check all of these; no new comment and no waiting
 review is not enough on its own:
@@ -136,6 +143,11 @@ review is not enough on its own:
 - unmet items and unconnected running paths in the owning records. After repeated
   idle results, request `--event reassess`: `idle` never advances the count that
   would otherwise bring the reassessment.
+
+Edit a PR's title or body before pushing, not right after. The edit can fail
+`pr-owner-metadata` with `REQUIRE_NATIVE_RECHECK`, which only an ordinary push
+clears ([CI_VERIFICATION_PLAN](../spec/CI_VERIFICATION_PLAN.md)), and that push
+needs a new review.
 
 The state lives in the container. After the container is reclaimed, the old
 reservation can no longer be seen. Before registering again, check the owning

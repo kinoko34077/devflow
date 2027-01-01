@@ -351,7 +351,11 @@ _CYCLE_DISCOVERY = (
     "comments, then follow links; for long Issues use "
     "python -B -m tools.devflow_read_cli issue-recent --repository kinoko34077/devflow "
     "--issue-number N --limit 20 (replace N and repository as needed). "
-    "Check active sessions and existing PRs to avoid overlap. Distinguish incomplete "
+    "Check active sessions and existing PRs to avoid overlap. "
+    "Also check requests addressed to you and reviews waiting for you. "
+    "While one item waits on CI, review or a reply, continue another independent eligible "
+    "item; consult or delegate through existing routes when useful, and save results in the "
+    "owning record so that the next worker can continue from them. Distinguish incomplete "
     "discovery from no eligible work; record the reason if blocked. "
     "If the existing Work View is INCOMPLETE, inspect its "
     "unresolved_issue_discovery.role_review_issue_numbers and titles as locators, "
@@ -479,7 +483,7 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
 
 
 def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None,
-                  pause_on_failure=False, lock_timeout=0):
+                  pause_on_failure=False, reassess_on_success=False, lock_timeout=0):
     """Persist a verified lifecycle event and optional GitHub comment receipt.
 
     The trusted adapter must verify the source and terminal independently, e.g.
@@ -488,6 +492,8 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
     """
     if type(pause_on_failure) is not bool or (pause_on_failure and event != "failure"):
         raise ValueError("pause applies only to a verified failure")
+    if type(reassess_on_success) is not bool or (reassess_on_success and event != "success"):
+        raise ValueError("reassessment applies only to a verified success")
     if receipt is not None and (
         event not in ("success", "failure", "idle") or type(receipt) is not tuple or len(receipt) != 2
         or any(type(value) is not int for value in receipt)
@@ -552,6 +558,11 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
             # Pause under the same lock as the terminal result. Preserve an
             # operator's concurrent manual/stopped choice.
             state = {**state, "mode": "manual", "generation": state["generation"] + 1}
+        if (reassess_on_success and decision["status"] == "RECORDED"
+                and state["last"]["kind"] == "LINEAR"):
+            # Saved with the terminal result, so contention cannot drop it.
+            # A refused reassessment does not queue another one.
+            state = {**state, "reassess": True}
         if receipt is not None:
             if decision["status"] != "RECORDED":
                 raise ValueError("receipt does not match a new terminal result")

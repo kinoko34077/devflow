@@ -112,6 +112,34 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                          runner._CYCLE_INSTRUCTIONS["LINEAR"] + adapter._IDLE_INSTRUCTION,
                          "--output-format", "json"])
 
+    def test_refused_tool_calls_request_one_reassessment(self):
+        denied = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                 "permission_denials": [{"tool_name": "Bash"}]}), "")
+        with redirect_stderr(StringIO()) as log:
+            self.assertEqual(self.run_cycle(denied), "SUCCESS")
+            self.assertTrue(self.state()["reassess"])
+            # The reassessment runs once even when it is refused as well.
+            self.assertEqual(self.run_cycle(denied), "SUCCESS")
+        self.assertFalse(self.state()["reassess"])
+        self.assertIn("permission_denials=1", log.getvalue())
+        with self.assertRaises(ValueError):
+            runner.cycle_command(self.root, "claude", "idle", run_id="x", generation=1,
+                                 reassess_on_success=True)
+
+    def test_reassessment_survives_contention_on_a_separate_request(self):
+        denied = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                 "permission_denials": [{"tool_name": "Bash"}]}), "")
+        real = adapter._command
+
+        def contended(state_dir, instance, event, **kwargs):
+            if event == "reassess":
+                return {"status": "BUSY"}
+            return real(state_dir, instance, event, **kwargs)
+
+        with patch.object(adapter, "_command", contended), redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(denied), "SUCCESS")
+        self.assertTrue(self.state()["reassess"])
+
     def test_launch_arguments_have_no_newline(self):
         # cmd.exe ends a .cmd launcher's command line at a newline.
         for kind, instruction in runner._CYCLE_INSTRUCTIONS.items():
