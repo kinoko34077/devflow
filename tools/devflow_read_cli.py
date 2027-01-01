@@ -50,6 +50,24 @@ def _validate_ci_target(operation, repository, pr_number, run_id):
     return repo, target
 
 
+def _compact_recent(window: dict[str, Any]) -> dict[str, Any]:
+    """Newest first, ahead of the Issue body, without REST metadata.
+
+    Terminal output is truncated from the end, and a raw window put the newest
+    comments last behind several times their size in unused fields.
+    """
+    comments = [
+        {
+            **{key: row.get(key) for key in ("id", "created_at", "updated_at", "html_url")},
+            "user": {key: (row.get("user") or {}).get(key) for key in ("id", "login")},
+            "body": row.get("body"),
+        }
+        for row in reversed(window["comments"])
+    ]
+    rest = {key: value for key, value in window.items() if key not in ("comments", "issue")}
+    return {**rest, "comments_order": "newest_first", "comments": comments, "issue": window["issue"]}
+
+
 def read_operation(
     service: Any, *, operation: str, repository: str | None = None,
     recipient: str = "codex", limit: int = MAX_INBOX_LIMIT, offset: int = 0,
@@ -100,7 +118,7 @@ def read_operation(
                 or include_recent_kaep is not False or include_published_supply is not False
                 or mapped_request is not None or allowed_repositories is not None):
             raise ValueError("INVALID_RECENT_DISCOVERY_OPTION")
-        return service.reader.read_recent_issue(repository, issue_number, limit=limit)
+        return _compact_recent(service.reader.read_recent_issue(repository, issue_number, limit=limit))
     if operation == "mapped-read":
         if (repository is not None or recipient != "codex" or limit != MAX_INBOX_LIMIT
                 or offset != 0 or work_status is not None or issue_number is not None
@@ -334,7 +352,12 @@ def main(argv: list[str] | None = None) -> int:
         # coverage diagnostics and null-valued unavailable sources.
         # JSON semantics are unchanged; ASCII escapes prevent cp932 stdout
         # from raising UnicodeEncodeError on non-ASCII Issue content.
-        print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
+        text = json.dumps(result, ensure_ascii=args.operation != "issue-recent",
+                          separators=(",", ":"))
+        try:
+            print(text)
+        except UnicodeEncodeError:  # narrow console encodings
+            print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
         return 0
     except (DevflowMCPError, ValueError) as exc:
         # Do not expose GitHub response bodies, headers, private Issues or tokens.

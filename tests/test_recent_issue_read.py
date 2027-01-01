@@ -33,10 +33,25 @@ class RecentIssueTests(unittest.TestCase):
             result = read_operation(SimpleNamespace(reader=reader), operation="issue-recent",
                                     repository=REPO, issue_number=1416, limit=20)
         self.assertEqual(calls, [2, 3])
-        self.assertEqual([r["id"] for r in result["comments"]], list(range(184, 204)))
+        self.assertEqual([r["id"] for r in result["comments"]], list(range(203, 183, -1)))
+        self.assertEqual(result["comments_order"], "newest_first")
+        self.assertEqual(list(result)[-2:], ["comments", "issue"])
         self.assertFalse(result["window_complete"])
         self.assertFalse(result["can_authorize_execution"])
         self.assertFalse(result["atomic_snapshot"])
+
+    def test_output_keeps_trust_fields_and_drops_rest_metadata(self):
+        reader, issue, _ = self.reader(1)
+        row = {"id": 1, "issue_url": URL, "created_at": "2027-01-01T00:00:00Z", "body": "本文",
+               "user": {"id": 79015263, "login": "kinoko34077", "avatar_url": "x"},
+               "reactions": {"total_count": 0}}
+        with patch.object(reader, "get_issue", return_value=issue), \
+                patch.object(reader, "_read", return_value=[row]):
+            result = read_operation(SimpleNamespace(reader=reader), operation="issue-recent",
+                                    repository=REPO, issue_number=1416, limit=20)
+        self.assertEqual(result["comments"][0]["user"], {"id": 79015263, "login": "kinoko34077"})
+        self.assertEqual(result["comments"][0]["body"], "本文")
+        self.assertNotIn("reactions", result["comments"][0])
 
     def test_repository_identity_is_case_insensitive(self):
         reader, issue, _ = self.reader(3)
