@@ -155,10 +155,15 @@ def _assess_metadata_edit_admission_once(
         except DevflowMCPError:
             return result("HOLD", "EDIT_EVENT_CHECKOUT_UNAVAILABLE")
         parents = event_commit.get("parents")
+        observed = [_object(p).get("sha") for p in parents] if isinstance(parents, list) else None
+        # An edit made after the base moved checks out the rebuilt merge. Its
+        # tree differs by design; the disjoint-path check below covers it.
+        rebuilt = (evidence.get("historical_target_only") is True
+                   and observed == [evidence.get("live_base_sha"), head["sha"]])
         if (event_commit.get("sha") != event_checkout_sha
-                or _object(event_commit.get("tree")).get("sha") != evidence["target_tree"]
-                or not isinstance(parents, list)
-                or [_object(p).get("sha") for p in parents] != [base["sha"], head["sha"]]):
+                or not rebuilt and (
+                    _object(event_commit.get("tree")).get("sha") != evidence["target_tree"]
+                    or observed != [base["sha"], head["sha"]])):
             return result("REQUIRE_NATIVE_RECHECK", "EDIT_CANDIDATE_CHANGED")
     historical = evidence.get("historical_target_only") is True
     historical_live_base = evidence.get("live_base_sha")
@@ -181,6 +186,11 @@ def _assess_metadata_edit_admission_once(
                 or live.get("live_base_sha") != historical_live_base):
             return result("HOLD", "EDIT_CANDIDATE_CHANGED_DURING_READ")
         live_candidate = _object(live.get("historical_candidate"))
+        if live_candidate.get("regenerated") is True:
+            if evidence.get("regenerated_merge") is not True:
+                return result("HOLD", "EDIT_CANDIDATE_CHANGED_DURING_READ")
+            live_candidate = live_candidate | {
+                "sha": evidence["target_sha"], "tree_sha": evidence["target_tree"]}
     live_metadata = _object(live.get("metadata"))
     if (live.get("status") != "OBSERVED" or live_candidate.get("status") != "OBSERVED"
             or live_candidate.get("tree_sha") != evidence.get("target_tree")

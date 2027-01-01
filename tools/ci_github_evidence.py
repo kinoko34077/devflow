@@ -124,6 +124,20 @@ def read_pr_verification(reader: GitHubReader, repository: str, number: int,
         if (not isinstance(parents, list) or
                 [_object(parent).get("sha") for parent in parents] != [base["sha"], head["sha"]]):
             result["candidate"] = _read_failure("CANDIDATE_PARENT_MISMATCH")
+            # After main advances GitHub can rebuild the merge ref on the new
+            # base while the PR still reports the old one. The old tree is then
+            # only known from the native run's own checkout.
+            if (include_historical_candidate and isinstance(parents, list) and len(parents) == 2
+                    and _object(parents[1]).get("sha") == head["sha"]):
+                try:
+                    live_base = reader.get_branch_head(repository, base.get("ref"))
+                except DevflowMCPError:
+                    return result
+                if live_base != base["sha"] and _object(parents[0]).get("sha") == live_base:
+                    result["live_base_sha"] = live_base
+                    result["candidate"] = _read_failure("CANDIDATE_BASE_STALE")
+                    result["historical_candidate"] = {
+                        "status": "OBSERVED", "kind": kind, "regenerated": True}
             return result
         # GitHub's PR base snapshot and merge ref can both be stale after
         # main advances. Compare the actual target branch before presenting
@@ -935,8 +949,9 @@ def read_native_candidate_evidence(
     if len(checkouts) != 1:
         return unknown("NATIVE_CANDIDATE_CHECKOUT_MISMATCH")
     checkout_sha = next(iter(checkouts))
+    regenerated = candidate.get("regenerated") is True
     try:
-        if checkout_sha == candidate["sha"]:
+        if not regenerated and checkout_sha == candidate["sha"]:
             tree = candidate["tree_sha"]
         else:
             commit = reader.get_git_commit(repository, checkout_sha)
@@ -946,6 +961,9 @@ def read_native_candidate_evidence(
                     or not isinstance(parents, list)
                     or [_object(p).get("sha") for p in parents] != [pr["base_sha"], pr["head_sha"]]):
                 return unknown("NATIVE_CANDIDATE_CHECKOUT_UNPROVEN")
+            if regenerated:
+                # Parents were just checked against the PR's own base and head.
+                candidate = {"sha": checkout_sha, "tree_sha": tree}
         workflow = reader.get_file(repository, producer.workflow_path, ref=checkout_sha)
     except DevflowMCPError:
         return unknown("NATIVE_CANDIDATE_CHECKOUT_OR_RECIPE_UNAVAILABLE")
@@ -971,7 +989,8 @@ def read_native_candidate_evidence(
         "historical_candidate_decision": asdict(decision),
         "code_equivalence": _read_failure("EXECUTION_IDENTITY_UNPROVEN"),
         "can_skip_verification": False, "requires_source_revalidation": True,
-        **({"historical_target_only": True, "live_base_sha": pr.get("live_base_sha")}
+        **({"historical_target_only": True, "live_base_sha": pr.get("live_base_sha"),
+            "regenerated_merge": regenerated}
            if historical else {}),
     }
 
