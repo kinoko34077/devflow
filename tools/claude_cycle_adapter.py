@@ -5,7 +5,8 @@ REASSESS; this adapter only reserves a run, passes the returned instruction to
 an already authenticated `claude -p`, and reports what the CLI itself proved:
 
 - a result object with subtype "success" and is_error false, exit 0: success
-- a result object that declares an error: failure
+- a result object that declares an error (is_error true, or an error_* subtype
+  such as error_max_turns): failure
 - anything else (killed, no result, unparseable): unknown, stays reserved
 
 Success means the turn ended normally, not that its work was accepted; CI and
@@ -70,7 +71,8 @@ def classify(returncode, stdout, stderr=""):
         return None
     if type(result) is not dict or result.get("type") != "result":
         return None
-    if result.get("is_error") is True:
+    # An error_* subtype ends the turn too, whatever is_error says.
+    if result.get("is_error") is True or str(result.get("subtype", "")).startswith("error_"):
         return "failure"
     if returncode == 0 and result.get("subtype") == "success" and result.get("is_error") is False:
         return "success"

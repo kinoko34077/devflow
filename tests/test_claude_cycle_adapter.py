@@ -96,6 +96,14 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             with self.subTest(pin=pin), self.assertRaises(ValueError):
                 self.run_cycle(**pin)
 
+    def test_error_subtype_is_a_known_failure_not_a_stuck_reservation(self):
+        ended = (1, json.dumps({"type": "result", "subtype": "error_max_turns",
+                                "is_error": False}), "")
+        self.assertEqual(self.run_cycle(ended), "FAILURE")
+        self.assertIsNone(self.state()["active"])
+        self.assertTrue(self.state()["reassess"])
+        self.assertEqual(self.run_cycle(OK), "SUCCESS")
+
     def test_success_counts_and_passes_only_shared_instruction(self):
         self.assertEqual(self.run_cycle(OK), "SUCCESS")
         self.assertEqual(self.state()["linear_completed"], 1)
