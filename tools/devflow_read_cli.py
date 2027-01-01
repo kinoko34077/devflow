@@ -180,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recipient", default="codex")
     parser.add_argument(
         "--limit", type=int, default=MAX_INBOX_LIMIT,
-        help=f"TASK Issues per page or recent comments for issue-recent (default {MAX_INBOX_LIMIT}).",
+        help=f"TASK Issues per page (1..{MAX_INBOX_LIMIT}; default {MAX_INBOX_LIMIT}); "
+             "issue-recent comments (1..100).",
     )
     parser.add_argument(
         "--offset", type=int, default=0,
