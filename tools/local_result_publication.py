@@ -103,10 +103,6 @@ def _inspect(cwd, base, head):
             if mode not in ("100644", "100755"):
                 reasons.add("NOT_A_REGULAR_FILE")
                 continue
-            size += int(_git(cwd, "cat-file", "-s", blob))
-            if size > _MAX_BYTES:
-                reasons.add("TOO_LARGE")
-                continue
             data = _git(cwd, "cat-file", "blob", blob)
             try:
                 if b"\0" in data:
@@ -119,8 +115,13 @@ def _inspect(cwd, base, head):
             added = _git(cwd, "diff-tree", "-p", "--text", "--no-renames", "--no-textconv",
                          "--no-ext-diff", "--no-commit-id", "-r", commit, "--", path)
             hunks = added.decode("utf-8", "replace").partition("\n@@")[2] if status != "A" else None
-            _scan(text if hunks is None else "\n".join(
-                line[1:] for line in hunks.split("\n") if line.startswith("+")), reasons)
+            new = text if hunks is None else "\n".join(
+                line[1:] for line in hunks.split("\n") if line.startswith("+"))
+            # The limit is on what becomes newly public, not on the files touched.
+            size += len(new.encode("utf-8"))
+            if size > _MAX_BYTES:
+                reasons.add("TOO_LARGE")
+            _scan(new, reasons)
     if len(files) > _MAX_FILES:
         reasons.add("TOO_MANY_FILES")
     return {"verdict": "BLOCK" if reasons else "PASS", "reasons": sorted(reasons),
