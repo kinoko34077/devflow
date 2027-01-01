@@ -183,7 +183,7 @@ Register/observe/reserve with the existing `local_autorunner cycle` commands
 above, using the chosen Codex instance and unique run ID; launch only on
 `RESERVED`. Pass the returned instruction to the existing native
 `codex exec --json` call, retaining its exact stdout JSONL and exit code.
-For an ordinary native turn append: `Only if no independent eligible work can proceed now, record the reason in the owning record when possible, then return exactly CYCLE_HOLD as the final response. Do not use that response after completing work.` If using the existing structured source-replacement schema instead, require `edits: []` with the reason in `summary` when no justified change is available; do not request the plain-text marker in that mode.
+For an ordinary native turn append: `Only if no independent eligible work can proceed now, after checking the unfinished items in the owning records, record the reason in the owning record when possible, then return exactly CYCLE_HOLD as the final response. Do not use that response after completing work.` If using the existing structured source-replacement schema instead, require `edits: []` with the reason in `summary` when no justified change is available; do not request the plain-text marker in that mode.
 At the existing native output-retention boundary, the trusted caller invokes:
 
 ```python
