@@ -36,7 +36,7 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 3. The existing launcher calls `python -B -m tools.local_autorunner tick --state-dir <state>`.
 
 The fixed-job example deliberately runs one turn. AutoRunner's timeout can
-kill a running turn and leave its reservation unknown. Its dispatch lock also
+kill a running turn; the next tick records that run as failed and goes on. Its dispatch lock also
 covers the job's lifetime. Do not configure `--continuous` in a timed fixed
 job.
 
@@ -164,24 +164,17 @@ Read the cycle status.
 
 - `active` is `null`: nothing is reserved. Check the login and settings
   (`AUTH_BLOCKED`) or the last failed turn.
-- `active` is not `null` and no adapter is running: the outcome is unknown
-  (`UNKNOWN_RESERVED`). This includes a job killed at its timeout. First check
-  what that run actually did and that its process has ended. The Claude adapter
-  keeps the latest CLI output in
-  `<state>/claude-<instance>.last-result.json`; use it only when its `run_id`
-  equals `active.run_id`. A run that left no output, such as a killed adapter,
-  leaves an earlier run's file in place. The file may hold private source text,
-  so do not copy it into Git or public records. Then report the verified outcome
-  with the reserved values:
+- `active` is not `null`: for the Claude adapter, nothing to do. The next tick
+  records a finished or killed run as failed (`abandoned_run_id=`) and the
+  following turn reassesses and checks what it left. For a reservation made by
+  another launcher, that launcher reports it:
 
 ```sh
 python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-main \
-  --event success --run-id <active.run_id> --generation <active.generation>
+  --event failure --run-id <active.run_id> --generation <active.generation>
 ```
 
-Use `--event failure` for a failed turn. Use `--event idle` only for a verified
-explicit hold; it does not advance the linear count. Never report an outcome
-you have not verified, and do not edit `state.json` to release a reservation.
+Never report success you have not verified, and do not edit `state.json`.
 
 ## Existing Claude Cloud session
 

@@ -350,17 +350,16 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertEqual(self.state()["last"]["outcome"], "FAILURE")
         self.assertEqual(len(self.calls), 2)
 
-    def test_unproven_or_background_result_stays_reserved(self):
+    def test_unproven_result_is_recorded_as_failure_by_the_next_invocation(self):
         for result in ((-9, "", ""), (0, OK[1], "Background tasks still running")):
             with self.subTest(result=result):
                 self.assertEqual(self.run_cycle(result, max_runs=2), "UNKNOWN")
-                active = self.state()["active"]
-                self.assertIsNotNone(active)
-                self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
-                self.assertEqual(self.state()["active"], active)
-                runner.cycle_command(self.root, "claude", "failure",
-                                     run_id=active["run_id"], generation=active["generation"])
-        self.assertEqual(len(self.calls), 2)
+                abandoned = self.state()["active"]["run_id"]
+                with redirect_stderr(StringIO()) as err:
+                    self.assertEqual(self.run_cycle(OK), "SUCCESS")
+                self.assertIn("abandoned_run_id=" + abandoned, err.getvalue())
+                self.assertIsNone(self.state()["active"])
+                self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"], self.calls[-1][2])
 
     def test_leaving_during_run_does_not_interrupt_or_start_another(self):
         def leave():
@@ -491,20 +490,15 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(overlap), "SUCCESS")
         self.assertEqual(self.state()["linear_completed"], 1)
 
-    def test_killed_adapter_is_visible_and_other_launchers_stay_busy(self):
+    def test_killed_adapter_does_not_stop_the_loop_and_other_launchers_stay_busy(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_cycle(KeyboardInterrupt())
-        with redirect_stderr(StringIO()) as err:
-            self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
-        active = self.state()["active"]
-        self.assertIn("unknown_run_id=%s generation=%s" % (active["run_id"], active["generation"]),
-                      err.getvalue())
-        runner.cycle_command(self.root, "claude", "failure",
-                             run_id=active["run_id"], generation=active["generation"])
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
         runner.cycle_command(self.root, "claude", "begin", run_id="claude-manual",
                              generation=self.state()["generation"])
         self.assertEqual(self.run_cycle(), "BUSY")
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)
 
     def test_expired_login_records_failure_and_pauses_without_retry(self):
         message = adapter._LOGIN_EXPIRED
