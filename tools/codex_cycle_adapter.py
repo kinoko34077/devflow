@@ -30,7 +30,8 @@ _RESULT_NOT_SUPPLIED = object()
 
 
 def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
-                   advisory_reassessment=False, result_raw=_RESULT_NOT_SUPPLIED, stderr=b""):
+                   advisory_reassessment=False, advisory_discovery=False,
+                   result_raw=_RESULT_NOT_SUPPLIED, stderr=b""):
     """Classify one completed native CLI turn, or None for unproven terminal.
 
     An explicit no-work response doesn't advance the shared progress count.
@@ -45,8 +46,10 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
     except (UnicodeError, ValueError, RecursionError):
         return None
     if (type(source_replacement) is not bool or type(advisory_reassessment) is not bool
-            or (source_replacement and advisory_reassessment)):
+            or type(advisory_discovery) is not bool
+            or sum((source_replacement, advisory_reassessment, advisory_discovery)) > 1):
         raise ValueError("invalid native terminal format")
+    advisory = advisory_reassessment or advisory_discovery
     # The CLI refused its own arguments: no thread started, so nothing ran. Exit 2
     # with no event is not enough by itself; the refusal has to be on stderr.
     if not stdout and returncode == 2 and stderr.startswith(b"error: unexpected argument "):
@@ -61,7 +64,7 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
             or not started[0]["thread_id"] or len(turns) != 1 or len(terminal) != 1
             or rows[-1] is not terminal[0]):
         return None
-    if (source_replacement or advisory_reassessment) and any(
+    if (source_replacement or advisory) and any(
             str(row.get("type", "")).startswith("item.")
             and (type(row.get("item")) is not dict
                  or row["item"].get("type") not in ("agent_message", "reasoning"))
@@ -78,7 +81,7 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
     if not messages or type(messages[-1].get("text")) is not str:
         return None
     final = messages[-1]["text"].strip()
-    if advisory_reassessment:
+    if advisory:
         # The read-only advisory has an exact native final output file, not
         # an edit candidate. Its transport success is not semantic acceptance.
         if type(result_raw) is not bytes:
@@ -344,7 +347,7 @@ def _read_attempt_file(path: Path, *, sync=False):
 
 def _terminal_receipt(run_id, generation, source_digest, prompt_digest, kind,
                       raw, result_raw, returncode, event, observed_finished_at,
-                      *, advisory_reassessment=False, stderr=b""):
+                      *, advisory_reassessment=False, advisory_discovery=False, stderr=b""):
     return {
         # Bound only when stderr decided the outcome: an eventless failure.
         **({"stderr_sha256": hashlib.sha256(stderr).hexdigest()}
@@ -356,20 +359,23 @@ def _terminal_receipt(run_id, generation, source_digest, prompt_digest, kind,
         "returncode": returncode, "outcome": event or "unknown",
         "observed_finished_at": observed_finished_at,
         **({"advisory_reassessment": True} if advisory_reassessment else {}),
+        **({"advisory_discovery": True} if advisory_discovery else {}),
     }
 
 
 def read_retained_native_terminal(state_dir: Path, *, run_id: str, generation: int,
                                   prepared_sha256: str, expected_receipt_sha256: str | None = None,
-                                  advisory_reassessment: bool = False):
+                                  advisory_reassessment: bool = False,
+                                  advisory_discovery: bool = False):
     """Read exact historical terminal evidence; never relaunch or mutate cycle.
 
     The Owner supplies the original approved source digest and run identity.
     This does not grant authority or accept a source candidate, and does not
     depend on the current cycle's possibly superseded last event.
     """
-    if (not state_dir.is_absolute() or type(advisory_reassessment) is not bool or
-            type(run_id) is not str or not runner._CYCLE_RUN.fullmatch(run_id)
+    if (not state_dir.is_absolute() or type(advisory_reassessment) is not bool
+            or type(advisory_discovery) is not bool or (advisory_reassessment and advisory_discovery)
+            or type(run_id) is not str or not runner._CYCLE_RUN.fullmatch(run_id)
             or type(generation) is not int or generation < 1
             or type(prepared_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", prepared_sha256) is None
             or (expected_receipt_sha256 is not None and
@@ -409,19 +415,23 @@ def read_retained_native_terminal(state_dir: Path, *, run_id: str, generation: i
         expected_reservation = {"run_id": run_id, "generation": generation, "kind": kind,
             "source_prompt_sha256": prepared_sha256, "prompt_sha256": prompt_digest,
             "model": _NATIVE_MODEL,
-            **({"advisory_reassessment": True} if advisory_reassessment else {})}
+            **({"advisory_reassessment": True} if advisory_reassessment else {}),
+            **({"advisory_discovery": True} if advisory_discovery else {})}
         if (kind not in ("LINEAR", "REASSESS") or reserved != expected_reservation
-                or (advisory_reassessment and kind != "REASSESS")):
+                or (advisory_reassessment and kind != "REASSESS")
+                or (advisory_discovery and kind != "LINEAR")):
             return {"status": "UNKNOWN"}
         stderr_path = root / "stderr.txt"
         stderr_raw = _read_attempt_file(stderr_path) if os.path.lexists(stderr_path) else b""
         event = native_outcome(raw, receipt["returncode"], stderr=stderr_raw,
-                               source_replacement=not advisory_reassessment,
-                               advisory_reassessment=advisory_reassessment, result_raw=result_raw)
+                               source_replacement=not (advisory_reassessment or advisory_discovery),
+                               advisory_reassessment=advisory_reassessment,
+                               advisory_discovery=advisory_discovery, result_raw=result_raw)
         expected = _terminal_receipt(run_id, generation, prepared_sha256, prompt_digest,
                                      kind, raw, result_raw, receipt["returncode"], event,
                                      receipt["observed_finished_at"],
-                                     advisory_reassessment=advisory_reassessment, stderr=stderr_raw)
+                                     advisory_reassessment=advisory_reassessment,
+                                     advisory_discovery=advisory_discovery, stderr=stderr_raw)
         if receipt != expected:
             return {"status": "UNKNOWN"}
         return {"status": "RETAINED_NATIVE_TERMINAL_EVIDENCE", "receipt": receipt,
@@ -437,18 +447,24 @@ def run_authorized_source_once(
     prepared_source: str, prepared_sha256: str, codex: str,
     revalidate_authority: Callable[[str, int, str, str], bool],
     advisory_reassessment: bool = False,
+    advisory_discovery: bool = False,
 ):
-    """Run one existing, separately approved native source replacement request.
+    """Run one existing, separately approved native source or advisory request.
 
     An already trusted operator (not a model, producer, locator or queue) must
     choose a stable one-use run ID, preauthorize the exact prepared source SHA256
-    from the existing source-preparation helper, and provide a targeted grant
+    (the existing source-preparation helper for edits, or qualified current
+    public Owner/issue/PR/source context for discovery), and provide a targeted grant
     revalidator for that run/generation/digest/model. That callback is invoked
     once immediately before native launch, after local reservation/evidence
     retention. This function never acquires a grant or claims work.
     Participation must already be auto. Explicit advisory_reassessment uses
     the same existing read-only native caller for a due REASSESS only, with
-    plain advice rather than source edits; it grants no quality acceptance.
+    plain advice rather than source edits. Explicit advisory_discovery uses
+    that same no-tool path for LINEAR only, allowing the AI to identify a genuine
+    target and proposed paths in supplied public evidence before any edit scope
+    is qualified. Advice is neither permission nor accepted work; the existing
+    qualifier must validate the selected target/source/effects independently.
     The default structured source-replacement contract remains unchanged.
     Each run has a private exclusive
     evidence directory under the same state root; do not use a different run ID
@@ -465,8 +481,10 @@ def run_authorized_source_once(
             or type(generation) is not int or generation < 0
             or type(prepared_source) is not str or not prepared_source.strip()
             or not callable(revalidate_authority)
-            or type(advisory_reassessment) is not bool):
+            or type(advisory_reassessment) is not bool or type(advisory_discovery) is not bool
+            or (advisory_reassessment and advisory_discovery)):
         raise ValueError("invalid trusted native source request")
+    advisory = advisory_reassessment or advisory_discovery
     source_digest = hashlib.sha256(prepared_source.encode("utf-8")).hexdigest()
     if source_digest != prepared_sha256:
         return {"status": "SOURCE_DIGEST_MISMATCH"}
@@ -485,9 +503,11 @@ def run_authorized_source_once(
         return {"status": "PAUSED"}
     if advisory_reassessment and observed["next_kind"] != "REASSESS":
         return {"status": "REASSESS_NOT_DUE"}
-    # At the observed generation, due REASSESS cannot become LINEAR without
-    # a new reservation (generation advances). The existing begin CAS owns
-    # that selection; no second state mechanism is needed.
+    if advisory_discovery and observed["next_kind"] != "LINEAR":
+        return {"status": "LINEAR_NOT_DUE"}
+    # An explicit reassessment can change the kind without advancing generation.
+    # The existing begin CAS must also check an advisory's required kind; no
+    # second state mechanism or reservation recovery on a pre-effect race.
     # The local subscription route must not inherit an alternate API/token provider.
     if any(os.environ.get(name) for name in (
             "ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE")):
@@ -495,18 +515,25 @@ def run_authorized_source_once(
     reason = _ordinary_luna_block_reason(_probe_native_status(codex, state_dir))
     if reason is not None:
         return {"status": "USAGE_MODEL_BLOCKED", "reason": reason}
+    expected_kind = ("REASSESS" if advisory_reassessment else
+                     "LINEAR" if advisory_discovery else None)
     reserved = runner.cycle_command(state_dir, instance, "begin",
-                                    run_id=run_id, generation=generation)
+                                    run_id=run_id, generation=generation, expected_kind=expected_kind)
     if reserved["status"] != "RESERVED":
         return reserved
     active_generation = reserved["state"]["active"]["generation"]
-    if advisory_reassessment and reserved["kind"] != "REASSESS":
-        return {"status": "UNKNOWN_RESERVED", "run_id": run_id,
-                "generation": active_generation}
     if advisory_reassessment:
         instructions = ("\nRead-only reassessment only: do not use tools or inspect local files. "
                         "Use the supplied exact evidence to return your decision and reasons as text. "
                         "If no eligible decision or work can be determined, return exactly CYCLE_HOLD. "
+                        "Do not claim authority, quality acceptance, publication or completed edits.\n")
+    elif advisory_discovery:
+        instructions = ("\nRead-only discovery only: do not use tools or inspect local files. "
+                        "Use the supplied current public Owner, issue, PR and source evidence to select "
+                        "one genuine independent needed task, not just a classified ready item. "
+                        "Return the repository, Owner issue, concrete task and reasons, exact source "
+                        "references and proposed edit paths as advice; do not invent missing evidence. "
+                        "If no eligible independent work can be determined, return exactly CYCLE_HOLD. "
                         "Do not claim authority, quality acceptance, publication or completed edits.\n")
     else:
         instructions = ("\nSource proposal only: do not use tools or "
@@ -521,7 +548,7 @@ def run_authorized_source_once(
         evidence.mkdir(mode=0o700)
         _sync_directory(state_dir)
         _write_retained(evidence / "prompt.txt", prompt)
-        if not advisory_reassessment:
+        if not advisory:
             _write_retained(evidence / "schema.json", json.dumps(
                 SOURCE_REPLACEMENT_OUTPUT_SCHEMA, ensure_ascii=False).encode("utf-8"))
         runner.save(evidence / "reservation.json", {
@@ -529,6 +556,7 @@ def run_authorized_source_once(
             "source_prompt_sha256": source_digest, "prompt_sha256": prompt_digest,
             "model": _NATIVE_MODEL,
             **({"advisory_reassessment": True} if advisory_reassessment else {}),
+            **({"advisory_discovery": True} if advisory_discovery else {}),
         })
     except FileExistsError:
         # Prior evidence raced with reservation. Never launch or clear it blindly.
@@ -557,7 +585,7 @@ def run_authorized_source_once(
     args = [codex, "-a", "never", "-c", 'web_search="disabled"',
             "exec", "--model", _NATIVE_MODEL, "--sandbox", "read-only",
             "--skip-git-repo-check", "--ephemeral", "--json"]
-    if not advisory_reassessment:
+    if not advisory:
         args.extend(["--output-schema", str(evidence / "schema.json")])
     args.extend(["-o", str(result_path), "-"])
     try:
@@ -579,12 +607,14 @@ def run_authorized_source_once(
         result_raw = _read_attempt_file(result_path, sync=True) if os.path.lexists(result_path) else None
         stderr_raw = _read_attempt_file(evidence / "stderr.txt")
         event = native_outcome(raw, completed.returncode, stderr=stderr_raw,
-                               source_replacement=not advisory_reassessment,
-                               advisory_reassessment=advisory_reassessment, result_raw=result_raw)
+                               source_replacement=not (advisory_reassessment or advisory_discovery),
+                               advisory_reassessment=advisory_reassessment,
+                               advisory_discovery=advisory_discovery, result_raw=result_raw)
         receipt = _terminal_receipt(run_id, active_generation, source_digest, prompt_digest,
                                     reserved["kind"], raw, result_raw, completed.returncode, event,
                                     datetime.now(timezone.utc).isoformat(),
-                                    advisory_reassessment=advisory_reassessment, stderr=stderr_raw)
+                                    advisory_reassessment=advisory_reassessment,
+                                    advisory_discovery=advisory_discovery, stderr=stderr_raw)
         receipt_bytes = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
         _write_retained(evidence / "terminal-receipt.json", receipt_bytes)
         _sync_directory(evidence)

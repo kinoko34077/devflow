@@ -261,8 +261,17 @@ source with its preauthorized SHA256, a stable one-use run ID, the observed
 generation and a `revalidate_authority` callback; it acquires no grant or claim.
 Participation must already be `auto`. The default call asks for a structured
 source replacement. Pass `advisory_reassessment=True` only when `REASSESS` is
-due, for a plain read-only decision. Do not retry the same request under another
-run ID. After `UNKNOWN_RESERVED`, read the retained evidence (see
+due, for a plain read-only decision. For a due `LINEAR` step where no W target
+has yet been selected, `advisory_discovery=True` uses the same existing read-only,
+no-tool call with preauthorized current public Owner, Issue, PR and source
+observations rather than edit inputs. The AI chooses one concrete needed task,
+its actual references and proposed paths, or returns CYCLE_HOLD. A completed
+advisory is native analysis evidence only: the selected task and paths must go
+through the existing exact source/authority/duplicate qualification before any
+edit request. Do not add a separate selector, broaden tool or network access, or
+interpret a proposal as permission to act. The existing receipt identifies the
+advisory mode; an idle/unknown result never proves productive work. Do not retry
+the same request under another run ID. After `UNKNOWN_RESERVED`, read the retained evidence (see
 `read_retained_native_terminal`) instead of launching again.
 
 No standing production caller of this function is in the repository: selecting
