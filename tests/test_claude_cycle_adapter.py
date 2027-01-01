@@ -256,6 +256,28 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                                          run_id=active["run_id"], generation=active["generation"])
         self.assertEqual(len(self.calls), 4)
 
+    def test_latest_output_is_retained_including_unknown(self):
+        first = (0, json.dumps({"type": "result", "subtype": "success",
+                                "is_error": False, "result": "first answer"}), "")
+        self.assertEqual(self.run_cycle(first, (-9, "partial", ""), max_runs=2), "UNKNOWN")
+        kept = list(self.root.glob("*.last-result.json"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(json.loads(kept[0].read_text(encoding="utf-8"))["stdout"], "partial")
+
+    def test_retention_failure_does_not_change_the_outcome(self):
+        # Only the output write fails; the shared cycle state still saves.
+        real = runner.save
+
+        def save(path, value, **kwargs):
+            if path.name.endswith(".last-result.json"):
+                raise PermissionError
+            return real(path, value, **kwargs)
+
+        with patch.object(adapter.runner, "save", save), redirect_stderr(StringIO()) as log:
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
+        self.assertIsNone(self.state()["active"])
+        self.assertIn("result_not_retained=", log.getvalue())
+
     def test_successive_runs_reach_reassessment(self):
         self.assertEqual(self.run_cycle(*[OK] * 9, max_runs=9), "SUCCESS")
         self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"] + adapter._IDLE_INSTRUCTION,
