@@ -183,6 +183,50 @@ class DualIndexShadowTests(unittest.TestCase):
                          "INVALID_WRAPPER")
         self.assertFalse(out["can_authorize_execution"])
 
+    def test_unreadable_original_does_not_starve_later_index_batches(self):
+        root, new = source_and_pointer(SUCCESSOR_ISSUE)
+        gone = {
+            "type": "kaep.discovery-pointer.v1",
+            "owning_issue": "https://github.com/kinoko34077/unreadable/issues/1",
+            "message_id": root["message_id"], "comment_id": SOURCE_CID,
+        }
+        notices = []
+        for n, key in enumerate(("kaep.dual.gone.first00001",
+                                 "kaep.dual.gone.second0001")):
+            notice, _ = make_request(
+                pages([]), repository=DISCOVERY_REPOSITORY,
+                issue=SUCCESSOR_ISSUE, recipient="claude-code", intent="REPORT",
+                request_key=key,
+                request_text=json.dumps(dict(gone, comment_id=SOURCE_CID + n)),
+                expect_existing_actor=ACTOR,
+            )
+            notices.append(comment(301 + n, notice))
+        filler = [comment(i, "ordinary notice") for i in range(303, 321)]
+        fetched = []
+
+        def read_source(repo, issue):
+            fetched.append(repo)
+            if repo.endswith("unreadable"):
+                raise InvalidMessage("GITHUB_READ_FAILED")
+            return pages([comment(SOURCE_CID, root)])
+
+        out = discover_dual_index_shadow(
+            pages([]), pages(notices + filler + [comment(321, new)]),
+            successor_issue=SUCCESSOR_ISSUE,
+            expected_notice_actor=ACTOR, expected_source_actor=ACTOR,
+            fetch_source=read_source,
+        )
+        self.assertEqual(out["status"], "PARTIAL_UNKNOWN")
+        self.assertEqual(len(out["source_verified_roots"]), 1)
+        diagnostics = out["index_diagnostics"]["successor"]
+        self.assertEqual([x["index_comment_id"] for x in diagnostics["blocked"]],
+                         [301, 302])
+        # The safe cursor still never passes the first unreadable original.
+        self.assertEqual(diagnostics["next_after_id"], 0)
+        self.assertTrue(diagnostics["index_scan_exhausted"])
+        # An unreadable original is requested once per scan.
+        self.assertEqual(fetched.count("kinoko34077/unreadable"), 1)
+
     def test_truncated_index_does_not_claim_complete(self):
         root, old = source_and_pointer(DISCOVERY_ISSUE)
         filler = [comment(i, "ordinary notice") for i in range(10, 30)]
