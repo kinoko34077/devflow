@@ -87,7 +87,10 @@ def _github_access(repository, instance, run_id):
     """
     instruction = (
         " GitHub access for " + repository + " is allowed: call `gh api repos/" + repository
-        + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches, written exactly as `git push -u origin claude/<name>`. Run each command on its own: chained or piped commands are refused. Sign every write: "
+        + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches, written exactly as `git push -u origin claude/<name>`. Run each command on its own: chained or piped commands are refused. "
+        # A fresh session does not know what an earlier turn left open.
+        "Before new work, check the open PRs signed by instance " + instance + ": fix failed checks "
+        "or review findings on them first, and leave merging to others. Sign every write: "
         "end each comment, review, Issue or PR body and commit message with the line "
         "`Signed: Claude Code headless " + instance + " " + run_id + "`."
     )
