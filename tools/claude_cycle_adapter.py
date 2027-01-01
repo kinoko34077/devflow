@@ -131,7 +131,10 @@ def _github_access(repository, instance, run_id, cwd=None):
         "Start each new change with `git fetch origin main`, then "
         "`git switch -c claude/<new-name> origin/main`. "
         # Codex reviews a new PR by itself, but not a later push.
-        "After pushing to an open PR, comment `@codex review` on it. Sign every write: "
+        "After pushing to an open PR, comment `@codex review` on it. "
+        # `git merge` is not allowed, so a conflict is redone rather than merged.
+        "If a PR of yours conflicts with main, redo the change on a new branch from "
+        "origin/main, open a new PR and close the old one. Sign every write: "
         "end each comment, review, Issue or PR body and commit message with the line "
         "`Signed: Claude Code headless " + instance + " " + run_id + "`."
     )
