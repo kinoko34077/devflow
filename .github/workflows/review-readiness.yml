@@ -42,10 +42,14 @@ jobs:
           GH_API_URL: ${{ github.api_url }}
           GH_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          # Only this event's run can turn the PR head's check green, so it
+          # waits for Codex instead of needing a manual re-run.
+          WAIT_CODEX_SECONDS: ${{ github.event_name == 'pull_request' && '480' || '0' }}
         run: |
           python tools/review_readiness.py \
             --repository "$GH_REPOSITORY" \
-            --pr-number "$PR_NUMBER"
+            --pr-number "$PR_NUMBER" \
+            --wait-codex-seconds "$WAIT_CODEX_SECONDS"
 
 
   scope-source-observation:

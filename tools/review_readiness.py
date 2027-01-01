@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any, Callable
 import urllib.parse
 import urllib.request
@@ -283,6 +284,36 @@ def _latest_codex_summary(comments: list[dict[str, Any]]) -> dict[str, Any] | No
         return None
     return max(items, key=lambda c: (str(c.get("updated_at") or ""),
                                       int(c.get("id") or 0)))
+
+
+def _codex_completed(comments: list[dict[str, Any]], head_sha: Any) -> bool:
+    """Whether the bot's latest summary reports a finished review of this head."""
+    summary = _latest_codex_summary(comments)
+    matches = _CODEX_STATE.findall(summary["body"]) if summary else []
+    if len(matches) != 1:
+        return False
+    try:
+        review = json.loads(matches[0])["code_review"]
+        return review["commit_sha"] == head_sha and review["status"] == "completed"
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
+def _await_codex(packet: tuple, fetch: Callable[[], tuple], seconds: int) -> tuple:
+    """Re-read while this head's Codex review is still outstanding.
+
+    A clean result arrives only as a bot comment edit, and the run that comment
+    starts cannot update the PR head's check.
+    """
+    head = (packet[0].get("head") or {}).get("sha")
+    deadline = time.monotonic() + seconds
+    while (time.monotonic() < deadline
+           and (packet[0].get("head") or {}).get("sha") == head
+           and not evaluate(*packet[:3], verified_codex_ids=packet[3]).ready
+           and not _codex_completed(packet[2], head)):
+        time.sleep(20)
+        packet = fetch()
+    return packet
 
 
 def _github_source_readers() -> tuple[Callable[[str], Any], Callable[[str, dict[str, Any]], Any]]:
@@ -672,6 +703,8 @@ def main() -> int:
                         help="Observe the existing trusted public Owner issue_comment event, read-only.")
     parser.add_argument("--open", action="store_true",
                         help="With --repository: one advisory readiness line per open PR.")
+    parser.add_argument("--wait-codex-seconds", type=int, default=0,
+                        help="Live mode: wait up to this long for this head's Codex review.")
     args = parser.parse_args()
 
     try:
@@ -747,7 +780,13 @@ def main() -> int:
             if (args.repository is None or args.pr_number is None
                     or args.pr_json or args.reviews_json or args.comments_json):
                 parser.error("live mode requires --repository and --pr-number only")
-            pr, reviews, comments, verified_bot_ids = _github_review_packet(args.repository, args.pr_number, advisory_only=True)
+            def fetch():
+                return _github_review_packet(args.repository, args.pr_number, advisory_only=True)
+
+            packet = fetch()
+            if args.wait_codex_seconds > 0:
+                packet = _await_codex(packet, fetch, args.wait_codex_seconds)
+            pr, reviews, comments, verified_bot_ids = packet
             summary = _latest_codex_summary(comments)
             evidence_state = (
                 "not-required" if _no_formal_review(str(pr.get("body") or "")) else
