@@ -59,6 +59,12 @@ _IDLE_INSTRUCTION = (
     "as the final response. Do not use that response after completing work."
 )
 
+# A failed turn can leave half-done work that a fresh session knows nothing of.
+_AFTER_FAILURE = (
+    " The previous turn failed. Before new work, look in this checkout for its"
+    " unfinished changes and continue from them, or record why not; do not discard them."
+)
+
 # Opt-in, owner-approved read access for a headless turn: this one command only.
 _DEVFLOW_READ_TOOL = "--allowedTools=Bash(python -B -m tools.devflow_read_cli:*)"
 _DEVFLOW_READ_HINT = (
@@ -384,6 +390,8 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         generation = reserved["state"]["active"]["generation"]
         instruction = reserved["instruction"]
         instruction += _IDLE_INSTRUCTION
+        if (observed["state"]["last"] or {}).get("outcome") == "FAILURE":
+            instruction += _AFTER_FAILURE
         # The publisher refuses an unsigned commit (tools.local_result_publication).
         instruction += (" End every commit message with the line `Signed: Claude Code headless "
                         + instance + " " + run_id + "`.")
