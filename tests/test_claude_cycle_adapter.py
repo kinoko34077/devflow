@@ -10,6 +10,7 @@ import signal
 import sys
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 from tools import claude_cycle_adapter as adapter
@@ -549,6 +550,30 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         children[0].wait()
         with redirect_stderr(StringIO()):
             self.assertEqual(self.run_cycle(OK), "SUCCESS")
+
+    def interrupted_on_windows(self, contained):
+        with mock.patch.object(adapter, "_WINDOWS", True), \
+                mock.patch.object(adapter, "_contain", return_value=contained), redirect_stderr(StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cycle(KeyboardInterrupt())
+        return self.state()["active"]
+
+    def test_windows_resumes_after_an_interrupted_run_that_was_contained(self):
+        self.assertIsNotNone(self.interrupted_on_windows(True))
+        with mock.patch.object(adapter, "_WINDOWS", True), \
+                mock.patch.object(adapter, "_contain", return_value=True), redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
+
+    def test_windows_holds_an_interrupted_run_that_was_not_contained(self):
+        # An earlier contained run left a marker that is not this run's.
+        with mock.patch.object(adapter, "_WINDOWS", True), \
+                mock.patch.object(adapter, "_contain", return_value=True):
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
+        active = self.interrupted_on_windows(False)
+        with mock.patch.object(adapter, "_WINDOWS", True), \
+                mock.patch.object(adapter, "_contain", return_value=True), redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
+        self.assertEqual(self.state()["active"], active)
 
     def test_killed_adapter_does_not_stop_the_loop_and_other_launchers_stay_busy(self):
         with self.assertRaises(KeyboardInterrupt):

@@ -184,8 +184,11 @@ Read the cycle status.
   records a finished or killed run as failed (`abandoned_run_id=`) and the
   following turn reassesses and checks what it left. While a child of that run
   is still alive it keeps the adapter lock, so the tick stays `BUSY`. On Windows
-  the adapter stays `UNKNOWN_RESERVED`; check the process ended, then report it
-  with the command below. For a reservation made by
+  the adapter runs in a job that ends every process of the turn when the adapter
+  ends, including ones the turn left in the background, so the next tick records
+  such a run the same way. It stays `UNKNOWN_RESERVED` only for a run made
+  without that job (an older version, or Windows refused it); check the process
+  ended, then report it with the command below. For a reservation made by
   another launcher, that launcher reports it:
 
 ```sh

@@ -359,6 +359,63 @@ def _launch(argv, cwd, env=None):
     return done.returncode, done.stdout, done.stderr
 
 
+_WINDOWS = os.name == "nt"
+_job = None  # never closed: Windows closes it when this process ends
+
+
+def _contain():
+    """Windows: put this process in a job that ends its descendants with it.
+
+    False means they may outlive it, as on a Windows that refuses the job.
+    """
+    global _job
+    if _job is not None:
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("Basic", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                   wintypes.DWORD)
+        kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        job = kernel.CreateJobObjectW(None, None)
+        limits = Extended()
+        limits.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # 9 is JobObjectExtendedLimitInformation.
+        if not (job and kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+                and kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess())):
+            return False
+    except (ImportError, OSError, AttributeError):
+        return False
+    _job = job
+    return True
+
+
+def _contained_run(state_dir, instance):
+    """The last run ID whose processes end with its adapter, or None."""
+    try:
+        marker = json.loads((state_dir / ("claude-" + instance + ".contained.json")).read_text(encoding="utf-8"))
+        return marker.get("run_id")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 _PROVIDER_ENV = (
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
@@ -431,7 +488,8 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     second one is BUSY. A reservation this adapter made that is still active
     while the lock is free belongs to a run that is over: it is recorded as a
     failure and the next turn starts. On Windows the lock does not cover the
-    child, so it stays UNKNOWN_RESERVED there.
+    child; there this holds only for a run made inside a job that ends its
+    processes with the adapter, and any other stays UNKNOWN_RESERVED.
     """
     if (model is None) != (effort is None) or model is not None and (
             not _MODEL_ID.fullmatch(model) or effort not in _EFFORTS):
@@ -446,12 +504,13 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
         return "BUSY"
     status = None
     try:
+        contained = _WINDOWS and _contain()
         if os.name != "nt":
             # A child that outlives the turn keeps the lock, so the next one
             # stays BUSY. A release after a known result unlocks every holder.
             os.set_inheritable(lock.fileno(), True)
         status = _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
-                             model, effort, allow_devflow_read, github_repo)
+                             model, effort, allow_devflow_read, github_repo, contained)
         return status
     finally:
         # Unknown or interrupted: only close, so a surviving child keeps it.
@@ -462,7 +521,7 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
 
 
 def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort,
-                allow_devflow_read, github_repo):
+                allow_devflow_read, github_repo, contained):
     status = "NOT_STARTED"
     widened = False  # one extra reassessment (hold or failure), until a linear turn succeeds
     for _ in (itertools.count() if max_runs is None else range(max_runs)):
@@ -473,12 +532,13 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if active is not None:
             if not active["run_id"].startswith(_RUN_PREFIX):
                 return "BUSY"
-            if os.name == "nt":
+            if _WINDOWS and _contained_run(state_dir, instance) != active["run_id"]:
                 # A child does not keep the lock here, so it may still run.
                 print("unknown_run_id=%s generation=%s" % (active["run_id"], active["generation"]),
                       file=sys.stderr)
                 return "UNKNOWN_RESERVED"
-            # We hold this instance's adapter lock, so that run is over. Record
+            # We hold this instance's adapter lock (and on Windows that run's
+            # job closed with its adapter), so that run is over. Record
             # it as failed; the next turn reassesses and checks what it left.
             recorded = _command(state_dir, instance, "failure", run_id=active["run_id"],
                                 generation=active["generation"])
@@ -493,6 +553,12 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if model is not None and _pin_conflict(cwd, model, effort):
             return "MODEL_BLOCKED"
         run_id = _RUN_PREFIX + uuid.uuid4().hex
+        if contained:
+            # Before the reservation, so no reserved run lacks it.
+            try:
+                runner.save(state_dir / ("claude-" + instance + ".contained.json"), {"run_id": run_id})
+            except OSError:
+                print("containment_not_recorded=%s" % run_id, file=sys.stderr)
         reserved = _command(state_dir, instance, "begin", run_id=run_id,
                             generation=observed["state"]["generation"])
         if reserved["status"] != "RESERVED":
