@@ -46,9 +46,11 @@ class CheckedCodexVerdictTests(unittest.TestCase):
         def run(conclusion, started, app="github-actions"):
             return {"id": 1, "app": {"slug": app}, "started_at": started, "conclusion": conclusion}
 
-        def check(comment, *runs):
+        body = pr(1, "yes")["body"]
+
+        def check(comment, *runs, reviews=()):
             return _checked_codex_result(
-                "o/r", {"head": {"sha": HEAD}}, [comment],
+                "o/r", {"head": {"sha": HEAD}, "body": body}, list(reviews), [comment],
                 lambda url: {"total_count": len(runs), "check_runs": list(runs)})
 
         self.assertTrue(check(codex_summary(), run("failure", "1"), run("success", "2")).ready)
@@ -56,3 +58,6 @@ class CheckedCodexVerdictTests(unittest.TestCase):
         self.assertIsNone(check(codex_summary(), run("success", "1", app="other")))
         self.assertIsNone(check(codex_summary(unresolved=True), run("success", "1")))
         self.assertIsNone(check(codex_summary(head="f" * 40), run("success", "1")))
+        # A blocker submitted after the successful check still wins.
+        self.assertIsNone(check(codex_summary(), run("success", "1"),
+                                reviews=[{"state": "CHANGES_REQUESTED", "body": ""}]))

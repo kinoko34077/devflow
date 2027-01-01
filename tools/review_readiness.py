@@ -616,7 +616,7 @@ def evaluate(
     return ReadinessResult(False, "Different reviewer is required but no differing current-head signature qualifies")
 
 
-def _checked_codex_result(repository: str, pr: dict, comments: list, get_json) -> ReadinessResult | None:
+def _checked_codex_result(repository: str, pr: dict, reviews: list, comments: list, get_json) -> ReadinessResult | None:
     """Where editor history cannot be read (no GraphQL), use CI's own verdict.
 
     Only for a current-head clean Codex summary whose latest review-readiness
@@ -624,7 +624,12 @@ def _checked_codex_result(repository: str, pr: dict, comments: list, get_json) -
     """
     head_sha = str((pr.get("head") or {}).get("sha") or "")
     summary = _latest_codex_summary(comments)
-    if summary is None or not _verified_codex_summary(summary, head_sha):
+    if summary is None:
+        return None
+    # Editor history is the only missing input: every other gate and current
+    # blocker is still decided by evaluate().
+    result = evaluate(pr, reviews, comments, verified_codex_ids={summary.get("id")})
+    if not result.ready or result.matched_review_id != summary.get("id"):
         return None
     try:
         page = get_json(f"https://api.github.com/repos/{repository}/commits/{head_sha}"
@@ -638,7 +643,7 @@ def _checked_codex_result(repository: str, pr: dict, comments: list, get_json) -
     if newest.get("conclusion") != "success":
         return None
     return ReadinessResult(True, "Current-head clean Codex review, confirmed by the review-readiness check",
-                           summary.get("id"))
+                           result.matched_review_id)
 
 
 def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
@@ -656,7 +661,7 @@ def open_review_queue(repository: str, *, readers=None) -> list[dict[str, Any]]:
             repository, row["number"], readers=readers, advisory_only=True)
         result = evaluate(pr, reviews, comments, verified_codex_ids=verified)
         if not result.ready:
-            result = _checked_codex_result(repository, pr, comments, readers[0]) or result
+            result = _checked_codex_result(repository, pr, reviews, comments, readers[0]) or result
         body = str(pr.get("body") or "")
         queue.append({
             "pr": row["number"], "head": (pr.get("head") or {}).get("sha"),
