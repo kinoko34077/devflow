@@ -45,7 +45,7 @@ _RUN_PREFIX = "claude-adapter-"
 _IDLE_RESULT = "CYCLE_HOLD"
 # No newline: a Windows .cmd launcher would cut the remaining arguments there.
 _IDLE_INSTRUCTION = (
-    " If no eligible work can be selected or discovery is incomplete, record the "
+    " Only if no independent eligible work can proceed now, record the "
     "reason in the owning record when possible, then return exactly CYCLE_HOLD "
     "as the final response. Do not use that response after completing work."
 )

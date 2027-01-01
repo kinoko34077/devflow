@@ -344,29 +344,26 @@ _CYCLE_KEY = "_autonomy_cycles_v1"
 _CYCLE_RECEIPTS_KEY = "_autonomy_comment_receipts_v1"
 _CYCLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 _CYCLE_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
-_CYCLE_DISCOVERY = (
-    "If no work is selected or the current work is complete, use live AGENTS.md, "
-    "#1045, #1416 and the owning records to select the next genuine eligible task. "
-    "Their histories are long and listed oldest first: read the body and the newest "
-    "comments, then follow links; for long Issues use "
-    "python -B -m tools.devflow_read_cli issue-recent --repository kinoko34077/devflow "
-    "--issue-number N --limit 20 (replace N and repository as needed). "
-    "Check active sessions and existing PRs to avoid overlap. "
-    "Also check requests addressed to you and reviews waiting for you. "
-    "While one item waits on CI, review or a reply, continue another independent eligible "
-    "item; consult or delegate through existing routes when useful, and save results in the "
-    "owning record so that the next worker can continue from them. Distinguish incomplete "
-    "discovery from no eligible work; record the reason if blocked. "
-    "If the existing Work View is INCOMPLETE, inspect its "
-    "unresolved_issue_discovery.role_review_issue_numbers and titles as locators, "
-    "then verify each relevant original Issue; locators confer no TASK or execution authority."
+# Shared natural-language instructions. The worker chooses and interprets work;
+# the cycle only selects which instruction is due.
+_CYCLE_DICTIONARY = (
+    "LINEAR: 「続けて」「再開」「継続」「イーロン式で」. "
+    "Continue the objective, choose the next genuine eligible work yourself, "
+    "save results with the owner and move on without waiting for another request. "
+    "Consult or delegate directly through existing authorized routes when useful. "
+    "REASSESS: 「大局判断」「ほんとにそれ書いてんの」「ほんとにそれ必要なの」. "
+    "Recheck the objective, evidence, remaining work and whether the current route "
+    "is necessary. Choose continue, reroute, separate, hold or end. "
+    "Apply the relevant development principles in AGENTS.md and the current "
+    "Drive 03 source linked from #734. Revalidate necessity, remove unnecessary "
+    "work, simplify and reuse existing mechanisms before optimizing or automating. "
+    "Check relevant owner records and active work within your authority. "
+    "No new request or incomplete discovery alone does not rule out independent work. "
+    "Preserve safety, permission, cost, one-use and required CI/review boundaries."
 )
 _CYCLE_INSTRUCTIONS = {
-    "LINEAR": "Continue the selected genuine work within existing authority; "
-              "save results to the owning Issue/PR. " + _CYCLE_DISCOVERY,
-    "REASSESS": "Reassess the objective, current evidence and remaining work under "
-                "AGENTS.md and #1045. Choose continue, reroute, separate, hold or end; "
-                "save the decision to the owning record. " + _CYCLE_DISCOVERY,
+    "LINEAR": "続けて。 " + _CYCLE_DICTIONARY,
+    "REASSESS": "大局判断。 " + _CYCLE_DICTIONARY,
 }
 
 

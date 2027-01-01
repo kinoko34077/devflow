@@ -132,19 +132,13 @@ continues through its own scheduled check-ins.
    scheduled check-in is for resuming, not a delay between items. Waiting on CI,
    review or a reply is not a reason to stop while independent work remains.
 
-Before reporting `idle`, check all of these; no new comment and no waiting
-review is not enough on its own:
-
-- open PRs waiting for a different reviewer
-  (`python -B -m tools.review_readiness --repository <repo> --open`), reading the
-  owning Issue for a reviewer who has already started;
-- requests addressed to this recipient (the KAEP Inbox check-in in
-  [Agent KAEP retrieval](AGENT_KAEP_RETRIEVAL.md)). `PENDING_REPLY` only means no
-  correlated KAEP reply was observed, so read the later comments for an existing
-  result before answering;
-- unmet items and unconnected running paths in the owning records. After repeated
-  idle results, request `--event reassess`: `idle` never advances the count that
-  would otherwise bring the reassessment.
+The shared instruction carries the user's LINEAR/REASSESS phrases and the
+development-principle entry points. The worker interprets them and chooses
+genuine work from relevant owner records within its authority. Do not treat
+the absence of a new request or an incomplete view as proof that no independent
+work remains. Report `idle` only when no eligible work can proceed, and preserve
+the reason in the existing owning record. An unfinished reassessment remains
+due after `idle`; do not add a separate selection or interpretation service.
 
 The state lives in the container. After the container is reclaimed, the old
 reservation can no longer be seen. Before registering again, check the owning
@@ -164,7 +158,7 @@ Register/observe/reserve with the existing `local_autorunner cycle` commands
 above, using the chosen Codex instance and unique run ID; launch only on
 `RESERVED`. Pass the returned instruction to the existing native
 `codex exec --json` call, retaining its exact stdout JSONL and exit code.
-For an ordinary native turn append: `If no eligible work can be selected or discovery is incomplete, record the reason in the owning record when possible, then return exactly CYCLE_HOLD as the final response. Do not use that response after completing work.` If using the existing structured source-replacement schema instead, require `edits: []` with the reason in `summary` when no justified change is available; do not request the plain-text marker in that mode.
+For an ordinary native turn append: `Only if no independent eligible work can proceed now, record the reason in the owning record when possible, then return exactly CYCLE_HOLD as the final response. Do not use that response after completing work.` If using the existing structured source-replacement schema instead, require `edits: []` with the reason in `summary` when no justified change is available; do not request the plain-text marker in that mode.
 At the existing native output-retention boundary, the trusted caller invokes:
 
 ```python
