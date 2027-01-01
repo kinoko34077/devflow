@@ -47,6 +47,10 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
     if (type(source_replacement) is not bool or type(advisory_reassessment) is not bool
             or (source_replacement and advisory_reassessment)):
         raise ValueError("invalid native terminal format")
+    # Exit 2 without a single event is the CLI refusing its own arguments: no
+    # thread started, so nothing ran.
+    if not rows and returncode == 2:
+        return "failure"
     if not rows or any(type(row) is not dict for row in rows):
         return None
     started = [row for row in rows if row.get("type") == "thread.started"]

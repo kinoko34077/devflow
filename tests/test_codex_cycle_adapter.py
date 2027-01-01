@@ -214,6 +214,15 @@ raise SystemExit(1 if mode == "failed" else 0)
 
 
 @unittest.skipUnless(os.name == "posix", "executable native CLI fixture uses POSIX shebang")
+class RefusedArgumentsTests(unittest.TestCase):
+    def test_refused_arguments_are_a_known_failure(self):
+        self.assertEqual(native_outcome(b"", 2), "failure")
+        # Any other silent exit, or any event, stays unproven.
+        self.assertIsNone(native_outcome(b"", 1))
+        self.assertIsNone(native_outcome(b"", -9))
+        self.assertIsNone(native_outcome(b'{"type":"thread.started"}\n', 2))
+
+
 class AuthorizedNativeCallerTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
