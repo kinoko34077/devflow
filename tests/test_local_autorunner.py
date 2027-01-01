@@ -11,6 +11,22 @@ T = dt.datetime(2026, 11, 24, 10, 37, tzinfo=dt.timezone(dt.timedelta(hours=9)))
 def job(ident, enabled=True):
     return {"id":ident,"enabled":enabled,"schedule":{"type":"daily","at":"04:00"}}
 class RunnerTests(unittest.TestCase):
+    def test_cycle_state_lock_wait_is_opt_in(self):
+        import threading
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            lock = runner.acquire(root / "state.lock")
+            self.assertIsNotNone(lock)
+            self.assertEqual(runner.cycle_command(root, "claude", "status")["status"], "BUSY")
+            release = threading.Timer(0.05, runner.release, args=(lock,))
+            release.start()
+            try:
+                self.assertEqual(runner.cycle_command(root, "claude", "status",
+                                                      lock_timeout=2)["status"], "UNREGISTERED")
+            finally:
+                release.join()
+
+
     def test_cycle_instructions_include_discovery_without_selected_work(self):
         with TemporaryDirectory() as d:
             root = Path(d)

@@ -195,22 +195,27 @@ def eligible(j, old, t):
     except (KeyError, ValueError):
         return False
 
-def acquire(path):
+def acquire(path, *, timeout=0):
     f = path.open("a+b")
     f.seek(0,2)
     if f.tell()==0:
         f.write(b"\0")
         f.flush()
     f.seek(0)
-    try:
-        if os.name == "nt":
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        f.close()
-        return None
-    return f
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.name == "nt":
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if time.monotonic() >= deadline:
+                f.close()
+                return None
+            time.sleep(0.01)
+            f.seek(0)
 
 def release(lock):
     lock.seek(0)
@@ -223,11 +228,7 @@ def release(lock):
 
 def save_job_state(state_dir, ident, entry):
     """Merge a job update with cycle state under a short-lived state lock."""
-    deadline = time.monotonic() + 5
-    lock = acquire(state_dir / "state.lock")
-    while lock is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-        lock = acquire(state_dir / "state.lock")
+    lock = acquire(state_dir / "state.lock", timeout=5)
     if lock is None:
         raise OSError("runner state busy")
     try:
@@ -478,7 +479,7 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
 
 
 def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None,
-                  pause_on_failure=False):
+                  pause_on_failure=False, lock_timeout=0):
     """Persist a verified lifecycle event and optional GitHub comment receipt.
 
     The trusted adapter must verify the source and terminal independently, e.g.
@@ -495,7 +496,7 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
         raise ValueError("invalid cycle receipt")
     if type(instance) is not str or not _CYCLE_ID.fullmatch(instance):
         raise ValueError("invalid cycle instance")
-    lock = acquire(state_dir / "state.lock")
+    lock = acquire(state_dir / "state.lock", timeout=lock_timeout)
     if lock is None:
         return {"status": "BUSY"}
     try:
