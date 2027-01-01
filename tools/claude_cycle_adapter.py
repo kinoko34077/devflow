@@ -92,13 +92,13 @@ def _merge_command(repository):
     return "python -B " + script + " --repository " + repository + " --pull"
 
 
-def _merge_command(repository, cwd):
+def _merge_command(repository, instance, cwd):
     """The one guarded merge command, or None where it cannot be offered safely."""
     script = Path(__file__).with_name("loop_merge.py").resolve()
     # Inside the turn's checkout the turn could change what judges it.
     if cwd is None or script.is_relative_to(Path(cwd).resolve()):
         return None
-    if any(c.isspace() or c in "*()" for c in script.as_posix()):
+    if any(c.isspace() or c in "*()" for c in script.as_posix() + instance):
         return None
     return "python -B " + script.as_posix() + " --repository " + repository + " --pull"
 

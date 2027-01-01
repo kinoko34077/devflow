@@ -33,7 +33,7 @@ def _gh(argv):
     return json.loads(done.stdout)
 
 
-def blockers(repository, number, *, run=_gh, readers=None):
+def blockers(repository, instance, number, *, run=_gh, readers=None):
     """Return (head sha, reasons). No reasons means the loop may merge it."""
     (pr, reviews, comments, verified), _, _ = review_readiness._github_review_packet_with_reader(
         repository, number, readers=readers)
@@ -48,8 +48,10 @@ def blockers(repository, number, *, run=_gh, readers=None):
         reasons.append("NOT_A_CLAUDE_BRANCH_TO_MAIN")
     root = "repos/" + repository
     message = run([root + "/commits/" + sha])["commit"]["message"]
-    if SIGNATURE not in str(pr.get("body") or "") or SIGNATURE not in message:
-        reasons.append("NOT_SIGNED_BY_THE_LOOP")
+    # Another loop instance's result is not this one's to merge.
+    signature = SIGNATURE + instance + " "
+    if signature not in str(pr.get("body") or "") or signature not in message:
+        reasons.append("NOT_SIGNED_BY_THIS_INSTANCE")
     result = review_readiness.evaluate(pr, reviews, comments, verified_codex_ids=verified)
     # Only the other system's clean review of this head counts, whatever the body claims.
     if not result.ready or result.matched_review_id not in verified:
@@ -70,8 +72,8 @@ def blockers(repository, number, *, run=_gh, readers=None):
     return sha, reasons
 
 
-def merge(repository, number, *, run=_gh, readers=None):
-    sha, reasons = blockers(repository, number, run=run, readers=readers)
+def merge(repository, instance, number, *, run=_gh, readers=None):
+    sha, reasons = blockers(repository, instance, number, run=run, readers=readers)
     if reasons:
         return {"verdict": "BLOCK", "reasons": reasons, "head": sha}
     # A neutral message: a closing keyword must not close an Issue on merge.
@@ -85,15 +87,16 @@ def merge(repository, number, *, run=_gh, readers=None):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     # The allow rule ends in a wildcard: an appended second --repository would win.
-    if len(argv) != 4 or argv[0] != "--repository" or argv[2] != "--pull":
+    if argv[0:1] + argv[2:3] + argv[4:5] != ["--repository", "--instance", "--pull"] or len(argv) != 6:
         print(json.dumps({"verdict": "ERROR", "reason": "USAGE"}))
         return 2
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repository", required=True)
+    p.add_argument("--instance", required=True)
     p.add_argument("--pull", required=True, type=int)
     args = p.parse_args(argv)
     try:
-        result = merge(args.repository, args.pull)
+        result = merge(args.repository, args.instance, args.pull)
     except (RuntimeError, ValueError, KeyError, TypeError, OSError,
             subprocess.SubprocessError) as error:
         print(json.dumps({"verdict": "ERROR", "reason": str(error)}))
