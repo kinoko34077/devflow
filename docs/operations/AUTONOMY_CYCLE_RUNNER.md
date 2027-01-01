@@ -43,14 +43,15 @@ job.
 Every mode asks the turn to answer exactly `CYCLE_HOLD` when no eligible work
 can be selected. The adapter then records the reservation as idle and returns
 `IDLE`: it does not advance the linear count or consume a pending reassessment,
-and it starts no further turn in that invocation. The next authorized periodic
-check may discover new work. The marker is not a task acceptance receipt.
+and it starts no further turn in that invocation, except that `--continuous`
+follows the first held linear turn with one reassessment turn and stops only if
+that holds too. The next authorized periodic check may discover new work. The marker is not a task acceptance receipt.
 The Claude adapter reads the final line, so a reason written above the marker
 still counts as a hold.
 
 For an already authorized launcher that does not impose a terminating timeout
 or hold the shared runner lock, `--continuous` starts the next turn immediately
-after success and stops on failure, unknown outcome, `IDLE`, or manual/stopped
+after success and stops on failure, unknown outcome, a held reassessment, or manual/stopped
 mode after the current turn. No such launcher is installed by this procedure.
 `--max-runs N` remains available for bounded runs. Check any interrupted
 reservation before reporting its outcome.

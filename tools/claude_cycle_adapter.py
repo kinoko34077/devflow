@@ -427,7 +427,14 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         # An explicit hold ends this reservation without advancing the cycle.
         if idle:
             # A hold after a refused call is a stall, not "nothing to do".
-            return "IDLE_DENIED" if denied else "IDLE"
+            if denied:
+                return "IDLE_DENIED"
+            # A continuous loop asks for the wider view once before it stops.
+            if (max_runs is None and reserved["kind"] == "LINEAR"
+                    and _command(state_dir, instance, "reassess")["status"] == "REASSESS_REQUESTED"):
+                status = "IDLE"
+                continue
+            return "IDLE"
         status = outcome.upper()
         if outcome == "failure":
             break

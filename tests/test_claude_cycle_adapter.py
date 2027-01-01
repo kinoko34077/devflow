@@ -207,8 +207,9 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
     def test_continuous_stops_after_explicit_hold(self):
         hold = (0, json.dumps({"type": "result", "subtype": "success",
                                "is_error": False, "result": "CYCLE_HOLD"}), "")
-        self.assertEqual(self.run_cycle(OK, hold, max_runs=None), "IDLE")
-        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.run_cycle(OK, hold, hold, max_runs=None), "IDLE")
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"], self.calls[2][2])
         self.assertIn("CYCLE_HOLD", self.calls[0][2])
         self.assertIsNone(self.state()["active"])
         self.assertEqual(self.state()["linear_completed"], 1)
@@ -238,8 +239,14 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
     def test_hold_on_the_final_line_stops_the_continuous_loop(self):
         answer = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False,
                                  "result": "Discovery was incomplete.\n\n`CYCLE_HOLD`\n"}), "")
-        self.assertEqual(self.run_cycle(answer, max_runs=None), "IDLE")
+        self.assertEqual(self.run_cycle(answer, answer, max_runs=None), "IDLE")
         self.assertEqual(self.state()["linear_completed"], 0)
+
+    def test_work_found_by_the_reassessment_continues_the_loop(self):
+        hold = (0, json.dumps({"type": "result", "subtype": "success",
+                               "is_error": False, "result": "CYCLE_HOLD"}), "")
+        self.assertEqual(self.run_cycle(hold, OK, hold, hold, max_runs=None), "IDLE")
+        self.assertEqual(len(self.calls), 4)
 
     def test_bounded_hold_does_not_count_as_linear_progress(self):
         hold = (0, json.dumps({"type": "result", "subtype": "success",
