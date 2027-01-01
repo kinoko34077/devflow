@@ -163,8 +163,8 @@ for that scope. The MCP updater's read-only active marker alone is not this
 admission, and the F manager's current fixed closure is not extended by this
 candidate. The release root uses the existing verified tree marker and
 rollback contract (DEVFLOW_MCP_LOCAL_RELEASE.md), without a second scheduler,
-source fetch or validation service in this selector. No live runner publisher
-is established in this procedure.
+source fetch or validation service in this selector. The source-only publisher is also provided below; no live runner publisher
+is installed or enabled by this procedure.
 
 For the separately approved one-time protected host configuration only, the
 fixed command shape is:
@@ -190,3 +190,44 @@ manager dependencies. Validate that environment and the current registry,
 fixed scope, unit CAS/rollback and normal natural tick before retiring the old
 manual pin-update procedure. The existing unit and old source are unchanged by
 this source-only change.
+
+### Existing-release publisher for the fixed runner scope
+
+The fixed publisher `tools.local_autorunner_source_publisher` uses the same
+GitHub review/Owner metadata, exact post-main Required CI, local Git merge-tree
+comparison, and release-manager lock, integrity, install, marker and rollback
+operations. It checks only actual first-parent changes to
+`tools/local_autorunner.py` after the known selected source. If the runner bytes
+are unchanged, it does not repeat review/CI/Owner proof or publish a new marker.
+A real source change is bound to the unique native merged PR, independent exact
+head review, actual parent/tree and full binary reviewed delta, Required CI, and
+an original current exact PR/main-SHA RELEASED decision on the Owning-Issue.
+Owner comments are retrieved only since the actual merge. Source admission does
+not confer new execution authority.
+
+This source publisher may be attached to the existing local maintenance entry
+only after the operator approves that separate fixed scope. Its root must be
+an existing user-private canonical directory named `autorunner-reviewed-releases`
+and must never be the F or MCP release root. The published tree contains only
+`tools/local_autorunner.py`; the original runner commit and script hash are
+pinned to the known accepted fixed unit. No new scheduler, queue, credential,
+repo write or model invocation is needed. The ordinary candidate `check`
+command validates the existing registry without executing any job.
+
+For that approved protected configuration, the publisher command shape is:
+
+```sh
+python -B -m tools.local_autorunner_source_publisher check \
+  --release-root <existing approved autorunner-reviewed-releases root> \
+  --repo <existing trusted Git clone> --fallback <current pinned runner path> \
+  --fallback-sha <accepted current runner commit> --fallback-sha256 <script SHA256> \
+  --runner-python <existing runner Python> --state-dir <existing state>
+```
+
+The existing approved local operator can use the same fixed command with
+`status`, `rollback` or `resume` in place of `check`; the automatic entry
+must only invoke `check`. A failed or unavailable source proof does not change
+selected bytes, start a candidate or force a retry of a job. Existing hold and
+rollback semantics are retained. Switching the protected unit to the selector
+above and installing the fixed publisher invocation are separate, one-time
+operator-approved changes. No real host activation is claimed by this source.
