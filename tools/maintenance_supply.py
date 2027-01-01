@@ -947,7 +947,7 @@ def prepare_initial_owner_supply(
     the proposed text after authenticating the reviewer and re-observing
     the complete inputs. Never relax the ordinary existing-owner publisher.
     """
-    from .github_issue_trust import is_trusted_issue_author
+    from .github_issue_trust import OWNER_ID, is_trusted_issue_author
     from .maintenance_sync_check import canonical_body_sha256
     from .repository_projection import parse_issue_metadata
     from .chat_worker_bootstrap import _tags
@@ -986,7 +986,7 @@ def prepare_initial_owner_supply(
     if (repo.get("full_name") != repository or repo.get("private") is not False
             or repo.get("visibility") != "public" or repo.get("archived") is not False
             or repo.get("disabled") is not False or not isinstance(repo_owner, dict)
-            or repo_owner.get("id") != 79015263 or repo_owner.get("login") != "kinoko34077"):
+            or repo_owner.get("id") != OWNER_ID or repo_owner.get("login") != "kinoko34077"):
         raise MaintenanceSupplyError("initial supply requires verified public active owner repository")
     if (control.get("repository") != repository or control.get("control_ref") != control_ref
             or control.get("trusted") is not True or control.get("repository_state") != "ACTIVE"

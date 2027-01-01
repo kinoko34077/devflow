@@ -23,7 +23,7 @@ from tools.maintenance_audit import (  # noqa: E402
     AuditContractError,
     classify_repository,
 )
-from tools.github_issue_trust import is_trusted_issue_author  # noqa: E402
+from tools.github_issue_trust import OWNER_ID, is_trusted_issue_author  # noqa: E402
 from tools.maintenance_triage import triage  # noqa: E402
 from tools.operation_issue_metadata_preflight import (  # noqa: E402
     MetadataPreflightRejected,
@@ -1159,7 +1159,7 @@ def _initial_source_evidence(transport, service, repository, owner_number, depen
         d_owner=d_info.get("owner")
         if (d_info.get("full_name")!=d_repo or d_info.get("private") is not False
                 or d_info.get("visibility")!="public" or not isinstance(d_owner,dict)
-                or d_owner.get("id")!=79015263
+                or d_owner.get("id")!=OWNER_ID
                 or service.get_repository_control(d_repo).get("repository")!=d_repo):
             raise MaintenanceSupplyError("initial dependency public managed source not verified")
         d_issue=transport.get_issue(d_repo,number)
@@ -1310,7 +1310,7 @@ def _initial_apply_environment_ok() -> bool:
     return all(os.environ.get(key) == value for key, value in {
         "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
         "GITHUB_REPOSITORY": DEVFLOW_REPOSITORY, "GITHUB_REF": "refs/heads/main",
-        "GITHUB_ACTOR_ID": "79015263", "GITHUB_ACTOR": "kinoko34077",
+        "GITHUB_ACTOR_ID": str(OWNER_ID), "GITHUB_ACTOR": "kinoko34077",
         "GITHUB_TRIGGERING_ACTOR": "kinoko34077",
     }.items())
 
@@ -1557,7 +1557,7 @@ def _collect_initial_retirement_plan(transport, args):
     principal = repo.get("owner")
     if (repo.get("full_name") != args.repository or repo.get("private") is not False
             or repo.get("visibility") != "public" or not isinstance(principal, dict)
-            or principal.get("id") != 79015263 or principal.get("login") != "kinoko34077"):
+            or principal.get("id") != OWNER_ID or principal.get("login") != "kinoko34077"):
         raise MaintenanceSupplyError("initial retirement repository not public numeric owner")
     owner_repo, number = _split_issue_ref(args.owner)
     if owner_repo != args.repository:
@@ -1666,7 +1666,7 @@ def _initial_reconciliation_plan(transport, args):
     principal = transport.get_repository(args.repository)
     if (not isinstance(principal, dict) or principal.get("full_name") != args.repository or principal.get("private") is not False
             or principal.get("visibility") != "public" or not isinstance(principal.get("owner"), dict)
-            or principal["owner"].get("id") != 79015263 or principal["owner"].get("login") != "kinoko34077"):
+            or principal["owner"].get("id") != OWNER_ID or principal["owner"].get("login") != "kinoko34077"):
         raise MaintenanceSupplyError("initial reconciliation repository identity unknown; HOLD")
     return intent, journal.reconcile_observation(intent, body, canonical_control_verified=True)
 

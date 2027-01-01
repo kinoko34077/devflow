@@ -12,6 +12,7 @@ import pathlib
 from collections.abc import Mapping
 from typing import Any
 
+from tools.github_issue_trust import OWNER_ID
 from tools.generated_artifact_contract import ArtifactRejected
 from tools.generated_artifact_rollout import (
     CALLER_PATH, fixed_policy, producer_admission, select_fixed_recipe,
@@ -104,7 +105,7 @@ def attest_authenticated_readonly(
         or run.get("head_branch") != "main"
         or run.get("path") != recipe.caller_path
         or not isinstance(run.get("actor"), dict)
-        or run["actor"].get("id") != 79015263
+        or run["actor"].get("id") != OWNER_ID
         or run["actor"].get("login") != actor
         or not isinstance(run.get("repository"), dict)
         or run["repository"].get("full_name") != repository
@@ -113,7 +114,7 @@ def attest_authenticated_readonly(
     ):
         raise ArtifactRejected("independent GitHub producer metadata mismatch")
     t = run.get("triggering_actor")
-    if not isinstance(t, dict) or t.get("id") != 79015263 or t.get("login") != actor:
+    if not isinstance(t, dict) or t.get("id") != OWNER_ID or t.get("login") != actor:
         raise ArtifactRejected("missing or different-actor GitHub REST rerun rejected")
     raw = api.get(f"/contents/{recipe.caller_path}?ref={expected_workflow_sha}")
     if (

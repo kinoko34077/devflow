@@ -277,6 +277,7 @@ def run_native_dynamic_metadata(env: dict) -> None:
     credentials or fallback to an unapproved source.
     """
     from tools.ci_github_evidence import _decode_native_object
+    from tools.github_issue_trust import OWNER_ID
     from tools.ci_metadata_edit_gate import _EVENT_LIMIT
     from tools.devflow_mcp_core import GitHubReader
     from tools.reference_host_policy import ReleaseChannel
@@ -324,7 +325,7 @@ def run_native_dynamic_metadata(env: dict) -> None:
     # No caller input can select another publisher, channel or guarantee.
     channel = ReleaseChannel(
         repository="kinoko34077/devflow", repository_id=1385584542,
-        channel="native-verify-v1", publisher_id=79015263, branch="main",
+        channel="native-verify-v1", publisher_id=OWNER_ID, branch="main",
         workflow_id=366716152, workflow_path=".github/workflows/project-sync-tests.yml",
         required_jobs=("verify", "mcp-stdio-python311"),
     )

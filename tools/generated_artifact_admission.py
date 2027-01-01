@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
+from tools.github_issue_trust import OWNER_ID
 from tools.generated_artifact_contract import ArtifactRejected, _policy, _provenance
 
 CALLER_PATH = ".github/workflows/verified-artifacts-pilot.yml"
@@ -47,7 +48,7 @@ def attest_producer(
     actor = _required(runner, "actor")
     if (
         actor not in policy["allowed_actors"]
-        or _required(runner, "actor_id") != "79015263"
+        or _required(runner, "actor_id") != str(OWNER_ID)
         or _required(runner, "triggering_actor") != actor
     ):
         raise ArtifactRejected("untrusted actor or different-actor re-run")
@@ -79,7 +80,7 @@ def attest_producer(
         or run.get("head_sha") != workflow_sha
         or run.get("head_branch") != branch
         or run.get("path") != CALLER_PATH
-        or (run.get("actor") or {}).get("id") != 79015263
+        or (run.get("actor") or {}).get("id") != OWNER_ID
         or (run.get("actor") or {}).get("login") != actor
         or (run.get("repository") or {}).get("full_name") != REPO
         or not isinstance(run.get("workflow_id"), int)

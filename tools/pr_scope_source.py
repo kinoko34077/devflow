@@ -201,7 +201,7 @@ def locate_scope_event(event: Any, env: dict[str, str],
     """
     _require(isinstance(event, dict) and env.get("GITHUB_EVENT_NAME") == "issue_comment"
              and env.get("GITHUB_REPOSITORY") == _EVENT_REPOSITORY
-             and env.get("GITHUB_ACTOR_ID") == "79015263"
+             and env.get("GITHUB_ACTOR_ID") == str(github_issue_trust.OWNER_ID)
              and env.get("GITHUB_ACTOR") == "kinoko34077"
              and env.get("GITHUB_TRIGGERING_ACTOR") == "kinoko34077"
              and event.get("action") == "created", "SCOPE_EVENT_ACTOR_OR_ACTION_UNVERIFIED")
