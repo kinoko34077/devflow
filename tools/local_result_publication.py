@@ -182,6 +182,12 @@ def publish(cwd, head, repository, issue, reviewed_head, run=_run):
         result = _inspect(clean, base, sha)
         if result["verdict"] != "PASS":
             return result
+        # A checkout reused after an earlier result was squash-merged stacks on
+        # the old commits; such a PR conflicts and nothing would repair it.
+        try:
+            _git(clean, "merge-tree", "--write-tree", base, sha)
+        except RuntimeError:
+            return {**result, "verdict": "BLOCK", "reasons": ["CONFLICTS_WITH_MAIN"]}
         message = _git(clean, "log", "-1", "--format=%s%x00%B", sha).decode("utf-8", "replace")
         run(["git", "push", "--no-follow-tags", url, sha + ":refs/heads/" + branch], clean)
     title, _, body = message.partition("\0")

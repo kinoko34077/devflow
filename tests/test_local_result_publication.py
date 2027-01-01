@@ -177,6 +177,24 @@ class LocalResultPublicationTests(unittest.TestCase):
             self.assertEqual(result["reasons"], ["TOKEN"])
             self.assertEqual(len(pushed), 1)
 
+    def test_head_that_conflicts_with_main_is_not_pushed(self):
+        self.git("checkout", "-q", "-b", "work")
+        self.commit({"tools/a.py": "x = 2\n"})
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.commit({"tools/a.py": "x = 3\n"})
+        main = self.git("rev-parse", "HEAD")
+
+        def run(argv, cwd):
+            if "state=all" in argv[-1] or "matching-refs" in argv[-1]:
+                return b"[]"
+            if argv[-1] != ".sha":
+                self.fail("must not run")
+            return main.encode()
+
+        result = publication.publish(str(self.root), head, "o/r", 541, head, run=run)
+        self.assertEqual(result["reasons"], ["CONFLICTS_WITH_MAIN"])
+
     def test_earlier_attempt_is_read_back_and_never_written_over(self):
         self.commit({"tools/a.py": "x = 2\n"})
         head = self.git("rev-parse", "HEAD")

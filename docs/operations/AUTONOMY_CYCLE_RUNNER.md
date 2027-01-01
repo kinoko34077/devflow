@@ -104,6 +104,9 @@ regular text files under `tools/`, `tests/`, `docs/` or `features/`, delete
 nothing, and add no recognized token, private key, personal path or email.
 The checkout may be behind `main`: `publish` fetches the current `main` itself
 and checks every commit the push adds to it.
+After `PUBLISHED`, give the next turn a new clone of current `main`. A checkout
+reused after its result was squash-merged stacks on the old commits, and
+`publish` then answers `CONFLICTS_WITH_MAIN` when they no longer merge.
 `publish` takes the base from the repository's current `main`, checks and pushes
 from an empty repository that only borrows the checkout's objects, and pushes
 exactly the checked commit to `claude/direct-<sha>`. Run it from trusted code,
