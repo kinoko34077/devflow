@@ -24,6 +24,7 @@ class RunnerTests(unittest.TestCase):
                 instruction = reserved["instruction"]
                 for required in ("no work is selected", "#1045", "#1416",
                                  "active sessions", "incomplete discovery", "INCOMPLETE",
+                                 "read the body and the newest comments",
                                  "unresolved_issue_discovery.role_review_issue_numbers",
                                  "verify each relevant original Issue", "no TASK or execution authority"):
                     self.assertIn(required, instruction)
