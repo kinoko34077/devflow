@@ -518,7 +518,8 @@ def plan_accepted_primary_pr(
     oracle_digest = _check_owner_acceptance(recipe, observed, now)
     plan = _plan_accepted_bytes(api, recipe, base, candidate, accepted, oracle_digest,
                                 _native_digest(observed.acceptance_bytes),
-                                observed.prior_observation, observed.prior_pr_number)
+                                observed.prior_observation, observed.prior_pr_number,
+                                packaged=(files, archive))
     return {**plan, "primary_attempt_sha256": attempt_sha256}
 
 
@@ -564,7 +565,8 @@ def plan_accepted_native_pr(
 def _plan_accepted_bytes(api: Any, recipe: BootstrapRecipe, base: str,
                          changed_bytes: dict[str, bytes], accepted_sha256: dict[str, str],
                          oracle_receipt_sha256: str, acceptance_receipt_sha256: str,
-                         prior_observation: str, prior_pr_number: int | None) -> dict:
+                         prior_observation: str, prior_pr_number: int | None, *,
+                         packaged: tuple[list[dict], bytes] | None = None) -> dict:
     if (type(changed_bytes) is not dict or not changed_bytes
             or type(accepted_sha256) is not dict
             or set(changed_bytes) != set(recipe.paths)
@@ -579,8 +581,9 @@ def _plan_accepted_bytes(api: Any, recipe: BootstrapRecipe, base: str,
             or (prior_observation == "VERIFIED_REPLAY"
                 and type(prior_pr_number) is int and prior_pr_number > 0)):
         raise WritebackRejected("native prior effect observation unavailable")
-    files, archive = package_generated_bytes(list(recipe.paths), recipe.limits,
-                                            changed_bytes)
+    files, archive = (packaged if packaged is not None else
+                      package_generated_bytes(list(recipe.paths), recipe.limits,
+                                              changed_bytes))
     plan = plan_new_pr(api, recipe, base, files, archive)
     if plan["status"] == "NO_OP":
         raise WritebackRejected("native result has no meaningful current change")
