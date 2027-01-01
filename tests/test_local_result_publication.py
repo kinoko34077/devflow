@@ -67,7 +67,6 @@ class LocalResultPublicationTests(unittest.TestCase):
             "HOME_PATH": {"docs/b.md": "/ho" + "me/someone/notes\n"},
             "EMAIL": {"docs/b.md": "someone" + "@" + "mail.test\n"},
             "PATH_OUTSIDE_SCOPE": {".github/workflows/x.yml": "on: push\n"},
-            "DELETION": {"tools/a.py": None},
             "NOT_TEXT": {"tools/b.bin": "a\0b"},
         }
         for reason, files in cases.items():
@@ -75,6 +74,15 @@ class LocalResultPublicationTests(unittest.TestCase):
                 self.git("reset", "-q", "--hard", self.base)
                 self.commit(files)
                 self.assertIn(reason, self.check()["reasons"])
+
+    def test_deletion_publishes_nothing_new_and_stays_in_scope(self):
+        self.commit({"tools/a.py": None})
+        result = self.check()
+        self.assertEqual((result["verdict"], result["files"]), ("PASS", ["tools/a.py"]))
+        self.commit({"AGENTS.md": "x\n"})
+        self.base = self.git("rev-parse", "HEAD")
+        self.commit({"AGENTS.md": None})
+        self.assertEqual(self.check()["reasons"], ["PATH_OUTSIDE_SCOPE"])
 
     def test_google_credentials_are_tokens(self):
         # Built here so that this file holds nothing a scanner would flag.

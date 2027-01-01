@@ -97,8 +97,7 @@ def _inspect(cwd, base, head):
             _scan(path, reasons)
             if not path.startswith(_ROOTS):
                 reasons.add("PATH_OUTSIDE_SCOPE")
-            if status == "D":
-                reasons.add("DELETION")
+            if status == "D":  # publishes nothing new; the reader clears the head
                 continue
             if mode not in ("100644", "100755"):
                 reasons.add("NOT_A_REGULAR_FILE")
