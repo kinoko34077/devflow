@@ -362,7 +362,8 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             return "MODEL_MISMATCH"
         # An explicit hold ends this reservation without advancing the cycle.
         if idle:
-            return "IDLE"
+            # A hold after a refused call is a stall, not "nothing to do".
+            return "IDLE_DENIED" if denied else "IDLE"
         status = outcome.upper()
         if outcome == "failure":
             break

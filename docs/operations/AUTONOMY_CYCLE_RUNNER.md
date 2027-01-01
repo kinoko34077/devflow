@@ -60,7 +60,8 @@ adapter writes `permission_denials=<count> tools=<names>` to stderr and, after a
 linear turn, requests a reassessment. Permissions stay as the host configured
 them. A headless turn cannot answer a permission prompt: unless the host already
 allows the reads and writes the work needs, it ends as a hold (#541
-c8278735678).
+c8278735678). A hold after a refused call returns `IDLE_DENIED` with a non-zero
+exit, so the fixed job does not show the stall as a success.
 
 A headless turn that cannot read GitHub ends without work. The owner approved
 (2027-01-01) one read command for it: `--allow-devflow-read` (or
