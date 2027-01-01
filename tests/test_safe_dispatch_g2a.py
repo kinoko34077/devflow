@@ -2,8 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 from tools.safe_dispatch_contract import CATALOG_SCHEMA, REQUEST_SCHEMA
 from tools.safe_dispatch_g2a import (
@@ -157,6 +159,21 @@ class ReservationTests(unittest.TestCase):
         self.filename = Path(tmp.name) / "reservations.db"
         self.store = SQLiteReservationPrototype(self.filename)
         self.proof = assess()
+
+    def test_ledger_connections_are_closed(self):
+        opened = []
+        real = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            opened.append(real(*args, **kwargs))
+            return opened[-1]
+
+        with mock.patch.object(sqlite3, "connect", connect):
+            SQLiteReservationPrototype(self.filename).reserve(self.proof)
+        self.assertEqual(len(opened), 2)
+        for db in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
 
     def test_reserve_once_and_replay_never_releases(self):
         self.assertEqual(self.store.reserve(self.proof).status, "RESERVED_NOT_EXECUTED")
