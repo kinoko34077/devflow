@@ -101,17 +101,24 @@ def _pin_environment(model, effort):
 
 
 def _capped(settings, model, effort):
-    """True when a maxEffortLevel cap would lower the pinned effort."""
+    """True when this file's maxEffortLevel would lower the pinned effort.
+
+    A modelSettings entry replaces the file's global cap for that model, and a
+    date-suffixed ID also matches its canonical entry.
+    """
     per_model = settings.get("modelSettings", {})
     if type(per_model) is not dict:
         return True
-    for scope in (settings, per_model.get(model, {})):
-        if type(scope) is not dict:
+    caps = []
+    for name in {model, re.sub(r"-\d{8}$", "", model)}:
+        entry = per_model.get(name, {})
+        if type(entry) is not dict:
             return True
-        cap = scope.get("maxEffortLevel")
-        if cap is not None and (cap not in _EFFORTS or _EFFORTS.index(cap) < _EFFORTS.index(effort)):
-            return True
-    return False
+        if "maxEffortLevel" in entry:
+            caps.append(entry["maxEffortLevel"])
+    return any(
+        cap is not None and (cap not in _EFFORTS or _EFFORTS.index(cap) < _EFFORTS.index(effort))
+        for cap in caps or [settings.get("maxEffortLevel")])
 
 
 def _pin_conflict(cwd, model, effort):

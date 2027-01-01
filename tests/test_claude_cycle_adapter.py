@@ -84,6 +84,11 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
     def test_pin_allows_a_cap_at_or_above_the_requested_effort(self):
         self.assertEqual(self.run_pinned(["claude-sonnet-5-6"], {"maxEffortLevel": "low"})[0], "SUCCESS")
         self.assertTrue(adapter._capped({"maxEffortLevel": "high"}, "claude-sonnet-5-6", "max"))
+        exempt = {"maxEffortLevel": "low",
+                  "modelSettings": {"claude-sonnet-4-5": {"maxEffortLevel": "max"}}}
+        self.assertFalse(adapter._capped(exempt, "claude-sonnet-4-5", "high"))
+        dated = {"modelSettings": {"claude-sonnet-4-5": {"maxEffortLevel": "low"}}}
+        self.assertTrue(adapter._capped(dated, "claude-sonnet-4-5-20250929", "high"))
 
     def test_pin_requires_both_full_model_and_effort(self):
         for pin in ({"model": "claude-sonnet-5-6"}, {"effort": "low"},
