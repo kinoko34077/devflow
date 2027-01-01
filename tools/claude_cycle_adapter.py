@@ -353,7 +353,7 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
 def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort,
                 allow_devflow_read, github_repo):
     status = "NOT_STARTED"
-    widened = False  # the extra reassessment, until a linear turn succeeds
+    widened = False  # one extra reassessment (hold or failure), until a linear turn succeeds
     for _ in (itertools.count() if max_runs is None else range(max_runs)):
         observed = _command(state_dir, instance, "status")
         if observed["status"] != "OBSERVED":
@@ -441,6 +441,11 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             return "IDLE"
         status = outcome.upper()
         if outcome == "failure":
+            # One failed task must not stop independent work: look wider once.
+            # The failure already made the next turn a reassessment.
+            if max_runs is None and reserved["kind"] == "LINEAR" and not widened:
+                widened = True
+                continue
             break
         if reserved["kind"] == "LINEAR":
             widened = False

@@ -246,7 +246,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(result, max_runs=1), "SUCCESS")
         failed = (1, json.dumps({"type": "result", "is_error": True,
                                  "result": "CYCLE_HOLD"}), "")
-        self.assertEqual(self.run_cycle(failed, max_runs=None), "FAILURE")
+        self.assertEqual(self.run_cycle(failed, failed, max_runs=None), "FAILURE")
 
     def test_hold_on_the_final_line_stops_the_continuous_loop(self):
         answer = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False,
@@ -275,14 +275,21 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertIsNone(self.state()["active"])
 
     def test_continuous_stops_on_unknown_or_failure(self):
-        for result, expected in ((ERROR, "FAILURE"), ((0, OK[1], "Background tasks still running"), "UNKNOWN")):
+        unknown = (0, OK[1], "Background tasks still running")
+        for results, expected in (((ERROR, ERROR), "FAILURE"), ((unknown,), "UNKNOWN")):
             with self.subTest(expected=expected):
-                self.assertEqual(self.run_cycle(OK, result, max_runs=None), expected)
+                self.assertEqual(self.run_cycle(OK, *results, max_runs=None), expected)
                 active = self.state()["active"]
                 if active:
                     runner.cycle_command(self.root, "claude", "failure",
                                          run_id=active["run_id"], generation=active["generation"])
-        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len(self.calls), 5)
+
+    def test_one_failure_is_followed_by_a_reassessment_and_work_resumes(self):
+        # ERROR, reassess, linear, ERROR, reassess fails: no unbounded alternation.
+        self.assertEqual(self.run_cycle(ERROR, OK, OK, ERROR, ERROR, max_runs=None), "FAILURE")
+        self.assertEqual(len(self.calls), 5)
+        self.assertIn("大局判断。", self.calls[1][2])
 
     def test_latest_output_is_retained_including_unknown(self):
         first = (0, json.dumps({"type": "result", "subtype": "success",

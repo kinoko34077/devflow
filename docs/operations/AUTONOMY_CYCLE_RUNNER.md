@@ -51,8 +51,10 @@ still counts as a hold.
 
 For an already authorized launcher that does not impose a terminating timeout
 or hold the shared runner lock, `--continuous` starts the next turn immediately
-after success and stops on failure, unknown outcome, a held reassessment, or manual/stopped
-mode after the current turn. No such launcher is installed by this procedure.
+after success. A failed linear turn is followed by one reassessment, so one bad task
+does not stop independent work. It stops on a second failure before a linear turn
+succeeds, unknown outcome, a held reassessment, or manual/stopped mode after the
+current turn. No such launcher is installed by this procedure.
 `--max-runs N` remains available for bounded runs. Check any interrupted
 reservation before reporting its outcome.
 
