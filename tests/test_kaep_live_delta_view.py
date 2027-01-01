@@ -238,6 +238,24 @@ class LiveDeltaTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["status"], "BLOCKED")
         self.assertEqual(json.loads(out.getvalue())["reason_code"], "SOURCE_UNAVAILABLE")
 
+    def test_pending_brief_is_newest_first_and_keeps_coverage_status(self):
+        def row(cid, reply):
+            return {"repository": REPO, "issue_number": 209, "source_comment_id": cid,
+                    "intent": "ANALYZE", "reply_observation": reply}
+        output = {"status": "PARTIAL_UNKNOWN", "has_unknown_work": True,
+                  "rows": [row(1, "PENDING_REPLY"), row(2, "ANSWER_OBSERVED"),
+                           row(3, "PENDING_REPLY")]}
+        out = io.StringIO()
+        with mock.patch.object(live, "read_live_candidates", return_value=output), \
+                mock.patch("sys.stdout", out):
+            rc = live.main(["--repository", REPO, "--recipient", "chatgpt",
+                            "--pending-brief"])
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(rc, 2)
+        self.assertEqual([line["source_comment_id"] for line in lines[:-1]], [3, 1])
+        self.assertEqual(lines[-1], {"status": "PARTIAL_UNKNOWN", "pending_observed": 2,
+                                     "has_unknown_work": True})
+
 
 if __name__ == "__main__":
     unittest.main()
