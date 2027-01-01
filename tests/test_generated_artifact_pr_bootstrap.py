@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 import unittest
+import zipfile
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -257,10 +258,12 @@ class BootstrapTests(unittest.TestCase):
 
     def test_primary_owner_real_schema_reuses_readonly_plan(self):
         observed, now = self.primary_observation()
-        with patch("tools.generated_artifact_pr_bootstrap.package_generated_bytes",
-                   wraps=package_generated_bytes) as package:
+        with (patch("tools.generated_artifact_pr_bootstrap.package_generated_bytes",
+                    wraps=package_generated_bytes) as package,
+              patch("zipfile.ZipFile", wraps=zipfile.ZipFile) as zip_open):
             got = self.primary_plan(observed, now)
         self.assertEqual(package.call_count, 1)
+        self.assertEqual(sum(call.args[1] == "r" for call in zip_open.call_args_list), 1)
         self.assertEqual(got, {**self.plan(), "primary_attempt_sha256": "1"*64,
             "oracle_receipt_sha256": hashlib.sha256(observed.oracle_bytes).hexdigest(),
             "acceptance_receipt_sha256": hashlib.sha256(observed.acceptance_bytes).hexdigest()})
@@ -523,9 +526,43 @@ class BootstrapTests(unittest.TestCase):
     def test_tampered_archive_rejected_before_writes(self):
         bad = copy.deepcopy(self.files)
         bad[0]["sha256"] = "0"*64
-        with self.assertRaises(ArtifactRejected):
-            _execute_admitted_new_pr(self.api,self.recipe,HEAD,bad,self.archive)
+        with patch("tools.generated_artifact_pr_bootstrap._read_files") as read_files:
+            with self.assertRaises(ArtifactRejected):
+                _execute_admitted_new_pr(self.api,self.recipe,HEAD,bad,self.archive)
+            read_files.assert_not_called()
         self.assertEqual(self.api.mutation_count,0)
+
+    def test_manifest_and_limits_changes_during_reads_reject(self):
+        for kind in ("manifest", "limits"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                original = self.api.get
+
+                def changing(path):
+                    if path == "/git/trees/" + ROOT:
+                        if kind == "manifest":
+                            self.files[0]["sha256"] = "0" * 64
+                        else:
+                            self.recipe.limits["max_total_bytes"] = 1
+                    return original(path)
+
+                with patch.object(self.api, "get", side_effect=changing):
+                    with self.assertRaises(ArtifactRejected):
+                        self.plan()
+                self.assertEqual(self.api.mutation_count, 0)
+
+    def test_manifest_reordering_during_reads_preserves_receipt(self):
+        expected = self.plan()
+        original = self.api.get
+
+        def reorder(path):
+            if path == "/git/trees/" + ROOT:
+                self.files.reverse()
+            return original(path)
+
+        with patch.object(self.api, "get", side_effect=reorder):
+            self.assertEqual(self.plan(), expected)
+        self.assertEqual(self.api.mutation_count, 0)
 
     def test_unchanged_source_requires_no_branch(self):
         self.api.first_blob_shas = {p: hashlib.sha1(v).hexdigest()
