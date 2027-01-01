@@ -15,12 +15,14 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from tools.acceptance_evidence_preflight import acceptance_preflight
-from tools.generated_artifact_contract import manifest_digest, validate_payload_and_plan
+from tools.generated_artifact_contract import (
+    _plan_verified_payload, _verify_payload, manifest_digest,
+)
 from tools.generated_artifact_packager import (
     materialize_source_replacements, package_generated_bytes,
 )
 from tools.generated_artifact_writer import (
-    WritebackRejected, _build_verified_commit, _extract_again, _mapping,
+    WritebackRejected, _build_verified_commit, _mapping,
     _read_files, _sha,
 )
 
@@ -130,24 +132,33 @@ def _verify_commit(api: Any, base: str, head: str, receipt: str,
 
 
 def _prepare(api: Any, recipe: BootstrapRecipe, base: str, files: list[dict],
-             archive: bytes) -> tuple[dict, dict[str, bytes], str, str]:
+             archive: bytes) -> tuple[dict, dict[str, bytes], str, str, str]:
     tree = _read_base(api, recipe, base)
     paths = list(recipe.paths)
     # Validate the exact trusted recipe and ZIP before any path-based Git reads.
-    validate_payload_and_plan(paths, recipe.limits, files, archive, existing_files={})
+    verified, manifest, total, limits = _verify_payload(
+        paths, recipe.limits, files, archive, existing_files={})
+    receipt = _receipt(recipe, base, list(manifest.values()))
     before = _read_files(api, tree, paths)
-    payload = validate_payload_and_plan(paths, recipe.limits, files, archive, existing_files=before)
-    verified = _extract_again(archive, {"files": files}, recipe.limits["max_file_bytes"])
-    receipt = _receipt(recipe, base, files)
+    # Reuse the immutable verified bytes, not a manifest or limits changed during reads.
+    try:
+        current_limits = dict(recipe.limits)
+        unchanged = (_receipt(recipe, base, files) == receipt
+                     and current_limits == limits
+                     and all(type(value) is int for value in current_limits.values()))
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
+        unchanged = False
+    if not unchanged:
+        raise WritebackRejected("verified payload input changed during base observation")
+    payload = _plan_verified_payload(verified, manifest, total, before)
     branch = "artifact/writeback-" + recipe.recipe_id + "/" + receipt
-    return payload, verified, branch, tree
+    return payload, verified, branch, tree, receipt
 
 
 def plan_new_pr(api: Any, recipe: BootstrapRecipe, base: str, files: list[dict],
                 archive: bytes) -> dict:
     """Authenticated reads only; never accepts a caller claim as write authority."""
-    payload, verified, branch, tree = _prepare(api, recipe, base, files, archive)
-    receipt = _receipt(recipe, base, files)
+    payload, verified, branch, tree, receipt = _prepare(api, recipe, base, files, archive)
     observed = ({"status": "NO_OP"} if payload["status"] == "NO_OP" else
                 _observe(api, recipe, branch, base, receipt, verified, payload["changes"]))
     return {**payload, **observed, "branch": branch, "receipt": receipt,
@@ -605,8 +616,7 @@ def _execute_admitted_new_pr(api: Any, recipe: BootstrapRecipe, base: str,
     adapter must enforce repository, exact branch, exact bytes and endpoints.
     This helper itself is not authentication or authorization.
     """
-    payload, verified, branch, tree = _prepare(api, recipe, base, files, archive)
-    receipt = _receipt(recipe, base, files)
+    payload, verified, branch, tree, receipt = _prepare(api, recipe, base, files, archive)
     if payload["status"] == "NO_OP":
         return {"status": "NO_OP", "writes_performed": False}
     state = _observe(api, recipe, branch, base, receipt, verified, payload["changes"])
