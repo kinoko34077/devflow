@@ -17,6 +17,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from tools.github_issue_trust import OWNER_ID
 from tools.ci_github_evidence import (read_pr_verification, read_native_candidate_evidence,
                                      read_reviewed_native_producer, NativeProducerInputError)
 from tools.development_reconciler import Decision, execute_merge
@@ -27,7 +28,7 @@ from tools.review_readiness import (_github_review_packet_with_reader,
                                     _github_source_readers, _yes_no_field, evaluate)
 
 REPO = 'kinoko34077/devflow'
-ACTOR = 79015263
+ACTOR = OWNER_ID
 REPOSITORY_ID = 1385584542
 API = f'https://api.github.com/repos/{REPO}'
 WEB = f'https://github.com/{REPO}'

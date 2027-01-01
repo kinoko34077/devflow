@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from tools.github_issue_trust import OWNER_ID
 from tools.generated_artifact_contract import ArtifactRejected, _policy, _provenance
 from tools.generated_artifact_packager import (
     canonical_manifest_json, package_approved_outputs,
@@ -180,7 +181,7 @@ def producer_admission(
     actor = runner.get("GITHUB_ACTOR")
     if (
         actor != "kinoko34077"
-        or runner.get("GITHUB_ACTOR_ID") != "79015263"
+        or runner.get("GITHUB_ACTOR_ID") != str(OWNER_ID)
         or runner.get("GITHUB_TRIGGERING_ACTOR") != actor
     ):
         raise ArtifactRejected("untrusted or re-run actor")

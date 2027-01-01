@@ -15,13 +15,13 @@ import subprocess
 from devflow_mapped_read import MappedReadError
 from devflow_mapped_read.github_pages import read_linked_rows
 from tools.devflow_mcp_core import DevflowMCPError, DevflowService
-from tools.github_issue_trust import is_trusted_principal
+from tools.github_issue_trust import OWNER_ID, is_trusted_principal
 from tools.local_github_owner_observation import GH_GET, observe_local_owner_account
 
 REPOSITORY = "kinoko34077/devflow"
 REPOSITORY_ID = 1385584542
 CONTROL_NUMBER = 16
-_OWNER_ID = 79015263
+_OWNER_ID = OWNER_ID
 _PAGE_SIZE = 100
 _REPOSITORY_PATH = f"repositories/{REPOSITORY_ID}"
 _API_REPO = f"https://api.github.com/repos/{REPOSITORY}"

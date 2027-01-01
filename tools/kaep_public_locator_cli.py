@@ -13,6 +13,7 @@ import subprocess
 import sys
 from typing import Any, Callable
 
+from tools.github_issue_trust import OWNER_ID
 from tools.kaep_link_validation import (
     API_ISSUE_URL as API_ISSUE,
     owner_comment_url,
@@ -75,7 +76,7 @@ def _validated_public_repository_page(data: Any) -> list[str]:
         account = item.get("owner")
         if (type(full) is not str or not REPOSITORY.fullmatch(full)
                 or type(account) is not dict
-                or account.get("id") != 79015263
+                or account.get("id") != OWNER_ID
                 or account.get("login") != OWNER
                 or item.get("private") is not False):
             fail("INVALID_PUBLIC_REPOSITORY_PAGE")

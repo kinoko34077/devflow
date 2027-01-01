@@ -19,9 +19,9 @@ except ImportError:  # direct module execution
     from github_http_boundary import open_no_redirect, require_github_api_url
 
 try:
-    from .github_issue_trust import is_trusted_issue_author
+    from .github_issue_trust import OWNER_ID, is_trusted_issue_author
 except ImportError:  # direct module execution
-    from github_issue_trust import is_trusted_issue_author
+    from github_issue_trust import OWNER_ID, is_trusted_issue_author
 
 try:
     from .github_api_http_diagnostics import MAX_ERROR_BODY_BYTES, summarize_github_http_error
@@ -1588,7 +1588,7 @@ class GitHubApi:
             raise BootstrapError(f"unsupported repository owner: {owner}")
         identity = self._request("GET", "/user")
         principal_id = identity.get("id") if isinstance(identity, dict) else None
-        if principal_id != 79015263:
+        if principal_id != OWNER_ID:
             raise BootstrapError("repository bootstrap credential owner does not match requested owner")
         result = self._request(
             "POST",

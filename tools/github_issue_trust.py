@@ -8,7 +8,10 @@ TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 # The numeric GitHub user ID is the canonical authority key.  The login is
 # retained as secondary consistency evidence and is never used as the key.
-TRUSTED_PRINCIPAL_IDS = MappingProxyType({79015263: "kinoko34077"})
+# Python code that means "the owner" imports these; do not repeat the literals.
+OWNER_ID = 79015263
+OWNER_LOGIN = "kinoko34077"
+TRUSTED_PRINCIPAL_IDS = MappingProxyType({OWNER_ID: OWNER_LOGIN})
 PRINCIPAL_TRUSTED = "TRUSTED"
 PRINCIPAL_UNTRUSTED = "UNTRUSTED"
 ISSUE_AUTHOR_TRUSTED = PRINCIPAL_TRUSTED
