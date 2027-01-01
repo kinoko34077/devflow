@@ -1743,5 +1743,16 @@ class ProjectSyncHTTPBoundaryTests(unittest.TestCase):
         self.assertEqual(len(fixture.calls), 1)
 
 
+class HealthRecoveryTests(unittest.TestCase):
+    def test_rejected_credential_names_the_owner_action(self):
+        def body(message):
+            return project_sync.render_health_report(
+                result="FAIL", mode="event-sync", project={}, coverage={},
+                messages=[message], run_url="")
+
+        self.assertIn("## Recovery", body("GitHub GraphQL HTTP 401: Bad credentials"))
+        self.assertNotIn("## Recovery", body("GitHub GraphQL HTTP 502"))
+
+
 if __name__ == "__main__":
     unittest.main()
