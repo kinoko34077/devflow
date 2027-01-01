@@ -734,6 +734,12 @@ def render_health_report(
         "## Drift / Errors",
     ]
     lines.extend(f"- {m}" for m in clean)
+    if any("HTTP 401" in m for m in clean):
+        # Retrying cannot fix a rejected credential; name who must do what.
+        lines.extend(["", "## Recovery",
+                      "GitHub rejected a credential (HTTP 401). Only the repository owner can replace it: "
+                      "Settings > Secrets and variables > Actions, `PROJECTS_TOKEN` for Project access. "
+                      "Then run a full verification (`/kinotch sync verify` comment or a verify-mode dispatch): an Issue event clears only its own failure."])
     lines.extend(["", "## Run", run_url or "Unavailable", "", "## Direct Verification Requirement", direct_requirement])
     if reason:
         lines.append(reason)
