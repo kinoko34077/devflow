@@ -53,7 +53,8 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _IDLE_RESULT = "CYCLE_HOLD"
 # No newline: a Windows .cmd launcher would cut the remaining arguments there.
 _IDLE_INSTRUCTION = (
-    " Only if no independent eligible work can proceed now, record the "
+    " Only if no independent eligible work can proceed now, after checking the "
+    "unfinished items in the owning records, record the "
     "reason in the owning record when possible, then return exactly CYCLE_HOLD "
     "as the final response. Do not use that response after completing work."
 )

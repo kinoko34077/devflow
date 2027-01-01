@@ -348,6 +348,8 @@ _CYCLE_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 # the cycle only selects which instruction is due.
 _CYCLE_DICTIONARY = (
     "LINEAR: 「続けて」「再開」「継続」「イーロン式で」. "
+    "Waiting, no new request or no open PR is not a lack of work: "
+    "take another unfinished item from the owning records. "
     "Continue the objective, choose the next genuine eligible work yourself, "
     "save results with the owner and move on without waiting for another request. "
     "Consult or delegate directly through existing authorized routes when useful. "
