@@ -128,7 +128,9 @@ def _github_access(repository, instance, run_id, cwd=None):
         + "A PR body must contain "
         # The required pr-owner-metadata check fails without the owning Issue.
         "the lines `- Owning-Issue: #<number>`, `- Formal review required: yes`, "
-        "`- Different reviewer required: yes` and `- Implementer-System: Claude Code`. "
+        "`- Different reviewer required: yes`, `- Implementer-System: Claude Code` and "
+        # Without it the review gate cannot name the implementer, so no PR merges.
+        "`- Implementer-Model: unknown`. "
         # A checkout left on a squash-merged branch would carry old commits into the next PR.
         "Start each new change with `git fetch origin main`, then "
         "`git switch -c claude/<new-name> origin/main`. "
