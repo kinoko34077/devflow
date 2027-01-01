@@ -498,15 +498,13 @@ def validate_cycle_instance(instance):
 
 
 def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, participation=None, receipt=None,
-                  pause_on_failure=False, reassess_on_success=False, lock_timeout=0, expected_kind=None):
+                  reassess_on_success=False, lock_timeout=0, expected_kind=None):
     """Persist a verified lifecycle event and optional GitHub comment receipt.
 
     The trusted adapter must verify the source and terminal independently, e.g.
     EC verified_terminal. This function does not authenticate comments.
     Receipt consumption and the cycle update share the existing state lock/save.
     """
-    if type(pause_on_failure) is not bool or (pause_on_failure and event != "failure"):
-        raise ValueError("pause applies only to a verified failure")
     if type(reassess_on_success) is not bool or (reassess_on_success and event != "success"):
         raise ValueError("reassessment applies only to a verified success")
     if receipt is not None and (
@@ -569,10 +567,6 @@ def cycle_command(state_dir, instance, event, *, run_id=None, generation=None, p
                 raise ValueError("terminal already bound to another source")
         state, decision = cycle_transition(previous, event, run_id=run_id, generation=generation,
                                            participation=participation, expected_kind=expected_kind)
-        if pause_on_failure and decision["status"] == "RECORDED" and state["mode"] == "auto":
-            # Pause under the same lock as the terminal result. Preserve an
-            # operator's concurrent manual/stopped choice.
-            state = {**state, "mode": "manual", "generation": state["generation"] + 1}
         if (reassess_on_success and decision["status"] == "RECORDED"
                 and state["last"]["kind"] == "LINEAR"):
             # Saved with the terminal result, so contention cannot drop it.

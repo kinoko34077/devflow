@@ -311,6 +311,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         instruction, _ = adapter._github_access("o/r", "claude-main", "run-1")
         self.assertIn("open PRs signed by instance claude-main", instruction)
         self.assertIn("Leave merging to others", instruction)
+        self.assertIn("comment `@codex review`", instruction)
         self.assertIn("`git switch -c claude/<new-name> origin/main`", instruction)
 
     def test_refused_arguments_are_a_known_failure(self):
@@ -557,26 +558,15 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(), "BUSY")
         self.assertEqual(len(self.calls), 2)
 
-    def test_expired_login_records_failure_and_pauses_without_retry(self):
-        message = adapter._LOGIN_EXPIRED
+    def test_expired_login_records_failure_and_resumes_after_login(self):
         result = (1, json.dumps({"type": "result", "subtype": "success",
-                                 "is_error": False, "result": message}), "")
+                                 "is_error": False, "result": adapter._LOGIN_EXPIRED}), "")
         self.assertEqual(self.run_cycle(result, max_runs=3), "AUTH_BLOCKED")
         state = self.state()
-        self.assertEqual(state["mode"], "manual")
-        self.assertIsNone(state["active"])
-        self.assertEqual(state["last"]["outcome"], "FAILURE")
-        self.assertEqual(state["linear_completed"], 0)
-        self.assertEqual(self.run_cycle(OK), "PAUSED")
+        self.assertEqual((state["mode"], state["active"], state["last"]["outcome"]), ("auto", None, "FAILURE"))
         self.assertEqual(len(self.calls), 1)
-
-    def test_expired_login_preserves_operator_stop(self):
-        def stop():
-            runner.cycle_command(self.root, "claude", "mode", participation="stopped")
-            return (1, "", adapter._LOGIN_EXPIRED)
-        self.assertEqual(self.run_cycle(stop), "AUTH_BLOCKED")
-        self.assertEqual(self.state()["mode"], "stopped")
-        self.assertIsNone(self.state()["active"])
+        # Logging in again is enough; nobody has to switch the mode back.
+        self.assertEqual(self.run_cycle(OK), "SUCCESS")
 
     def test_expired_login_requires_explicit_failed_terminal(self):
         message = adapter._LOGIN_EXPIRED

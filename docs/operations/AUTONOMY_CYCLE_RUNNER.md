@@ -91,7 +91,9 @@ loop, with a verified clean Codex review of the exact head, passed `verify` and
 `features/`. Code, tests, removals, renames and everything else are left for
 another merger, because security-sensitive changes need the owner's
 confirmation and review and checks cannot tell them apart. Undo a merge with a
-revert PR. The command is offered only when the
+revert PR. The owner decided (2027-01-01) that this Markdown includes the
+procedure and policy documents: for these self-merges the clean review and
+passed checks are enough, with no separate confirmation per change. The command is offered only when the
 runner's source checkout is separate from the checkout the turn works in. Raw
 `gh api .../merge` stays refused. With or without `--github-repo`, the turn
 after a recorded failure is told to look for unfinished changes in the checkout

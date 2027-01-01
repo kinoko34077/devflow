@@ -494,7 +494,6 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             return "UNKNOWN"
         recorded = _command(state_dir, instance, "idle" if idle else outcome,
                             run_id=run_id, generation=generation,
-                            **({"pause_on_failure": True} if expired else {}),
                             **({"reassess_on_success": True}
                                if denied and not idle and outcome == "success" else {}))
         if recorded["status"] != "RECORDED":
