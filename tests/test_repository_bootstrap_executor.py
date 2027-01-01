@@ -11,6 +11,7 @@ class FakeApi:
         self.files = {}
         self.issues = {}
         self.comments = []
+        self.closed = []
         self.sha_counter = 0
         self.fail_on = None
 
@@ -76,6 +77,10 @@ class FakeApi:
         }
         self.issues[full_name].append(issue)
         return issue
+
+    def close_issue(self, full_name, issue_number):
+        self._maybe_fail("close_issue")
+        self.closed.append((full_name, issue_number))
 
     def comment_issue(self, full_name, issue_number, body):
         self._maybe_fail("comment_issue")
@@ -165,6 +170,7 @@ class RepositoryBootstrapExecutorTests(unittest.TestCase):
         self.assertEqual(len(result.issue_urls), 1)
         self.assertIsNotNone(result.control_url)
         self.assertTrue(any("Repository-Bootstrap-State: DONE" in c[2] for c in devflow_api.comments))
+        self.assertEqual([("kinoko34077/devflow", 181)], devflow_api.closed)
 
     def test_matching_provenance_retry_reuses_existing_resources(self):
         repo_api = FakeApi()

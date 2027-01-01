@@ -15,7 +15,9 @@ jobs:
   actor-admission:
     # Negative-only routing: a title match never authorizes repository creation.
     # Candidate events still pass all existing actor, source and provision gates.
-    if: ${{ startsWith(github.event.issue.title, '[REPO CREATE] ') }}
+    # A closed request is finished history: a FAILED comment added to it later
+    # would stop its DONE receipt from being the last state. Reopen to retry.
+    if: ${{ startsWith(github.event.issue.title, '[REPO CREATE] ') && github.event.issue.state == 'open' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

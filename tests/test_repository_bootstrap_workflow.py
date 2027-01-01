@@ -23,7 +23,7 @@ class RepositoryBootstrapWorkflowTests(unittest.TestCase):
         admission = text[text.index("  actor-admission:"):text.index("  validate:")]
         prefix = re.search(r'^TITLE_PREFIX = "([^"]+)"$', CLI.read_text(encoding="utf-8"), re.M)
         self.assertIsNotNone(prefix)
-        condition = "    if: ${{ startsWith(github.event.issue.title, '" + prefix.group(1) + "') }}"
+        condition = "    if: ${{ startsWith(github.event.issue.title, '" + prefix.group(1) + "') && github.event.issue.state == 'open' }}"
         self.assertIn(condition, admission.splitlines())
         self.assertLess(admission.index(condition), admission.index("runs-on:"))
         self.assertIn("needs: actor-admission", text)
