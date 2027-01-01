@@ -409,6 +409,22 @@ class GoalContextTests(unittest.TestCase):
         })
         self.assertEqual(effective[("runtime.mode", "preview")]["value"], "preview")
 
+    def test_later_conflict_preserves_invalid_supersedes_reference(self):
+        parent = self.make_issue("org/repo", 11, self.v2_context([
+            self.claim("old", "runtime.mode", "safe"),
+        ]))
+        child = self.make_issue("org/repo", 14, self.v2_context([
+            self.claim("invalid", "runtime.mode", "fast", supersedes="org/repo#11:missing"),
+            self.claim("later", "runtime.mode", "balanced"),
+        ], parent_goal_ref="org/repo#11"))
+        result = issue_goal_context.resolve_goal_context(child, lambda _repo, _number: parent)
+        conflict = result["effective_specifications"][0]
+        self.assertEqual(conflict["state"], "unknown")
+        self.assertEqual(conflict["invalid_supersedes_ref"], "org/repo#11:missing")
+        self.assertEqual(set(conflict["conflicting_claim_refs"]), {
+            "org/repo#11:old", "org/repo#14:invalid", "org/repo#14:later",
+        })
+
     def test_wrong_key_or_scope_supersedes_does_not_conflict_unrelated_claim(self):
         parent = self.make_issue("org/repo", 11, self.v2_context([
             self.claim("target", "runtime.mode", "safe"),
