@@ -360,6 +360,7 @@ def discover_index_shadow(
     additional_forbidden_issue: int | None = None,
     diagnostic_scan_after_blocked: bool = False,
     diagnostic_isolate_invalid_ref: bool = False,
+    observe_past_blocked: bool = False,
 ) -> dict[str, Any]:
     """Opt-in bounded #503 index shadow, using the unchanged strict reader.
 
@@ -430,7 +431,8 @@ def discover_index_shadow(
             # Never turn the tainted original Issue into a verified source.
             allowed = ({"INVALID_WRAPPER", "INVALID_REF"}
                        if diagnostic_isolate_invalid_ref else {"INVALID_WRAPPER"})
-            if (not diagnostic_scan_after_blocked
+            if not observe_past_blocked and (
+                    not diagnostic_scan_after_blocked
                     or any(item.get("reason_code") not in allowed
                            for item in blocked)):
                 status = "PARTIAL_BLOCKED"
@@ -491,11 +493,18 @@ def discover_dual_index_shadow(
             or successor_issue == DISCOVERY_ISSUE):
         fail("INVALID_SUCCESSOR_INDEX")
     source_cache: dict[tuple[str, int], str] = {}
+    unreadable: dict[tuple[str, int], str] = {}
 
     def cached_source(repository: str, issue: int) -> str:
         key = (repository, issue)
+        if key in unreadable:
+            fail(unreadable[key])
         if key not in source_cache:
-            source_cache[key] = fetch_source(repository, issue)
+            try:
+                source_cache[key] = fetch_source(repository, issue)
+            except InvalidMessage as exc:
+                unreadable[key] = str(exc)
+                raise
         return source_cache[key]
 
     old = discover_index_shadow(
@@ -503,12 +512,14 @@ def discover_dual_index_shadow(
         expected_source_actor=expected_source_actor, fetch_source=cached_source,
         max_batches=max_batches, index_issue=DISCOVERY_ISSUE,
         additional_forbidden_issue=successor_issue,
+        observe_past_blocked=True,
     )
     new = discover_index_shadow(
         successor_pages, expected_notice_actor=expected_notice_actor,
         expected_source_actor=expected_source_actor, fetch_source=cached_source,
         max_batches=max_batches, index_issue=successor_issue,
         additional_forbidden_issue=DISCOVERY_ISSUE,
+        observe_past_blocked=True,
     )
     by_root: dict[tuple[str, str, int], dict[str, Any]] = {}
     by_message: dict[tuple[str, str], tuple[str, str, int]] = {}
@@ -571,6 +582,7 @@ def discover_dual_index_shadow(
                 "rejected": report["rejected"], "blocked": report["blocked"],
                 "truncated": report["truncated"],
                 "next_after_id": report["next_after_id"],
+                "index_scan_exhausted": report["index_scan_exhausted"],
             }
             for origin, report in (("legacy", old), ("successor", new))
         },
