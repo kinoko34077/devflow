@@ -199,6 +199,12 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                                  "result": "CYCLE_HOLD"}), "")
         self.assertEqual(self.run_cycle(failed, max_runs=None), "FAILURE")
 
+    def test_hold_on_the_final_line_stops_the_continuous_loop(self):
+        answer = (0, json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                 "result": "Discovery was incomplete.\n\n`CYCLE_HOLD`\n"}), "")
+        self.assertEqual(self.run_cycle(answer, max_runs=None), "IDLE")
+        self.assertEqual(self.state()["linear_completed"], 0)
+
     def test_bounded_hold_does_not_count_as_linear_progress(self):
         hold = (0, json.dumps({"type": "result", "subtype": "success",
                                "is_error": False, "result": "CYCLE_HOLD"}), "")

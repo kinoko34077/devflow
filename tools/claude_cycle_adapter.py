@@ -163,6 +163,16 @@ def _pin_conflict(cwd, model, effort):
     return False
 
 
+def _held(response):
+    """True when the final line of the answer is the hold marker.
+
+    A reason written above the marker must not count as progress: the
+    continuous loop would launch again at once with nothing to do.
+    """
+    lines = response.strip().splitlines() if isinstance(response, str) else []
+    return bool(lines) and lines[-1].strip(" `*.") == _IDLE_RESULT
+
+
 def _denials(stdout):
     """Number of tool calls the CLI reports as refused in this turn."""
     denied = json.loads(stdout).get("permission_denials")
@@ -311,7 +321,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             expired = outcome == "failure" and _login_expired(*result)
             if outcome == "success":
                 response = json.loads(result[1]).get("result")
-                idle = isinstance(response, str) and response.strip() == _IDLE_RESULT
+                idle = _held(response)
                 denied = _denials(result[1])
             if model is not None and outcome == "success" and not _used_only(result[1], model):
                 outcome, idle, mismatch = "failure", False, True
