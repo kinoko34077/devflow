@@ -18,6 +18,8 @@ A `--cloud` follow-up only acknowledges queueing, so it is never proof of a
 finished turn and is not supported here.
 
 The adapter adds no permission, model, credential or schedule of its own.
+An instance may pin one with both --model (full ID) and --effort; see
+`_pin_environment` and `_used_only`.
 Register the instance first (`cycle --event mode --participation auto`).
 An existing fixed AutoRunner job may invoke it; switching participation to
 manual or stopped ends the loop before the next run.
@@ -27,6 +29,7 @@ import json
 import itertools
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -74,8 +77,62 @@ def classify(returncode, stdout, stderr=""):
     return None
 
 
-def _launch(argv, cwd):
+_MODEL_ID = re.compile(r"claude-[a-z0-9.-]+")
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _pin_environment(model, effort):
+    """Variables for the child of a pinned run.
+
+    CLAUDE_CODE_EFFORT_LEVEL outranks --effort, so it is set, not inherited.
+    The rest turn off fast mode, model fallbacks, other subagent models and the
+    background title/telemetry calls.
+    """
+    return {
+        "CLAUDE_CODE_EFFORT_LEVEL": effort,
+        "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+        "CLAUDE_CODE_DISABLE_FAST_MODE": "1",
+        "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",
+        "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK": "1",
+        "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+
+
+def _pin_conflict(cwd, model, effort):
+    """True when local settings could override the pin.
+
+    A settings `env` entry replaces the inherited variable, and a configured
+    fallback chain has no off switch.
+    """
+    wanted = _pin_environment(model, effort)
+    try:
+        for path in _settings_paths(cwd):
+            try:
+                settings = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            if type(settings) is not dict or settings.get("fallbackModel"):
+                return True
+            env = settings.get("env", {})
+            if type(env) is not dict or any(
+                    key in env and env[key] != value for key, value in wanted.items()):
+                return True
+    except (OSError, ValueError, RuntimeError):
+        return True
+    return False
+
+
+def _used_only(stdout, model):
+    """True when the CLI reports that exactly the pinned model was used."""
+    usage = json.loads(stdout).get("modelUsage")
+    return type(usage) is dict and list(usage) == [model]
+
+
+def _launch(argv, cwd, env=None):
     done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                          env=None if env is None else {**os.environ, **env},
                           capture_output=True, text=True, encoding="utf-8",
                           errors="replace", check=False)
     return done.returncode, done.stdout, done.stderr
@@ -144,7 +201,8 @@ def approved_auth(claude, cwd):
     return result.returncode == 0 and type(status) is dict and status.get("authMethod") == "claude.ai"
 
 
-def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, auth_check=approved_auth):
+def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, auth_check=approved_auth,
+              model=None, effort=None):
     """Run up to max_runs successive turns and return the last status.
 
     One adapter per instance holds an OS lock for as long as it runs, so a
@@ -152,6 +210,9 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     while the lock is free has no reporting owner: UNKNOWN_RESERVED. It is
     left untouched for an operator to check and report.
     """
+    if (model is None) != (effort is None) or model is not None and (
+            not _MODEL_ID.fullmatch(model) or effort not in _EFFORTS):
+        raise ValueError("invalid model pin")
     # Validates the instance name before it becomes part of a file name.
     observed = _command(state_dir, instance, "status")
     if observed["status"] != "OBSERVED":
@@ -160,12 +221,13 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     if lock is None:
         return "BUSY"
     try:
-        return _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check)
+        return _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
+                           model, effort)
     finally:
         runner.release(lock)
 
 
-def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
+def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort):
     status = "NOT_STARTED"
     for _ in (itertools.count() if max_runs is None else range(max_runs)):
         observed = _command(state_dir, instance, "status")
@@ -180,6 +242,8 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
             return "PAUSED"
         if not auth_check(claude, cwd):
             return "AUTH_BLOCKED"
+        if model is not None and _pin_conflict(cwd, model, effort):
+            return "MODEL_BLOCKED"
         run_id = _RUN_PREFIX + uuid.uuid4().hex
         reserved = _command(state_dir, instance, "begin", run_id=run_id,
                             generation=observed["state"]["generation"])
@@ -189,13 +253,19 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
         instruction = reserved["instruction"]
         instruction += _IDLE_INSTRUCTION
         argv = [claude, "-p", instruction, "--output-format", "json"]
-        idle = False
+        extra = ()
+        if model is not None:
+            argv += ["--model", model, "--effort", effort]
+            extra = (_pin_environment(model, effort),)
+        idle = mismatch = False
         try:
-            result = launch(argv, cwd)
+            result = launch(argv, cwd, *extra)
             outcome = classify(*result)
             if outcome == "success":
                 response = json.loads(result[1]).get("result")
                 idle = isinstance(response, str) and response.strip() == _IDLE_RESULT
+            if model is not None and outcome == "success" and not _used_only(result[1], model):
+                outcome, idle, mismatch = "failure", False, True
         except OSError:
             # The process never started, so the failure is known.
             outcome = "failure"
@@ -205,6 +275,10 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check):
                             run_id=run_id, generation=generation)
         if recorded["status"] != "RECORDED":
             return "UNKNOWN"
+        if mismatch:
+            # Do not spend again on an unproven model until an operator looks.
+            _command(state_dir, instance, "mode", participation="manual")
+            return "MODEL_MISMATCH"
         # An explicit hold ends this reservation without advancing the cycle.
         if idle:
             return "IDLE"
@@ -223,7 +297,11 @@ def main(argv=None):
     limit = p.add_mutually_exclusive_group()
     limit.add_argument("--max-runs", type=int, default=1)
     limit.add_argument("--continuous", action="store_true", help="Continue after each success until stopped or blocked")
+    p.add_argument("--model", help="Full model ID to pin for this instance; requires --effort")
+    p.add_argument("--effort", choices=_EFFORTS, help="Effort to pin; requires --model")
     args = p.parse_args(argv)
+    if (args.model is None) != (args.effort is None) or args.model is not None and not _MODEL_ID.fullmatch(args.model):
+        p.error("--model (full ID) and --effort must be given together")
     state_dir = args.state_dir
     if not state_dir.is_absolute() or not state_dir.is_dir():
         p.error("--state-dir must be an existing absolute directory")
@@ -233,7 +311,8 @@ def main(argv=None):
     if not Path(args.claude).is_absolute() or not args.cwd.is_dir() or args.max_runs < 1:
         p.error("invalid --claude, --cwd or --max-runs")
     status = run_cycle(state_dir, args.instance, args.claude, str(args.cwd),
-                       max_runs=None if args.continuous else args.max_runs)
+                       max_runs=None if args.continuous else args.max_runs,
+                       model=args.model, effort=args.effort)
     print(json.dumps({"status": status}))
     return 0 if status in ("SUCCESS", "PAUSED", "BUSY", "IDLE") else 1
 

@@ -56,6 +56,22 @@ reservation before reporting its outcome.
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
 
+### Pinning a model for one instance
+
+Add both `--model <full model ID>` and `--effort <level>` to that job's `argv`.
+Without them nothing changes. With them the adapter passes both flags, sets the
+effort, subagent-model, no-fast-mode, no-fallback and no-background-call
+variables for the child only, and:
+
+- returns `MODEL_BLOCKED` without reserving when a settings file sets one of
+  those variables differently or configures `fallbackModel`;
+- records a failure, switches the instance to `manual` and returns
+  `MODEL_MISMATCH` when a successful result's `modelUsage` is not exactly the
+  pinned ID. Check the run, then set `auto` again.
+
+This rests on the documented CLI options and has not been checked with a real
+`claude` run. Managed policy delivered outside local files is not inspected.
+
 ## Observe and stop
 
 ```sh
