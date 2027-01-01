@@ -23,7 +23,9 @@ class RunnerTests(unittest.TestCase):
                     generation=observed["state"]["generation"])
                 instruction = reserved["instruction"]
                 for required in ("no work is selected", "#1045", "#1416",
-                                 "active sessions", "incomplete discovery"):
+                                 "active sessions", "incomplete discovery", "INCOMPLETE",
+                                 "unresolved_issue_discovery.role_review_issue_numbers",
+                                 "verify each relevant original Issue", "no TASK or execution authority"):
                     self.assertIn(required, instruction)
                 generation = reserved["state"]["active"]["generation"]
                 runner.cycle_command(root, "claude-main", "success",
