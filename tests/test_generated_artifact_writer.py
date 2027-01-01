@@ -7,7 +7,7 @@ import unittest
 import urllib.request
 from unittest.mock import Mock, patch
 
-from tools.generated_artifact_writer import GitHubWriteApi, WritebackRejected, verified_writeback
+from tools.generated_artifact_writer import GitHubWriteApi, WritebackRejected, _extract_again, verified_writeback
 from tools.generated_artifact_contract import ArtifactRejected
 from tests.test_generated_artifact_contract import fixture, zip_bytes
 from tests.test_github_http_boundary import FixtureHTTPS
@@ -154,27 +154,35 @@ class GeneratedArtifactWriterTests(unittest.TestCase):
         )
 
     def test_dry_run_does_not_mutate_git(self):
-        result = self.invoke()
+        with patch("tools.generated_artifact_writer._extract_again") as extract:
+            result = self.invoke()
+            extract.assert_not_called()
         self.assertEqual(result["status"], "DRY_RUN")
         self.assertFalse(result["writes_performed"])
         self.assertEqual(result["target_head"], HEAD)
         self.assertEqual(self.api.mutation_count, 0)
 
     def test_write_is_exact_branch_nonforce_and_replay_noop(self):
-        result = self.invoke(dry_run=False)
-        self.assertEqual(result["status"], "COMMITTED")
-        self.assertEqual(result["new_head"], NEW_HEAD)
-        self.assertEqual(self.api.force_attempts, [False])
-        before = self.api.mutation_count
-        again = self.invoke(dry_run=False)
-        self.assertEqual(again["status"], "NO_OP_REPLAY")
-        self.assertFalse(again["writes_performed"])
-        self.assertEqual(self.api.mutation_count, before)
-        self.assertIs(again["ci_verified"], False)
+        with patch("tools.generated_artifact_writer._extract_again",
+                   wraps=_extract_again) as extract:
+            result = self.invoke(dry_run=False)
+            self.assertEqual(extract.call_count, 1)
+            self.assertEqual(result["status"], "COMMITTED")
+            self.assertEqual(result["new_head"], NEW_HEAD)
+            self.assertEqual(self.api.force_attempts, [False])
+            before = self.api.mutation_count
+            again = self.invoke(dry_run=False)
+            self.assertEqual(extract.call_count, 2)
+            self.assertEqual(again["status"], "NO_OP_REPLAY")
+            self.assertFalse(again["writes_performed"])
+            self.assertEqual(self.api.mutation_count, before)
+            self.assertIs(again["ci_verified"], False)
 
     def test_identical_current_generated_bytes_is_noop(self):
         api = FakeGitHub(self.files, unchanged=True)
-        result = self.invoke(api=api, dry_run=False)
+        with patch("tools.generated_artifact_writer._extract_again") as extract:
+            result = self.invoke(api=api, dry_run=False)
+            extract.assert_not_called()
         self.assertEqual(result["status"], "NO_OP")
         self.assertEqual(api.mutation_count, 0)
 
@@ -245,9 +253,14 @@ class GeneratedArtifactWriterTests(unittest.TestCase):
     def test_producer_payload_digest_mismatch_rejected_before_write(self):
         files = dict(self.files)
         files["dist/table.bin"] = b"not same"
-        with self.assertRaises(ArtifactRejected):
-            self.invoke(dry_run=False, zipdata=zip_bytes(files))
-        self.assertEqual(self.api.mutation_count, 0)
+        for dry_run, api in ((True, self.api), (False, self.api),
+                             (False, FakeGitHub(self.files, unchanged=True))):
+            with self.subTest(dry_run=dry_run, api=api):
+                with patch("tools.generated_artifact_writer._extract_again") as extract:
+                    with self.assertRaises(ArtifactRejected):
+                        self.invoke(dry_run=dry_run, api=api, zipdata=zip_bytes(files))
+                    extract.assert_not_called()
+                self.assertEqual(api.mutation_count, 0)
 
     def test_replay_spoofed_extra_source_diff_rejected(self):
         self.invoke(dry_run=False)
