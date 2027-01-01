@@ -309,9 +309,8 @@ def verified_writeback(
         observed_head=admission["expected_head"],
         existing_files=observed,
     )
-    verified = _extract_again(archive_bytes, manifest, policy["limits"]["max_file_bytes"])
-
     if target["head"] != admission["expected_head"]:
+        verified = _extract_again(archive_bytes, manifest, policy["limits"]["max_file_bytes"])
         if _replay_is_exact(api, admission, manifest, target["head"], observed, verified):
             return {**archive_plan, "status": "NO_OP_REPLAY", "writes_performed": False,
                     "target_head": target["head"], "ci_verified": False}
@@ -322,6 +321,7 @@ def verified_writeback(
     if dry_run:
         return {**archive_plan, "status": "DRY_RUN", "target_head": target["head"], "ci_verified": False}
 
+    verified = _extract_again(archive_bytes, manifest, policy["limits"]["max_file_bytes"])
     # Last observed head fence: create immutable Git objects against only that parent.
     commit_sha = _build_verified_commit(
         api, base_head=target["head"], base_tree=target["tree_sha"],
