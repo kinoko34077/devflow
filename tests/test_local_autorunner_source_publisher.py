@@ -18,66 +18,6 @@ SHA = "a" * 40
 OWNER = {"id": 79015263, "login": "kinoko34077"}
 
 
-class OwnerReleaseTests(unittest.TestCase):
-    def setUp(self):
-        self.pr = {"number": 1493, "body": "- Owning-Issue: #1416",
-                   "base": {"ref": "main"}, "merged_at": "2027-01-01T04:54:44Z"}
-        self.issue = {"number": 1416, "repository_url": publisher.API,
-                      "html_url": publisher.WEB + "/issues/1416",
-                      "user": OWNER, "author_association": "OWNER", "comments": 3}
-        self.release = self.comment(1, "RELEASED")
-        self.rows = [self.release]
-
-    def comment(self, cid, status, *, target=1493):
-        timestamp = f"2027-01-01T04:55:0{cid}Z"
-        return {"id": cid, "issue_url": publisher.API + "/issues/1416",
-                "html_url": publisher.WEB + f"/issues/1416#issuecomment-{cid}",
-                "user": OWNER, "author_association": "OWNER",
-                "body": f"[PR #{target}]({publisher.WEB}/pull/{target}) main `{SHA}`\n- Status: {status}\n",
-                "created_at": timestamp, "updated_at": timestamp}
-
-    def read(self, url):
-        if "/comments?" in url:
-            self.assertIn("since=", url)
-            return self.rows
-        self.assertEqual(url, publisher.API + "/issues/1416")
-        return self.issue
-
-    def test_release_with_unrelated_later_status(self):
-        self.rows.append(self.comment(2, "WAITING", target=1494))
-        self.assertEqual(publisher.owner_release(self.pr, SHA, self.read), 1)
-
-    def test_hidden_candidate_sha_never_substitutes_for_visible_sha(self):
-        self.release["body"] = (f"[PR 1493]({publisher.WEB}/pull/1493) main `{'b'*40}` "
-                                f"<!-- {SHA} -->\nStatus: RELEASED\n")
-        with self.assertRaises(manager.ReleaseError):
-            publisher.owner_release(self.pr, SHA, self.read)
-
-    def test_status_in_example_is_not_owner_release(self):
-        self.release["body"] = f"PR {publisher.WEB}/pull/1493 main {SHA}\n```text\nStatus: RELEASED\n```\n"
-        with self.assertRaises(manager.ReleaseError):
-            publisher.owner_release(self.pr, SHA, self.read)
-
-    def test_later_original_release_supersedes_earlier_edited_status(self):
-        self.release["updated_at"] = "2027-01-01T04:55:02Z"
-        self.rows.append(self.comment(3, "RELEASED"))
-        self.assertEqual(publisher.owner_release(self.pr, SHA, self.read), 3)
-
-    def test_same_pr_current_nonreleased_status(self):
-        self.rows.append(self.comment(2, "WAITING"))
-        with self.assertRaises(manager.ReleaseError):
-            publisher.owner_release(self.pr, SHA, self.read)
-
-    def test_untrusted_or_edited_release(self):
-        self.release["user"] = {"id": 1, "login": "kinoko34077"}
-        with self.assertRaises(manager.ReleaseError):
-            publisher.owner_release(self.pr, SHA, self.read)
-        self.release["user"] = OWNER
-        self.release["updated_at"] = "2027-01-01T04:55:09Z"
-        with self.assertRaises(manager.ReleaseError):
-            publisher.owner_release(self.pr, SHA, self.read)
-
-
 class FixedPublisherTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -175,8 +115,6 @@ class FixedPublisherTests(unittest.TestCase):
             (manager.ReleaseError("required independent review not declared"), 7),
             (manager.ReleaseError("formal source review unavailable"), 8),
             (manager.ReleaseError("required main-push workflow has not succeeded"), 11),
-            (manager.ReleaseError("current Owner RELEASED evidence unavailable"), 13),
-            (manager.ReleaseError("current Owner source not RELEASED or ambiguous"), 14),
             (manager.ReleaseError("required local Git or GitHub operation failed"), 15),
             (manager.ReleaseError("private unexpected output"), 3),
             (RuntimeError("private unexpected output"), 3),
@@ -202,7 +140,7 @@ class FixedPublisherTests(unittest.TestCase):
 
     def test_non_check_failure_preserves_legacy_exit_three(self):
         with mock.patch.object(manager, "status", side_effect=manager.ReleaseError(
-            "current Owner RELEASED evidence unavailable"
+            "unexpected Owner"
         )), redirect_stderr(StringIO()) as stderr:
             self.assertEqual(publisher.main(self.publisher_args("status")), 3)
         self.assertEqual(stderr.getvalue(), "AutoRunner source adoption held; existing runner retained.\n")
@@ -230,14 +168,7 @@ class FixedPublisherTests(unittest.TestCase):
                 return [pr]
             if "/git/commits/" in url:
                 return {"sha": merged, "tree": {"sha": tree}, "parents": [{"sha": self.initial}]}
-            if "/comments?" in url:
-                return [{"id": 1, "issue_url": publisher.API + "/issues/1416",
-                         "html_url": publisher.WEB + "/issues/1416#issuecomment-1",
-                         "body": f"{publisher.WEB}/pull/7 main {merged}\nStatus: RELEASED\n",
-                         "user": OWNER, "author_association": "OWNER",
-                         "created_at": "2027-01-01T04:55:00Z", "updated_at": "2027-01-01T04:55:00Z"}]
-            return {"number": 1416, "repository_url": publisher.API, "comments": 1,
-                    "user": OWNER, "author_association": "OWNER"}
+            raise AssertionError("no further GitHub read is needed: " + url)
         return merged, pr, read
 
     def test_actual_git_squash_delta_and_tree_are_bound_to_formal_proof(self):
@@ -249,8 +180,22 @@ class FixedPublisherTests(unittest.TestCase):
             manager, "github_gate"
         ) as ci:
             result = publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None))
-        self.assertEqual(result, {"sha": merged, "pr": 7, "review": 4, "owner": 1})
+        self.assertEqual(result, {"sha": merged, "pr": 7, "review": 4})
         ci.assert_called_once_with(Path("/gh"), merged)
+
+    def test_fixed_owner_profile_still_binds_the_owning_issue(self):
+        merged, pr, read = self.reviewed_fixture()
+        pr["base"]["repo"] = {"full_name": "kinoko34077/execution-coordinator", "id": 1389535500}
+        pr["html_url"] = "https://github.com/kinoko34077/execution-coordinator/pull/7"
+        with mock.patch.object(publisher.review, "_github_review_packet_with_reader",
+                               return_value=((pr, [], [], set()), read, None)), mock.patch.object(
+            publisher.review, "evaluate", return_value=publisher.review.ReadinessResult(True, "ready", 4)
+        ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)):
+            with self.assertRaisesRegex(manager.ReleaseError, "unexpected Owner"):
+                publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None),
+                                         repository="kinoko34077/execution-coordinator",
+                                         repository_id=1389535500, fixed_owner=162,
+                                         ci_gate=lambda *a: None)
 
     def test_unreviewed_squash_delta_cannot_reach_ci_or_publish(self):
         merged, pr, read = self.reviewed_fixture(mismatch=True)

@@ -16,17 +16,10 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.parse import quote
 
-from devflow_mapped_read.github_pages import iter_list_pages
 from tools import devflow_mcp_release_manager as release
 from tools import review_readiness as review
 from tools import pr_scope_source as scope
-from tools.control_semantic_postmerge_event import (
-    validate_pr_owner_metadata_event, _without_markdown_examples,
-)
-from tools.devflow_mcp_core import verify_observed_issue_identity
-from tools.github_issue_trust import is_trusted_issue_author
 from tools.local_autorunner_release import _fixed_file
 from tools.local_github_owner_observation import observe_local_owner_account
 from tools.pr_scope_effect import native_merged_receipt
@@ -36,7 +29,6 @@ API = "https://api.github.com/repos/" + REPO
 WEB = "https://github.com/" + REPO
 RUNNER = "tools/local_autorunner.py"
 ROOT_NAME = "autorunner-reviewed-releases"
-_STATUS = re.compile(r"^(?:- )?(?:Session-)?Status:[ \t]*([A-Z_]+)[ \t]*$", re.MULTILINE)
 
 # The fixed runner already persists the child exit code in its existing
 # per-job result/activity. Keep nonzero failure semantics and 3 for an
@@ -46,8 +38,7 @@ _STATUS = re.compile(r"^(?:- )?(?:Session-)?Status:[ \t]*([A-Z_]+)[ \t]*$", re.M
 #  4 host configuration/authority, 5 source scope/integrity, 6 source PR identity,
 #  7 independent review declaration, 8 formal review unavailable,
 #  9 unresolved review, 10 reviewed merge mismatch, 11 required CI,
-# 12 Owner identity/observation, 13 Owner RELEASED missing,
-# 14 current Owner RELEASED not established, 15 required operation unavailable.
+# 12 source outside the fixed Owner scope, 15 required operation unavailable.
 _CHECK_FAILURE_EXIT = {
     "protected runner release root unavailable": 4,
     "protected runner release entry redirected": 4,
@@ -82,15 +73,7 @@ _CHECK_FAILURE_EXIT = {
     "required workflow job evidence incomplete": 11,
     "invalid required workflow job evidence": 11,
     "required main-commit verification has not succeeded": 11,
-    "invalid PR Owner declaration": 12,
-    "non-devflow Owner": 12,
     "unexpected Owner": 12,
-    "untrusted Owner Issue": 12,
-    "Owner comment count unavailable": 12,
-    "Owner comment identity drift": 12,
-    "Owner comment observations incomplete": 12,
-    "current Owner RELEASED evidence unavailable": 13,
-    "current Owner source not RELEASED or ambiguous": 14,
     "required local Git or GitHub operation unavailable": 15,
     "required local Git or GitHub operation failed": 15,
     "invalid GitHub API response": 15,
@@ -126,73 +109,6 @@ def runner_entrypoint(root: Path, sha: str) -> Path:
     require(sorted(p.relative_to(tree).as_posix() for p in tree.rglob("*")) == ["tools", RUNNER],
             "release is not the fixed runner-only source scope")
     return _fixed_file(tree / RUNNER, "local_autorunner.py")
-
-
-def owner_release(pr: dict, merged_sha: str, get_json, *, repository=REPO, fixed_owner=None) -> int:
-    """Use existing Owner metadata and current relevant RELEASED comments only."""
-    api = "https://api.github.com/repos/" + repository
-    web = "https://github.com/" + repository
-    metadata = validate_pr_owner_metadata_event(
-        {"repository": {"full_name": repository, "default_branch": "main"},
-         "pull_request": pr}, repository, include_subject=True,
-    )
-    require(metadata.get("status") == "VALID", "invalid PR Owner declaration")
-    owner_repo, number = metadata["subject"].rsplit("#", 1)
-    number = int(number)
-    require(owner_repo == repository and (fixed_owner is None or number == fixed_owner), "unexpected Owner")
-    issue = get_json(f"{api}/issues/{number}")
-    verify_observed_issue_identity(issue, repository, number)
-    require(is_trusted_issue_author(issue), "untrusted Owner Issue")
-    count = issue.get("comments")
-    require(type(count) is int and count > 0, "Owner comment count unavailable")
-
-    merged_at = scope._time(pr["merged_at"])
-    # Actual merge is the earliest possible RELEASED record. No repeated
-    # download of the whole Owner history; exact PR/SHA matters, not unrelated prose.
-    since = quote(pr["merged_at"], safe="")
-    rows = {}
-    for page in iter_list_pages(
-        lambda page: (get_json(f"{api}/issues/{number}/comments?since={since}&per_page=100&page={page}"), None),
-        per_page=100, max_pages=count // 100 + 1,
-    ):
-        for comment in page.rows:
-            cid = comment.get("id")
-            require(type(cid) is int and cid not in rows, "Owner comment identity drift")
-            scope._comment_identity(comment, repository, number, cid)
-            rows[cid] = comment
-        if not page.has_next:
-            break
-    else:
-        raise release.ReleaseError("Owner comment observations incomplete")
-    relevant = []
-    for cid, comment in rows.items():
-        if not is_trusted_issue_author(comment):
-            continue
-        body = comment.get("body")
-        if not isinstance(body, str):
-            continue
-        pr_url = f"{web}/pull/{pr['number']}"
-        if pr_url not in body or merged_sha not in body:
-            continue
-        visible = _without_markdown_examples(body)
-        # Existing RELEASED records may put the exact SHA in one inline code
-        # span. Preserve only that literal token, never raw hidden text.
-        sha_text = _without_markdown_examples(body, keep_inline_code=lambda value: value == merged_sha)
-        if (not re.search(re.escape(pr_url) + r"(?![0-9])", visible)
-                or not re.search(r"(?<![0-9a-f])" + re.escape(merged_sha) + r"(?![0-9a-f])", sha_text)):
-            continue
-        statuses = _STATUS.findall(visible)
-        if not statuses:
-            continue
-        created, edited = scope._time(comment["created_at"]), scope._time(comment["updated_at"])
-        # A later original decision for this exact source can supersede an
-        # older edited/ambiguous record. Only the current matched status matters.
-        relevant.append((max(created, edited), cid, statuses,
-                         created == edited and created >= merged_at))
-    require(bool(relevant), "current Owner RELEASED evidence unavailable")
-    _, cid, statuses, original = max(relevant, key=lambda row: (row[0], row[1]))
-    require(original and statuses == ["RELEASED"], "current Owner source not RELEASED or ambiguous")
-    return cid
 
 
 def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, repository_id=1385584542, fixed_owner=None, ci_gate=None) -> dict:
@@ -244,8 +160,11 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, 
     require(git(repo, "merge-tree", "--write-tree", parent, head) == tree,
             "real first-parent merge tree mismatch")
     (ci_gate or release.github_gate)(gh, sha)
-    cid = owner_release(pr, sha, get_json, repository=repository, fixed_owner=fixed_owner)
-    return {"sha": sha, "pr": number, "review": decision.matched_review_id, "owner": cid}
+    # Review, the exact merged delta and main CI admit the source. A separate
+    # per-PR release record is not required; release holds stop an update.
+    if fixed_owner is not None:
+        require(review._single_field(body, "Owning-Issue")[0] == f"#{fixed_owner}", "unexpected Owner")
+    return {"sha": sha, "pr": number, "review": decision.matched_review_id}
 
 
 def promote(*, root: Path, repo: Path, fallback: Path, fallback_sha: str,
