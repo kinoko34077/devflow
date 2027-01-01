@@ -740,6 +740,11 @@ contain a **minimum viable recovery packet**:
    available, explain the exact external decision/support escalation or
    accepted HOLD condition, not a fictitious workaround.
 
+When the only thing left is a normal physical-device operation or human
+perception, and the required machine checks have passed, do not hold the work:
+apply the provisional acceptance of [#1213](https://github.com/kinoko34077/devflow/issues/1213),
+which states its conditions and exclusions.
+
 A task's rejected **operation** is not the same as a rejected **goal**.
 Apply the global replanning choices `CONTINUE / CHANGE_PATH / SPLIT / HOLD /
 STOP` to the narrowest affected scope and preserve independent admitted
