@@ -35,6 +35,30 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 
 3. The existing launcher calls `python -B -m tools.local_autorunner tick --state-dir <state>`.
 
+### Keeping the adapter's source on `main` (optional)
+
+A merged adapter change reaches this job only after its source checkout moves.
+The existing release publisher below covers `tools/local_autorunner.py` alone,
+so the adapter is updated by git. Add this job **before** the cycle job, with
+`<source clone>` as the cycle job's `cwd`:
+
+```json
+{"id": "adapter-source", "enabled": true,
+ "schedule": {"type": "interval", "minutes": 3},
+ "cwd": "<source clone>", "timeout_minutes": 5,
+ "argv": ["<absolute git executable>", "pull", "--ff-only", "origin", "main"]}
+```
+
+- One tick runs due jobs in list order under one lock, so the source does not
+  change while a turn that this tick started is running.
+- `<source clone>` is used for nothing else: on `main`, without local changes,
+  and not the checkout the turn works in. Do not use a checkout whose runner
+  file is pinned by a fixed unit.
+- A failed or non-fast-forward pull is recorded as `FAILED` and leaves the
+  previous source in place; the cycle job still runs it.
+- Adding this job means that whatever is merged to `main` runs unattended at the
+  next tick. That is the operator's decision.
+
 The fixed-job example deliberately runs one turn. AutoRunner's timeout can
 kill a running turn; the next tick records that run as failed and goes on. On Windows the adapter joins
 a kill-on-close Job Object, so that its child processes end with it. If it could not
