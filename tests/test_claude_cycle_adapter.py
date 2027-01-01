@@ -38,6 +38,64 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
     def state(self):
         return runner.cycle_command(self.root, "claude", "status")["state"]
 
+    def run_pinned(self, used, settings=None):
+        seen = []
+        stdout = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                             "modelUsage": {name: {} for name in used}})
+
+        def launch(argv, cwd, env):
+            seen.append((argv, env))
+            return 0, stdout, ""
+
+        path = self.root / "settings.json"
+        path.write_text(json.dumps(settings or {}), encoding="utf-8")
+        with patch.object(adapter, "_settings_paths", return_value=[path]):
+            status = adapter.run_cycle(
+                self.root, "claude", "/bin/claude", str(self.root), launch=launch,
+                auth_check=lambda *_: True, model="claude-sonnet-5-6", effort="low")
+        return status, seen
+
+    def test_pin_sets_flags_and_child_environment(self):
+        status, seen = self.run_pinned(["claude-sonnet-5-6"])
+        self.assertEqual(status, "SUCCESS")
+        argv, env = seen[0]
+        self.assertEqual(argv[-4:], ["--model", "claude-sonnet-5-6", "--effort", "low"])
+        self.assertEqual(env["CLAUDE_CODE_EFFORT_LEVEL"], "low")
+        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-sonnet-5-6")
+
+    def test_pin_mismatch_records_failure_and_pauses(self):
+        for used in ([], ["claude-opus-5-6"], ["claude-sonnet-5-6", "claude-haiku-5-5"]):
+            with self.subTest(used=used):
+                runner.cycle_command(self.root, "claude", "mode", participation="auto")
+                self.assertEqual(self.run_pinned(used)[0], "MODEL_MISMATCH")
+                state = self.state()
+                self.assertEqual((state["mode"], state["active"], state["last"]["outcome"]),
+                                 ("manual", None, "FAILURE"))
+
+    def test_pin_conflicting_settings_block_before_reservation(self):
+        for settings in ({"fallbackModel": ["claude-haiku-5-5"]},
+                         {"env": {"CLAUDE_CODE_EFFORT_LEVEL": "max"}},
+                         {"maxEffortLevel": "none"},
+                         {"modelSettings": {"claude-sonnet-5-6": {"maxEffortLevel": "none"}}}):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.run_pinned([], settings), ("MODEL_BLOCKED", []))
+                self.assertEqual(self.state()["generation"], 0)
+
+    def test_pin_allows_a_cap_at_or_above_the_requested_effort(self):
+        self.assertEqual(self.run_pinned(["claude-sonnet-5-6"], {"maxEffortLevel": "low"})[0], "SUCCESS")
+        self.assertTrue(adapter._capped({"maxEffortLevel": "high"}, "claude-sonnet-5-6", "max"))
+        exempt = {"maxEffortLevel": "low",
+                  "modelSettings": {"claude-sonnet-4-5": {"maxEffortLevel": "max"}}}
+        self.assertFalse(adapter._capped(exempt, "claude-sonnet-4-5", "high"))
+        dated = {"modelSettings": {"claude-sonnet-4-5": {"maxEffortLevel": "low"}}}
+        self.assertTrue(adapter._capped(dated, "claude-sonnet-4-5-20250929", "high"))
+
+    def test_pin_requires_both_full_model_and_effort(self):
+        for pin in ({"model": "claude-sonnet-5-6"}, {"effort": "low"},
+                    {"model": "sonnet", "effort": "low"}):
+            with self.subTest(pin=pin), self.assertRaises(ValueError):
+                self.run_cycle(**pin)
+
     def test_success_counts_and_passes_only_shared_instruction(self):
         self.assertEqual(self.run_cycle(OK), "SUCCESS")
         self.assertEqual(self.state()["linear_completed"], 1)
