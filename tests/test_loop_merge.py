@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import sys
 import unittest
 from unittest import mock
@@ -99,6 +100,14 @@ class LoopMergeTests(unittest.TestCase):
     def test_shell_syntax_in_the_instance_withholds_the_command(self):
         for instance in ("a;id", "a b", "a$x", "a*"):
             self.assertIsNone(adapter._merge_command("o/r", instance, "/tmp/elsewhere"))
+
+    def test_body_lines_the_instruction_names_pass_the_review_gate(self):
+        instruction = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")[0]
+        body = "\n".join(re.findall(r"`(- [^`]+)`", instruction))
+        result = loop_merge.review_readiness.evaluate(
+            {"body": body, "head": {"sha": "a" * 40}}, [], [], verified_codex_ids=set())
+        # Only the review itself is still missing.
+        self.assertEqual(result.reason, "No formal review provenance found", body)
 
     def test_command_names_the_runners_interpreter(self):
         command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
