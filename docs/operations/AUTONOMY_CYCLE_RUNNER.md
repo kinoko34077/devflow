@@ -146,11 +146,6 @@ review is not enough on its own:
   idle results, request `--event reassess`: `idle` never advances the count that
   would otherwise bring the reassessment.
 
-Edit a PR's title or body before pushing, not right after. The edit can fail
-`pr-owner-metadata` with `REQUIRE_NATIVE_RECHECK`, which only an ordinary push
-clears ([CI_VERIFICATION_PLAN](../spec/CI_VERIFICATION_PLAN.md)), and that push
-needs a new review.
-
 The state lives in the container. After the container is reclaimed, the old
 reservation can no longer be seen. Before registering again, check the owning
 Issue's Execution Sessions, claims and results for unfinished work or an unknown
