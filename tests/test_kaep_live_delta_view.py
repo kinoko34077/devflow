@@ -244,7 +244,8 @@ class LiveDeltaTests(unittest.TestCase):
                     "intent": "ANALYZE", "reply_observation": reply}
         output = {"status": "PARTIAL_UNKNOWN", "has_unknown_work": True,
                   "rows": [row(1, "PENDING_REPLY"), row(2, "ANSWER_OBSERVED"),
-                           row(3, "PENDING_REPLY")]}
+                           row(3, "PENDING_REPLY"), row(4, "ACK_OBSERVED"),
+                           row(5, "BLOCKED_OBSERVED")]}
         out = io.StringIO()
         with mock.patch.object(live, "read_live_candidates", return_value=output), \
                 mock.patch("sys.stdout", out):
@@ -252,8 +253,8 @@ class LiveDeltaTests(unittest.TestCase):
                             "--pending-brief"])
         lines = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(rc, 2)
-        self.assertEqual([line["source_comment_id"] for line in lines[:-1]], [3, 1])
-        self.assertEqual(lines[-1], {"status": "PARTIAL_UNKNOWN", "pending_observed": 2,
+        self.assertEqual([line["source_comment_id"] for line in lines[:-1]], [5, 4, 3, 1])
+        self.assertEqual(lines[-1], {"status": "PARTIAL_UNKNOWN", "pending_observed": 4,
                                      "has_unknown_work": True})
 
 
