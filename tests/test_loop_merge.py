@@ -11,7 +11,7 @@ SIGNED = "Signed: Claude Code headless claude-main run-1"
 
 
 def pr(**over):
-    value = {"state": "open", "draft": False, "base": {"ref": "main"}, "body": SIGNED,
+    value = {"state": "open", "draft": False, "base": {"ref": "main", "sha": "b" * 40}, "body": SIGNED,
              "head": {"sha": SHA, "ref": "claude/x", "repo": {"full_name": "o/r"}}}
     value.update(over)
     return value
@@ -20,7 +20,7 @@ def pr(**over):
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
                   files=("docs/a.md",), status="modified",
-                  mode="100644", threads=(), ready_again=True):
+                  mode="100644", threads=(), ready_again=True, comparison_base="b" * 40):
         calls = []
 
         def run(argv):
@@ -42,8 +42,12 @@ class LoopMergeTests(unittest.TestCase):
                     for i, n in enumerate(loop_merge.REQUIRED_CHECKS)]}
             if "/git/trees/" in argv[0]:
                 return {"truncated": False, "tree": [{"path": f, "mode": mode} for f in files]}
+            if "/compare/" in argv[0]:
+                self.assertTrue(argv[0].endswith("b" * 40 + "..." + SHA))
+                return {"base_commit": {"sha": comparison_base},
+                        "files": [{"filename": f, "status": status} for f in files]}
             if "/files" in argv[0]:
-                return [{"filename": f, "status": status} for f in files]
+                self.fail("Mutable pull file list must not be used")
             return {}
 
         packet = ((pull or pr(), [], [], {7}), None, None)
@@ -65,6 +69,7 @@ class LoopMergeTests(unittest.TestCase):
     def test_refuses_everything_else(self):
         cases = [
             {"ready": False}, {"matched": None}, {"check": "failure"},
+            {"comparison_base": "c" * 40}, {"pull": pr(base={"ref": "main"})},
             {"files": (".github/workflows/x.yml",)}, {"files": ("tools/a.py",)}, {"files": ("tests/test_a.py",)}, {"status": "renamed"}, {"mode": "120000"},
             {"pull": pr(body=SIGNED.replace("claude-main", "claude-other"))},
             {"pull": pr(draft=True)}, {"pull": pr(body="unsigned")},

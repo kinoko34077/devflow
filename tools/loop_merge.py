@@ -62,7 +62,16 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
                  and (c.get("app") or {}).get("slug") == "github-actions"]
         if not found or max(found, key=lambda c: c["id"]).get("conclusion") != "success":
             reasons.append("CHECK_NOT_PASSED:" + name)
-    files = run([root + "/pulls/" + str(number) + "/files?per_page=100"])
+    # Pull files are mutable even after the review packet was read. Compare
+    # immutable commits using the same three-dot semantics as a pull request.
+    base = str((pr.get("base") or {}).get("sha") or "")
+    if not all(len(v) == 40 and all(c in "0123456789abcdef" for c in v) for v in (base, sha)):
+        return sha, reasons + ["INVALID_COMPARISON"]
+    comparison = run([root + "/compare/" + base + "..." + sha])
+    if ((comparison.get("base_commit") or {}).get("sha") != base
+            or not isinstance(comparison.get("files"), list)):
+        return sha, reasons + ["INVALID_COMPARISON"]
+    files = comparison["files"]
     # Removed and renamed files are refused with everything else.
     if not files or len(files) >= 100 or any(
             f.get("status") not in ("added", "modified")
