@@ -1,3 +1,7 @@
+import os
+import contextlib
+import io
+import json
 import subprocess
 from pathlib import Path
 import tempfile
@@ -92,6 +96,81 @@ class NativeSource(unittest.TestCase):
         with self.assertRaises(release.ReleaseError):
             self.prepare(self.first)
         self.assertFalse(list(self.stage.iterdir()))
+
+    def test_atomic_native_selected_and_no_change(self):
+        root = Path(self.temp.name) / ds.ROOT_NAME
+        root.mkdir(mode=0o700)
+        for path in self.current.rglob("*"):
+            if path.is_file():
+                path.chmod(0o600)
+        digest = release.release_tree_digest(self.current)
+        (self.repo / ds.NATIVE_PATHS[1]).write_text("new")
+        changed = self.commit("change")
+        old_umask = os.umask(0o077)
+        try:
+            with patch.object(release, "trusted_main", return_value=changed), patch.object(
+                ds, "reviewed_merge", side_effect=lambda repo, sha, gh, readers: {"sha": sha}
+            ) as proof:
+                kwargs = dict(root=root, repo=self.repo, fallback=self.current,
+                              fallback_sha=self.first, fallback_digest=digest, gh=Path("/gh"),
+                              readers=(None, None))
+                result = ds.check(**kwargs)
+                self.assertEqual(result["source"], "VERIFIED_RELEASE")
+                self.assertEqual(result["accepted_head"], changed)
+                self.assertEqual(result["update_status"], "ACTIVATED")
+                self.assertEqual(result["files"][ds.NATIVE_PATHS[1]]["sha256"],
+                                 __import__("hashlib").sha256(b"new").hexdigest())
+                self.assertEqual(proof.call_count, 1)
+                next_result = ds.check(**kwargs)
+                self.assertEqual(next_result["update_status"], "UP_TO_DATE")
+                self.assertEqual(proof.call_count, 1)
+                before = release.read_marker(root)
+                (self.repo / ds.NATIVE_PATHS[2]).write_text("unapproved")
+                latest = self.commit("unapproved")
+                with patch.object(release, "trusted_main", return_value=latest), patch.object(
+                    ds, "reviewed_merge", side_effect=release.ReleaseError("missing review")
+                ):
+                    held = ds.check(**kwargs)
+                self.assertEqual(held["update_status"], "HELD")
+                self.assertEqual(held["accepted_head"], changed)
+                self.assertEqual(release.read_marker(root), before)
+                release.record_rollback_epoch(root, "LEGACY")
+                with self.assertRaises(release.ReleaseError):
+                    ds.check(**kwargs)
+                release.complete_rollback_epoch(root)
+                release.rollback(root, self.current / ds.NATIVE_PATHS[1],
+                                 check_entrypoint=lambda r, sha: ds.private_tree(r / "releases" / sha))
+                held = ds.check(**kwargs)
+                self.assertEqual(held["source"], "FIXED_FALLBACK")
+                self.assertEqual(held["accepted_head"], self.first)
+                self.assertTrue(release.updates_held(root))
+        finally:
+            os.umask(old_umask)
+
+    def test_status_uses_fixed_private_root_and_pinned_fallback(self):
+        root = Path(self.temp.name) / ds.ROOT_NAME
+        root.mkdir(mode=0o700)
+        for path in self.current.rglob("*"):
+            if path.is_file():
+                path.chmod(0o600)
+        digest = release.release_tree_digest(self.current)
+        args = ["status", "--root", str(root), "--repo", str(self.repo),
+                "--fallback", str(self.current), "--fallback-sha", self.first,
+                "--fallback-tree-sha256", digest]
+        old = os.umask(0o077)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(ds.main(args), 0)
+            receipt = json.loads(out.getvalue())
+            self.assertEqual(receipt["accepted_head"], self.first)
+            self.assertEqual(receipt["source"], "FIXED_FALLBACK")
+            self.assertEqual(set(receipt["files"]), set(ds.NATIVE_PATHS))
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ds.main(args[:-1] + ["0"*64]), 3)
+            self.assertIsNone(release.read_marker(root))
+        finally:
+            os.umask(old)
 
     def test_native_profile_fixed(self):
         with patch.object(ds.formal, "reviewed_merge", return_value={}) as proof:
