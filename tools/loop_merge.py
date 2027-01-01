@@ -86,8 +86,8 @@ _THREADS = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repo
 _RESOLVE = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
 
 
-def _resolve_codex_threads(repository, number, run):
-    """Close the reviewer's own open findings once its review of the head is clean.
+def _open_codex_threads(repository, number, run):
+    """Ids of the reviewer's own open findings, to close once its review of the head is clean.
 
     An open thread blocks the merge, and the turn has no way to close one. Threads
     opened by anyone else stay, and GitHub then refuses the merge.
@@ -95,7 +95,7 @@ def _resolve_codex_threads(repository, number, run):
     owner, name = repository.split("/", 1)
     query = ["graphql", "-f", "query=" + _THREADS, "-f", "owner=" + owner,
              "-f", "name=" + name, "-F", "number=" + str(number)]
-    after = []
+    after, ids = [], []
     while True:
         threads = run(query + after)["data"]["repository"]["pullRequest"]["reviewThreads"]
         for thread in threads["nodes"]:
@@ -103,9 +103,9 @@ def _resolve_codex_threads(repository, number, run):
             author = (first[0]["author"] or {}) if first else {}
             if (not thread["isResolved"] and author.get("__typename") == "Bot"
                     and author.get("login") == "chatgpt-codex-connector"):
-                run(["graphql", "-f", "query=" + _RESOLVE, "-f", "id=" + thread["id"]])
+                ids.append(thread["id"])
         if not threads["pageInfo"]["hasNextPage"]:
-            return
+            return ids
         after = ["-f", "after=" + threads["pageInfo"]["endCursor"]]
 
 
@@ -113,7 +113,13 @@ def merge(repository, instance, number, *, run=_gh, readers=None):
     sha, reasons = blockers(repository, instance, number, run=run, readers=readers)
     if reasons:
         return {"verdict": "BLOCK", "reasons": reasons, "head": sha}
-    _resolve_codex_threads(repository, number, run)
+    threads = _open_codex_threads(repository, number, run)
+    # Judge again after listing: a push or review in between must not have its
+    # findings resolved under the earlier verdict.
+    if threads and blockers(repository, instance, number, run=run, readers=readers) != (sha, []):
+        return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
+    for thread in threads:
+        run(["graphql", "-f", "query=" + _RESOLVE, "-f", "id=" + thread])
     # A neutral message: a closing keyword must not close an Issue on merge.
     run(["repos/%s/pulls/%d/merge" % (repository, number), "-X", "PUT",
          "-f", "merge_method=squash", "-f", "sha=" + sha,
