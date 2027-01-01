@@ -20,18 +20,27 @@ jobs:
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: test "$BASE_REF" = main
-      - name: Checkout base-side admission implementation
+      - name: Require a verify run newer than any base retarget
         if: github.event.action == 'edited'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: trusted-base
-          persist-credentials: false
-      - name: Validate retained native code-check evidence
-        if: github.event.action == 'edited'
-        working-directory: trusted-base
-        run: python -I -B tools/ci_metadata_edit_gate.py --base-root "$GITHUB_WORKSPACE/trusted-base"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # verify is required on its own and is bound to the head, so a body or
+        # title edit needs no re-assessment. Only a retarget can make it stale.
+        run: |
+          # A run's created_at survives job re-runs, which keep the old merge
+          # candidate; only a push or reopen creates a newer run.
+          verified=$(gh api "repos/$REPO/actions/workflows/project-sync-tests.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" \
+            --jq '[.workflow_runs[] | select(any(.pull_requests[]; .number == (env.PR | tonumber))) | .created_at] | max // ""')
+          retargeted=$(gh api --paginate "repos/$REPO/issues/$PR/timeline?per_page=100" \
+            --jq '.[] | select(.event == "base_ref_changed") | .created_at' | sort | tail -n 1)
+          test -z "$retargeted" && exit 0
+          if [[ ! "$verified" > "$retargeted" ]]; then
+            echo "::error::Base changed after the last verify run; push or reopen to verify again."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: candidate
