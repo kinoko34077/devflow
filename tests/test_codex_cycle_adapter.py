@@ -370,6 +370,28 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         self.assertEqual(self.retained("actual-discovery", result, advisory=False, discovery=True)["status"],
                          "UNKNOWN")
 
+    def test_discovery_reassessment_during_probe_does_not_reserve(self):
+        from tools import codex_cycle_adapter as adapter
+        self.prepared = "Public Owner context only."
+        self.settings("success")
+        before = self.state_now()
+        probe = adapter._probe_native_status
+        def concurrent_reassessment(*args):
+            result = probe(*args)
+            self.due()
+            return result
+        with patch.object(adapter, "_probe_native_status", side_effect=concurrent_reassessment):
+            denied = self.invoke("discovery-kind-race", advisory_discovery=True)
+        self.assertEqual(denied["status"], "KIND_CHANGED")
+        self.assertEqual(denied["next_kind"], "REASSESS")
+        self.assertIsNone(self.state_now()["active"])
+        self.assertEqual(self.state_now()["generation"], before["generation"])
+        self.assertTrue(self.state_now()["reassess"])
+        self.assertEqual(self.calls(), ["probe"])
+        self.assertEqual(self.grants, [])
+        self.assertFalse((self.state / ("codex-native-attempt-" +
+                         hashlib.sha256(b"discovery-kind-race").hexdigest())).exists())
+
     def test_discovery_wrong_kind_hold_and_tool_activity(self):
         self.prepared = "Public Owner context only."
         self.settings("idle")

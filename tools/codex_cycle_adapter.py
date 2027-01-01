@@ -505,9 +505,9 @@ def run_authorized_source_once(
         return {"status": "REASSESS_NOT_DUE"}
     if advisory_discovery and observed["next_kind"] != "LINEAR":
         return {"status": "LINEAR_NOT_DUE"}
-    # At the observed generation, due REASSESS cannot become LINEAR without
-    # a new reservation (generation advances). The existing begin CAS owns
-    # that selection; no second state mechanism is needed.
+    # An explicit reassessment can change the kind without advancing generation.
+    # The existing begin CAS must also check an advisory's required kind; no
+    # second state mechanism or reservation recovery on a pre-effect race.
     # The local subscription route must not inherit an alternate API/token provider.
     if any(os.environ.get(name) for name in (
             "ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE")):
@@ -515,15 +515,13 @@ def run_authorized_source_once(
     reason = _ordinary_luna_block_reason(_probe_native_status(codex, state_dir))
     if reason is not None:
         return {"status": "USAGE_MODEL_BLOCKED", "reason": reason}
+    expected_kind = ("REASSESS" if advisory_reassessment else
+                     "LINEAR" if advisory_discovery else None)
     reserved = runner.cycle_command(state_dir, instance, "begin",
-                                    run_id=run_id, generation=generation)
+                                    run_id=run_id, generation=generation, expected_kind=expected_kind)
     if reserved["status"] != "RESERVED":
         return reserved
     active_generation = reserved["state"]["active"]["generation"]
-    if ((advisory_reassessment and reserved["kind"] != "REASSESS")
-            or (advisory_discovery and reserved["kind"] != "LINEAR")):
-        return {"status": "UNKNOWN_RESERVED", "run_id": run_id,
-                "generation": active_generation}
     if advisory_reassessment:
         instructions = ("\nRead-only reassessment only: do not use tools or inspect local files. "
                         "Use the supplied exact evidence to return your decision and reasons as text. "

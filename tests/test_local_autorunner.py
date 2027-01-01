@@ -529,6 +529,24 @@ class AutonomyCycleTests(unittest.TestCase):
         self.assertEqual(stale["status"], "STALE")
         self.assertEqual(state["linear_completed"], 1)
 
+    def test_expected_kind_rejects_reassessment_race_without_reservation(self):
+        state, _ = runner.cycle_transition(None, "mode", participation="auto", draw=lambda: 3)
+        before = state["generation"]
+        state, _ = runner.cycle_transition(state, "reassess")
+        current, result = runner.cycle_transition(
+            state, "begin", run_id="stale-linear", generation=before, expected_kind="LINEAR")
+        self.assertEqual(result, {"status": "KIND_CHANGED", "next_kind": "REASSESS"})
+        self.assertEqual(current, state)
+        self.assertIsNone(current["active"])
+        self.assertTrue(current["reassess"])
+        self.assertEqual(current["generation"], before)
+        current, result = runner.cycle_transition(
+            state, "begin", run_id="actual-review", generation=before, expected_kind="REASSESS")
+        self.assertEqual(result["status"], "RESERVED")
+        self.assertEqual(current["active"]["kind"], "REASSESS")
+        with self.assertRaises(ValueError):
+            runner.cycle_transition(state, "status", expected_kind="LINEAR")
+
     def test_thresholds_are_selected_after_reassessment(self):
         for limit in range(3, 9):
             with self.subTest(limit=limit):
