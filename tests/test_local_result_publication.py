@@ -105,10 +105,12 @@ class LocalResultPublicationTests(unittest.TestCase):
                                cwd=cwd, check=True)
             if argv[-1] == ".sha":
                 return self.base.encode()
+            if "state=all" in argv[-1] or "matching-refs" in argv[-1]:
+                return b"[]"
             calls.append(argv)
             return json.dumps({"number": 7}).encode()
 
-        result = publication.publish(str(self.root), "HEAD", "o/r", 541, run=run)
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541, head, run=run)
         self.assertEqual((result["verdict"], result["pull_request"]), ("PUBLISHED", 7))
         self.assertEqual(calls[0][-2:], ["https://github.com/o/r.git",
                                          head + ":refs/heads/claude/direct-" + head[:12]])
@@ -117,15 +119,62 @@ class LocalResultPublicationTests(unittest.TestCase):
         self.assertIn("title=Fix a", calls[1])
         self.assertIn(SIGNED, calls[1][-1])
 
+    def test_unreviewed_head_and_moved_main_are_not_pushed(self):
+        self.git("checkout", "-q", "-b", "work")
+        self.commit({"tools/a.py": "x = 2\n"})
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.commit({"tools/m.py": "z = 1\n"})
+        main = self.git("rev-parse", "HEAD")
+
+        def run(argv, cwd):
+            if "state=all" in argv[-1] or "matching-refs" in argv[-1]:
+                return b"[]"
+            if argv[-1] != ".sha":
+                self.fail("must not run")
+            return main.encode()
+
+        stale = publication.publish(str(self.root), head, "o/r", 541, head, run=run)
+        self.assertEqual(stale["reasons"], ["BASE_NOT_ANCESTOR"])
+        unread = publication.publish(str(self.root), head, "o/r", 541, self.base, run=run)
+        self.assertEqual(unread["reasons"], ["NOT_REVIEWED_HEAD"])
+
+    def test_earlier_attempt_is_read_back_and_never_written_over(self):
+        self.commit({"tools/a.py": "x = 2\n"})
+        head = self.git("rev-parse", "HEAD")
+        exact = {"number": 9, "base": {"ref": "main"},
+                 "head": {"sha": head, "repo": {"full_name": "o/r"}}}
+        other = {**exact, "head": {"sha": self.base, "repo": {"full_name": "o/r"}}}
+        name = "refs/heads/claude/direct-" + head[:12]
+        ref = [{"ref": name, "object": {"sha": head}}]
+        moved = [{"ref": name, "object": {"sha": self.base}}]
+        for pulls, refs, expected in (([exact], ref, "PUBLISHED"), ([other], ref, "BLOCK"),
+                                      ([exact, exact], ref, "BLOCK"), ([], ref, "BLOCK"),
+                                      ([exact], moved, "BLOCK"), ([exact], [], "PUBLISHED")):
+            with self.subTest(expected=expected, pulls=len(pulls)):
+                def run(argv, cwd):
+                    # Reads only: a moved main is irrelevant once the PR exists.
+                    if "state=all" in argv[-1]:
+                        return json.dumps(pulls).encode()
+                    if "matching-refs" in argv[-1]:
+                        return json.dumps(refs).encode()
+                    self.fail("must not write")
+
+                result = publication.publish(str(self.root), head, "o/r", 541, head, run=run)
+                self.assertEqual(result["verdict"], expected)
+
     def test_blocked_result_is_not_pushed(self):
         self.commit({"tools/a.py": TOKEN + "\n"})
         def run(argv, cwd):
+            if "state=all" in argv[-1] or "matching-refs" in argv[-1]:
+                return b"[]"
             if argv[-1] != ".sha":
                 self.fail("must not run")
             return self.base.encode()
 
-        result = publication.publish(str(self.root), "HEAD", "o/r", 541, run=run)
-        self.assertEqual(result["verdict"], "BLOCK")
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541,
+                                     self.git("rev-parse", "HEAD"), run=run)
+        self.assertEqual(result["reasons"], ["TOKEN"])
 
 
 if __name__ == "__main__":

@@ -88,7 +88,7 @@ publisher that holds GitHub write access can check them and open a draft PR:
 ```sh
 python -B -m tools.local_result_publication check --cwd <checkout>
 python -B -m tools.local_result_publication publish --cwd <checkout> \
-  --repository <owner>/<name> --issue <owning issue>
+  --repository <owner>/<name> --issue <owning issue> --reviewed-head <full SHA>
 ```
 
 Every published commit must be linear and signed, change only
@@ -100,6 +100,11 @@ exactly the checked commit to `claude/direct-<sha>`. Run it from trusted code,
 not from the checkout; its own global Git configuration is trusted. The
 patterns cannot recognize arbitrary private text, and a `PASS` is neither review
 nor acceptance: required CI, independent review and merge rules still apply.
+`--reviewed-head` names the exact commit that someone other than its author has
+read for private text. The caller must also match that commit to the turn it
+retained (run ID and generation); the signature line alone does not prove it.
+Before writing, `publish` reads the branch and its PRs: one exact PR is only
+reported, and anything partial or different is `HOLD_EARLIER_ATTEMPT`.
 Nothing runs it automatically, and it adds no permission to a turn.
 
 The adapter requires an existing `claude.ai` subscription login. API key or
