@@ -126,25 +126,51 @@ class LocalResultPublicationTests(unittest.TestCase):
         self.assertIn("title=Fix a", calls[1])
         self.assertIn(SIGNED, calls[1][-1])
 
-    def test_unreviewed_head_and_moved_main_are_not_pushed(self):
-        self.git("checkout", "-q", "-b", "work")
+    def test_unreviewed_head_is_not_pushed(self):
         self.commit({"tools/a.py": "x = 2\n"})
-        head = self.git("rev-parse", "HEAD")
-        self.git("checkout", "-q", "main")
-        self.commit({"tools/m.py": "z = 1\n"})
-        main = self.git("rev-parse", "HEAD")
 
         def run(argv, cwd):
-            if "state=all" in argv[-1] or "matching-refs" in argv[-1]:
-                return b"[]"
-            if argv[-1] != ".sha":
-                self.fail("must not run")
-            return main.encode()
+            self.fail("must not run")
 
-        stale = publication.publish(str(self.root), head, "o/r", 541, head, run=run)
-        self.assertEqual(stale["reasons"], ["BASE_NOT_ANCESTOR"])
-        unread = publication.publish(str(self.root), head, "o/r", 541, self.base, run=run)
+        unread = publication.publish(str(self.root), "HEAD", "o/r", 541, self.base, run=run)
         self.assertEqual(unread["reasons"], ["NOT_REVIEWED_HEAD"])
+
+    def test_head_behind_a_moved_main_is_published_after_checking_all_it_adds(self):
+        with tempfile.TemporaryDirectory() as remote:
+            subprocess.run(["git", "clone", "-q", str(self.root), remote], check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=noreply@anthropic.com",
+                            "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty",
+                            "-m", "merged elsewhere"], cwd=remote, check=True)
+            main = subprocess.run(["git", "rev-parse", "HEAD"], cwd=remote, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            pushed = []
+
+            def run(argv, cwd):
+                if "state=all" in argv[-1] or "matching-refs" in argv[-1]:
+                    return b"[]"
+                if argv[-1] == ".sha":
+                    return main.encode()
+                if argv[1] == "fetch":
+                    # The destination's main, which the checkout has never seen.
+                    return publication._run([*argv[:-2], remote, argv[-1]], cwd)
+                if argv[0] == "git":
+                    pushed.append(argv)
+                    return b""
+                return json.dumps({"number": 8}).encode()
+
+            self.commit({"tools/a.py": "x = 2\n"})
+            result = publication.publish(str(self.root), "HEAD", "o/r", 541,
+                                         self.git("rev-parse", "HEAD"), run=run)
+            self.assertEqual((result["verdict"], result["base"]), ("PUBLISHED", main))
+            self.assertEqual(len(pushed), 1)
+            self.git("reset", "-q", "--hard", self.base)
+            self.commit({"tools/a.py": TOKEN + "\n"})
+            self.commit({"tools/a.py": "x = 3\n"})
+            result = publication.publish(str(self.root), "HEAD", "o/r", 541,
+                                         self.git("rev-parse", "HEAD"), run=run)
+            self.assertEqual(result["reasons"], ["TOKEN"])
+            self.assertEqual(len(pushed), 1)
 
     def test_earlier_attempt_is_read_back_and_never_written_over(self):
         self.commit({"tools/a.py": "x = 2\n"})

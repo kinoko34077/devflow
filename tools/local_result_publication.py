@@ -170,15 +170,19 @@ def publish(cwd, head, repository, issue, reviewed_head, run=_run):
     if not _SHA.fullmatch(base):
         raise RuntimeError("remote main is unreadable")
     with _clean_repository(cwd) as clean:
+        url = "https://github.com/" + repository + ".git"
+        # main may have moved past the checkout. base..head is still every
+        # commit the push adds to main's history, so a newer main only has to
+        # be fetched, into the clean repository and from the destination.
+        try:
+            _git(clean, "cat-file", "-e", base + "^{commit}")
+        except RuntimeError:
+            run(["git", "fetch", "--no-tags", "-q", url, base], clean)
         result = _inspect(clean, base, sha)
-        if _run(["git", "rev-list", "--count", sha + ".." + base], clean).strip() != b"0":
-            result = {**result, "verdict": "BLOCK",
-                      "reasons": sorted({*result["reasons"], "BASE_NOT_ANCESTOR"})}
         if result["verdict"] != "PASS":
             return result
         message = _git(clean, "log", "-1", "--format=%s%x00%B", sha).decode("utf-8", "replace")
-        run(["git", "push", "--no-follow-tags", "https://github.com/" + repository + ".git",
-             sha + ":refs/heads/" + branch], clean)
+        run(["git", "push", "--no-follow-tags", url, sha + ":refs/heads/" + branch], clean)
     title, _, body = message.partition("\0")
     signature = _SIGNATURE.search(body).group(0)
     pr = run(["gh", "api", "repos/" + repository + "/pulls", "-f", "title=" + title,
