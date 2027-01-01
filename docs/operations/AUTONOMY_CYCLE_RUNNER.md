@@ -193,6 +193,23 @@ checking mode and existing authorization again; manual/stopped prevent the
 next reservation. No new scheduling, permission, model or paid usage is
 granted here.
 
+### One-shot caller for an already approved request
+
+`tools.codex_cycle_adapter.run_authorized_source_once` does the reservation,
+retention, single launch and terminal recording above in one call, so a trusted
+operator does not call `record_native_terminal` by hand. It takes the prepared
+source with its preauthorized SHA256, a stable one-use run ID, the observed
+generation and a `revalidate_authority` callback; it acquires no grant or claim.
+Participation must already be `auto`. The default call asks for a structured
+source replacement. Pass `advisory_reassessment=True` only when `REASSESS` is
+due, for a plain read-only decision. Do not retry the same request under another
+run ID. After `UNKNOWN_RESERVED`, read the retained evidence (see
+`read_retained_native_terminal`) instead of launching again.
+
+No standing production caller of this function is in the repository: selecting
+the Owner source and supplying the authority check remain the existing trusted
+manager's work.
+
 ## Source update of the fixed AutoRunner itself (source-only)
 
 The existing host timer remains the sole wake source and the existing
