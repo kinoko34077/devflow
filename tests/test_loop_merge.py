@@ -168,6 +168,11 @@ class LoopMergeTests(unittest.TestCase):
             instruction = adapter._github_access("o/r", "claude-main", "run-1", cwd)[0]
             self.assertIn("Do not redo what any open PR already covers", instruction)
 
+    def test_devflow_turns_keep_progress_off_the_shared_parent(self):
+        line = "never as a comment on #1416"
+        self.assertIn(line, adapter._github_access("kinoko34077/devflow", "claude-main", "run-1")[0])
+        self.assertNotIn(line, adapter._github_access("o/r", "claude-main", "run-1")[0])
+
     def test_command_names_the_runners_interpreter(self):
         command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
         self.assertTrue(command.startswith(Path(sys.executable).as_posix() + " -B "))
