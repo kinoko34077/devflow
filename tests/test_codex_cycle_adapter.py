@@ -36,6 +36,40 @@ class NativeCodexCycleTests(unittest.TestCase):
         self.assertIsNone(native_outcome(events("work").splitlines()[0], 0))
         self.assertIsNone(native_outcome(events("work") + events("work"), 0))
 
+    def test_preflight_reason_is_fixed_and_eligibility_unchanged(self):
+        from tools.codex_cycle_adapter import _ordinary_luna_available, _ordinary_luna_block_reason
+        from copy import deepcopy
+        rate = {"ordinaryUsageAllowed": True, "rateLimits": {
+            "credits": {"hasCredits": False}, "spendControlReached": False,
+            "rateLimitReachedType": None}}
+        model = {"data": [{"id": "gpt-6-luna", "model": "gpt-6-luna", "isDefault": True}]}
+        self.assertTrue(_ordinary_luna_available((rate, model)))
+        self.assertIsNone(_ordinary_luna_block_reason((rate, model)))
+        cases = [(None, "STATUS_UNAVAILABLE"), ((None, model), "RATE_STATUS_UNAVAILABLE"),
+                 ((rate, None), "MODEL_LIST_UNAVAILABLE"), (([], model), "RATE_STATUS_SHAPE_INVALID"),
+                 ((rate, []), "MODEL_LIST_SHAPE_INVALID"), (({}, model), "RATE_STATUS_SHAPE_INVALID"),
+                 (({**rate, "ordinaryUsageAllowed": False}, model), "ORDINARY_USAGE_DENIED"),
+                 (({**rate, "ordinaryUsageAllowed": "private data"}, model), "ORDINARY_USAGE_UNKNOWN"),
+                 ((rate, {"data": []}), "EXACT_MODEL_UNAVAILABLE"),
+                 ((rate, {"data": model["data"] * 2}), "EXACT_MODEL_AMBIGUOUS"),
+                 ((rate, {"data": [{"id": "gpt-6-luna", "model": "private model", "isDefault": True}]}),
+                  "EXACT_MODEL_IDENTITY_MISMATCH"),
+                 ((rate, {"data": [{"id": "gpt-6-luna", "model": "gpt-6-luna", "isDefault": False}]}),
+                  "EXACT_MODEL_NOT_DEFAULT")]
+        for field, value, reason in (("hasCredits", True, "CREDITS_PRESENT"),
+                                     ("hasCredits", None, "CREDIT_STATUS_UNKNOWN"),
+                                     ("spendControlReached", True, "SPEND_CONTROL_REACHED"),
+                                     ("spendControlReached", None, "SPEND_CONTROL_UNKNOWN"),
+                                     ("rateLimitReachedType", "private rate value", "RATE_LIMIT_REPORTED")):
+            changed = deepcopy(rate)
+            target = changed["rateLimits"]["credits"] if field == "hasCredits" else changed["rateLimits"]
+            target[field] = value
+            cases.append(((changed, model), reason))
+        for observation, reason in cases:
+            with self.subTest(reason=reason):
+                self.assertFalse(_ordinary_luna_available(observation))
+                self.assertEqual(_ordinary_luna_block_reason(observation), reason)
+
     def test_structured_noedit_is_not_progress(self):
         noedit = '{"summary":"no justified edit","edits":[]}'
         candidate = '{"summary":"candidate","edits":[{"path":"a.py","before_sha256":"abc","before":"a","after":"b"}]}'
@@ -114,10 +148,14 @@ if sys.argv[1] == "app-server":
         if method == "initialize":
             result = {"initialized": True}
         elif method == "account/rateLimits/read":
+            if settings.get("missing_rate"):
+                raise SystemExit(0)
             result = {"ordinaryUsageAllowed": settings.get("ordinary", True),
                       "rateLimits": {"credits": {"hasCredits": settings.get("credits", False)},
                                      "spendControlReached": False, "rateLimitReachedType": None}}
         elif method == "model/list":
+            if settings.get("missing_models"):
+                raise SystemExit(0)
             result = {"data": [{"id": "gpt-6-luna", "model": "gpt-6-luna",
                                 "isDefault": settings.get("default", True)}]}
         else:
@@ -425,11 +463,11 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
             with self.subTest(key=key), patch.dict(os.environ, {key: "fixture-only"}):
                 self.assertEqual(self.invoke("alternate-auth")["status"],"AUTH_PATH_BLOCKED")
         self.assertEqual(self.calls(), [])
-        self.assertEqual(self.invoke("credit-denied")["status"],"USAGE_MODEL_BLOCKED")
+        self.assertEqual(self.invoke("credit-denied"),{"status":"USAGE_MODEL_BLOCKED","reason":"CREDITS_PRESENT"})
         self.settings("idle", default=False)
-        self.assertEqual(self.invoke("model-denied")["status"],"USAGE_MODEL_BLOCKED")
+        self.assertEqual(self.invoke("model-denied"),{"status":"USAGE_MODEL_BLOCKED","reason":"EXACT_MODEL_NOT_DEFAULT"})
         self.settings("idle", ordinary=False)
-        self.assertEqual(self.invoke("quota-denied")["status"],"USAGE_MODEL_BLOCKED")
+        self.assertEqual(self.invoke("quota-denied"),{"status":"USAGE_MODEL_BLOCKED","reason":"ORDINARY_USAGE_DENIED"})
         self.assertEqual(self.state_now(), initial)
         self.settings("idle")
         self.assertEqual(self.invoke("wrong-digest", expected_digest="0"*64)["status"],
@@ -451,6 +489,18 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         runner.cycle_command(self.state,"codex","mode",participation="manual")
         self.assertEqual(self.invoke("paused")["status"],"PAUSED")
         self.assertEqual(self.calls(), ["probe"]*4)
+
+    def test_status_partial_unavailable_reason_no_reservation(self):
+        initial = self.state_now()
+        self.settings("idle", missing_rate=True)
+        self.assertEqual(self.invoke("rate-unavailable"),
+                         {"status":"USAGE_MODEL_BLOCKED","reason":"RATE_STATUS_UNAVAILABLE"})
+        self.settings("idle", missing_models=True)
+        self.assertEqual(self.invoke("model-unavailable"),
+                         {"status":"USAGE_MODEL_BLOCKED","reason":"MODEL_LIST_UNAVAILABLE"})
+        self.assertEqual(self.state_now(), initial)
+        self.assertEqual(self.calls(), ["probe","probe"])
+        self.assertEqual(self.grants, [])
 
     def test_unknown_retains_reservation_and_never_relaunches(self):
         self.settings("unknown")

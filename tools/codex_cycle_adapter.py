@@ -177,16 +177,21 @@ def _probe_native_status(codex: str, cwd: Path):
                 return None
             if response.get("id") == number:
                 return response.get("result") if "error" not in response else None
+    initialized = False
+    rate = models = None
     try:
         if request(1, "initialize", {"clientInfo": {
                 "name": "devflow-native-codex-status", "version": "1.0.0"}}) is None:
             return None
         send({"jsonrpc": "2.0", "method": "initialized"})
+        initialized = True
         rate = request(2, "account/rateLimits/read")
         models = request(3, "model/list", {"limit": 100, "includeHidden": False})
         return rate, models
     except (OSError, ValueError, queue.Empty):
-        return None
+        # Keep only the partial existing observation in memory. Either missing
+        # endpoint still fails closed; do not retry or make another request.
+        return (rate, models) if initialized else None
     finally:
         try:
             process.stdin.close()
@@ -206,29 +211,56 @@ def _probe_native_status(codex: str, cwd: Path):
         process.stdout.close()
 
 
-def _ordinary_luna_available(observation):
-    """Fail closed unless ordinary local use and the exact existing model are observed."""
+def _ordinary_luna_block_reason(observation):
+    """Project a fixed, non-sensitive reason from the same status observation.
+
+    The eligibility predicate is unchanged: no additional status API request,
+    raw account/model data, model substitute, or permission fallback.
+    """
     if not isinstance(observation, tuple) or len(observation) != 2:
-        return False
+        return "STATUS_UNAVAILABLE"
     rate, models = observation
-    if type(rate) is not dict or type(models) is not dict:
-        return False
+    if rate is None:
+        return "RATE_STATUS_UNAVAILABLE"
+    if models is None:
+        return "MODEL_LIST_UNAVAILABLE"
+    if type(rate) is not dict:
+        return "RATE_STATUS_SHAPE_INVALID"
+    if type(models) is not dict:
+        return "MODEL_LIST_SHAPE_INVALID"
     limits = rate.get("rateLimits")
     if type(limits) is not dict or type(limits.get("credits")) is not dict:
-        return False
-    if (rate.get("ordinaryUsageAllowed") is not True
-            or limits["credits"].get("hasCredits") is not False
-            or limits.get("spendControlReached") is not False
-            or limits.get("rateLimitReachedType") is not None):
-        return False
+        return "RATE_STATUS_SHAPE_INVALID"
+    ordinary = rate.get("ordinaryUsageAllowed")
+    if ordinary is not True:
+        return "ORDINARY_USAGE_DENIED" if ordinary is False else "ORDINARY_USAGE_UNKNOWN"
+    credits = limits["credits"].get("hasCredits")
+    if credits is not False:
+        return "CREDITS_PRESENT" if credits is True else "CREDIT_STATUS_UNKNOWN"
+    spend = limits.get("spendControlReached")
+    if spend is not False:
+        return "SPEND_CONTROL_REACHED" if spend is True else "SPEND_CONTROL_UNKNOWN"
+    if limits.get("rateLimitReachedType") is not None:
+        return "RATE_LIMIT_REPORTED"
     entries = models.get("data")
     if type(entries) is not list:
-        return False
+        return "MODEL_LIST_SHAPE_INVALID"
     matching = [row for row in entries if type(row) is dict
                 and row.get("id") == _NATIVE_MODEL]
-    return (len(matching) == 1 and matching[0].get("model") == _NATIVE_MODEL
-            and matching[0].get("isDefault") is True)
+    if not matching:
+        return "EXACT_MODEL_UNAVAILABLE"
+    if len(matching) != 1:
+        return "EXACT_MODEL_AMBIGUOUS"
+    if matching[0].get("model") != _NATIVE_MODEL:
+        return "EXACT_MODEL_IDENTITY_MISMATCH"
+    if matching[0].get("isDefault") is not True:
+        return "EXACT_MODEL_NOT_DEFAULT"
+    return None
 
+
+def _ordinary_luna_available(observation):
+    """Fail closed unless ordinary local use and the exact existing model are observed."""
+    return _ordinary_luna_block_reason(observation) is None
 
 def _write_retained(path: Path, raw: bytes):
     with path.open("xb") as stream:
@@ -414,8 +446,9 @@ def run_authorized_source_once(
     if any(os.environ.get(name) for name in (
             "ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE")):
         return {"status": "AUTH_PATH_BLOCKED"}
-    if not _ordinary_luna_available(_probe_native_status(codex, state_dir)):
-        return {"status": "USAGE_MODEL_BLOCKED"}
+    reason = _ordinary_luna_block_reason(_probe_native_status(codex, state_dir))
+    if reason is not None:
+        return {"status": "USAGE_MODEL_BLOCKED", "reason": reason}
     reserved = runner.cycle_command(state_dir, instance, "begin",
                                     run_id=run_id, generation=generation)
     if reserved["status"] != "RESERVED":
