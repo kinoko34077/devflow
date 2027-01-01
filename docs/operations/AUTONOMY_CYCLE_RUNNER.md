@@ -109,6 +109,23 @@ Use `--event failure` for a failed turn. Use `--event idle` only for a verified
 explicit hold; it does not advance the linear count. Never report an outcome
 you have not verified, and do not edit `state.json` to release a reservation.
 
+## Existing Claude Cloud session
+
+A running Claude Code cloud session can take part without a job or adapter. It
+continues through its own scheduled check-ins.
+
+1. Once per container, make a state directory outside every Git worktree,
+   write `{"schema_version": 1, "jobs": []}` to its `jobs.json`, and register
+   with `cycle --instance claude-cloud-<role> --event mode --participation auto`.
+2. At each wake, read `--event status`, then `--event begin --run-id <unique>
+   --generation <current>`. Start work only on `RESERVED` and follow the returned
+   instruction (`LINEAR` or `REASSESS`).
+3. Report `success`, `failure` or `idle` with the reserved generation when that
+   unit of work ends.
+
+The state lives in the container. After the container is reclaimed, register
+again; the completion count and threshold start over.
+
 ## Existing native Codex caller
 
 An already authorized Codex caller can use the same cycle instance lifecycle.
