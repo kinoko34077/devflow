@@ -93,6 +93,16 @@ finiteな横断Work Orderは受入完了後`DONE`へ。長期Repository Control�
 
 各managed Repositoryにはdevflow上で原則1件のopen Repository Control Issueを持つ。
 
+## 全体テスト
+
+Python 3.11+。依存を入れた環境で実行する(worktree外のvenvを推奨)。未導入だと `execution_coordinator` のimport失敗などが出るが、repositoryの不具合ではない。
+
+```sh
+python -m venv ../devflow-venv
+../devflow-venv/bin/pip install -r requirements-mcp.txt   # Windows: ..\devflow-venv\Scripts\pip
+../devflow-venv/bin/python -B -m unittest discover -s tests
+```
+
 ## Templates
 
 - Cross-repository Work Order: `.github/ISSUE_TEMPLATE/work-order.md`
