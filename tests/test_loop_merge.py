@@ -17,7 +17,8 @@ def pr(**over):
 
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
-                  files=("docs/a.md",), status="modified"):
+                  files=("docs/a.md",), status="modified",
+                  mode="100644"):
         calls = []
 
         def run(argv):
@@ -28,6 +29,8 @@ class LoopMergeTests(unittest.TestCase):
                 return {"check_runs": [
                     {"id": i, "name": n, "conclusion": check, "app": {"slug": "github-actions"}}
                     for i, n in enumerate(loop_merge.REQUIRED_CHECKS)]}
+            if "/git/trees/" in argv[0]:
+                return {"truncated": False, "tree": [{"path": f, "mode": mode} for f in files]}
             if "/files" in argv[0]:
                 return [{"filename": f, "status": status} for f in files]
             return {}
@@ -49,7 +52,7 @@ class LoopMergeTests(unittest.TestCase):
     def test_refuses_everything_else(self):
         cases = [
             {"ready": False}, {"matched": None}, {"check": "failure"},
-            {"files": (".github/workflows/x.yml",)}, {"files": ("tools/a.py",)}, {"files": ("tests/test_a.py",)}, {"status": "renamed"},
+            {"files": (".github/workflows/x.yml",)}, {"files": ("tools/a.py",)}, {"files": ("tests/test_a.py",)}, {"status": "renamed"}, {"mode": "120000"},
             {"pull": pr(body=SIGNED.replace("claude-main", "claude-other"))},
             {"pull": pr(draft=True)}, {"pull": pr(body="unsigned")},
         ]
@@ -73,6 +76,8 @@ class LoopMergeTests(unittest.TestCase):
         offered, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
         self.assertIn("loop_merge.py --repository o/r --instance claude-main --pull <number>", offered)
         self.assertIn("loop_merge.py --repository o/r --instance claude-main --pull *)", " ".join(argv))
+        self.assertIn(adapter._source_deny_rule(), argv)
+        self.assertTrue(adapter._source_deny_rule().startswith("Edit(//"))
         root = Path(loop_merge.__file__).resolve().parents[1]
         for inside in (root, root / "docs", root.parent):
             self.assertIn("Leave merging to others",

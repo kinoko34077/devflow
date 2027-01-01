@@ -99,6 +99,14 @@ def _merge_command(repository, instance, cwd):
     return "python -B " + script.as_posix() + " --repository " + repository + " --instance " + instance + " --pull"
 
 
+def _source_deny_rule():
+    """Deny edits to the runner's own source by absolute path (`//` form, `//c/` on Windows)."""
+    root = Path(__file__).resolve().parents[1].as_posix()
+    if re.match(r"[A-Za-z]:/", root):
+        root = "/" + root[0].lower() + root[2:]
+    return "Edit(/" + root + "/**)"
+
+
 def _github_access(repository, instance, run_id, cwd=None):
     """Instruction and CLI rules for the owner-approved GitHub read/write (#541).
 
@@ -146,6 +154,8 @@ def _github_access(repository, instance, run_id, cwd=None):
         "Bash(gh api *DELETE*)", "Bash(gh api */merge*)",
         # A dot segment would leave the allowed area.
         "Bash(gh api *..*)",
+        # A bare `Edit` allow also covers paths outside the checkout.
+        *([_source_deny_rule()] if command else []),
     ]
     return instruction, ["--allowedTools", *allowed, "--disallowedTools", *denied]
 

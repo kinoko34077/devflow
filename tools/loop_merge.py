@@ -69,6 +69,13 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
             or not str(f.get("filename") or "").startswith(_ROOTS)
             or not str(f.get("filename")).endswith(".md") for f in files):
         reasons.append("PATHS_NEED_ANOTHER_MERGER")
+    else:
+        # A symlink or submodule can be named like a document.
+        tree = run([root + "/git/trees/" + sha + "?recursive=1"])
+        modes = {e["path"]: e["mode"] for e in tree["tree"]}
+        if tree.get("truncated") is not False or any(
+                modes.get(f["filename"]) != "100644" for f in files):
+            reasons.append("NOT_A_REGULAR_FILE")
     return sha, reasons
 
 
