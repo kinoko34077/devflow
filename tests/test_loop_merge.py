@@ -18,7 +18,7 @@ def pr(**over):
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
                   files=("docs/a.md",), status="modified",
-                  mode="100644", threads=()):
+                  mode="100644", threads=(), ready_again=True):
         calls = []
 
         def run(argv):
@@ -48,7 +48,8 @@ class LoopMergeTests(unittest.TestCase):
         result = mock.Mock(ready=ready, matched_review_id=matched)
         with mock.patch.object(loop_merge.review_readiness, "_github_review_packet_with_reader",
                                return_value=packet), \
-             mock.patch.object(loop_merge.review_readiness, "evaluate", return_value=result):
+             mock.patch.object(loop_merge.review_readiness, "evaluate", side_effect=[
+                 result, mock.Mock(ready=ready_again, matched_review_id=matched)]):
             outcome = loop_merge.merge("o/r", "claude-main", 5, run=run)
         merged = [c for c in calls if c[0].endswith("/merge")]
         self.resolved = [c[-1] for c in calls if c[0] == "graphql" and "mutation" in c[2]]
@@ -70,6 +71,12 @@ class LoopMergeTests(unittest.TestCase):
             with self.subTest(case=str(case)):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+
+    def test_a_verdict_that_changes_while_listing_threads_resolves_nothing(self):
+        outcome, merged = self.run_merge(
+            threads=(("a", False, "Bot", "chatgpt-codex-connector"),), ready_again=False)
+        self.assertEqual((outcome["reasons"], merged, self.resolved),
+                         (["CHANGED_WHILE_ADMITTING"], [], []))
 
     def test_only_open_reviewer_threads_are_resolved_and_only_before_a_merge(self):
         bot = "chatgpt-codex-connector"
