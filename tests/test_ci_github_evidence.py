@@ -1374,6 +1374,31 @@ class MetadataEditAdmissionTests(unittest.TestCase):
             self.reader, REPO, 7, self.producer, now=datetime.now(timezone.utc)
         )["reason"], "NATIVE_CANDIDATE_TARGET_UNPROVEN")
 
+    def test_rebuilt_merge_on_moved_base_uses_the_run_checkout(self):
+        live_base, rows = self.historical_fixture()
+        # GitHub rebuilt the PR merge ref on the new base; base.sha stayed old.
+        self.other_commit.update(tree={"sha": "7" * 40},
+                                 parents=[{"sha": live_base}, {"sha": HEAD}])
+        inner = self.reader._transport
+        def get(url, headers):
+            path = urlsplit(url).path
+            if path.endswith("/git/commits/" + MERGE):
+                return self.run_commit
+            return inner(url, headers)
+        self.run_commit = inner(f"https://api.github.com/repos/{REPO}/git/commits/{MERGE}", {})
+        self.f.pr["merge_commit_sha"] = self.other_sha
+        self.reader = GitHubReader(transport=get)
+        r = self.admit(self.other_sha)
+        self.assertEqual(r["reason"], "HISTORICAL_NATIVE_CHECK_AND_VALID_METADATA")
+        self.assertEqual(r["historical_target_sha"], MERGE)
+        rows[live_base]["files"][0]["filename"] = "tools/packager.py"
+        self.assertEqual(self.admit(self.other_sha)["reason"],
+                         "EDIT_HISTORICAL_BASE_IMPACT_UNPROVEN")
+        # A run checkout that is not base+head proves nothing.
+        self.run_commit = copy.deepcopy(self.run_commit)
+        self.run_commit["parents"][0]["sha"] = "5" * 40
+        self.assertEqual(self.admit(self.other_sha)["action"], "REQUIRE_NATIVE_RECHECK")
+
     def test_stale_overlap_shared_policy_or_incomplete_diff_fails(self):
         live_base, rows = self.historical_fixture()
         patch = rows[live_base]
