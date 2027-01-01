@@ -185,6 +185,9 @@ assert args[args.index("--sandbox")+1] == "read-only"
 assert "--ephemeral" in args and "--json" in args and args[-1] == "-"
 prompt = sys.stdin.buffer.read().decode()
 mode = settings["mode"]
+if mode == "refused":
+    print("error: unexpected argument '--x' found", file=sys.stderr)
+    raise SystemExit(2)
 if "--output-schema" in args:
     schema = json.loads(Path(args[args.index("--output-schema")+1]).read_text())
     assert schema["required"] == ["summary", "edits"]
@@ -215,11 +218,13 @@ raise SystemExit(1 if mode == "failed" else 0)
 
 class RefusedArgumentsTests(unittest.TestCase):
     def test_refused_arguments_are_a_known_failure(self):
-        self.assertEqual(native_outcome(b"", 2), "failure")
-        # Any other silent exit, or any event, stays unproven.
-        self.assertIsNone(native_outcome(b"", 1))
-        self.assertIsNone(native_outcome(b"", -9))
-        self.assertIsNone(native_outcome(b'{"type":"thread.started"}\n', 2))
+        refused = b"error: unexpected argument '--x' found\n"
+        self.assertEqual(native_outcome(b"", 2, stderr=refused), "failure")
+        # Without the refusal, or with any event, the outcome stays unproven.
+        self.assertIsNone(native_outcome(b"", 2))
+        self.assertIsNone(native_outcome(b"", 2, stderr=b"thread panicked\n"))
+        self.assertIsNone(native_outcome(b"", 1, stderr=refused))
+        self.assertIsNone(native_outcome(b'{"type":"thread.started"}\n', 2, stderr=refused))
 
 
 @unittest.skipUnless(os.name == "posix", "executable native CLI fixture uses POSIX shebang")
@@ -288,6 +293,15 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
 
     def due(self):
         runner.cycle_command(self.state, "codex", "reassess")
+
+    def test_refused_invocation_releases_reservation_and_rereads(self):
+        self.settings("refused")
+        result = self.invoke("refused-run")
+        self.assertEqual(result["status"], "RECORDED")
+        self.assertIsNone(self.state_now()["active"])
+        history = self.retained("refused-run", result, advisory=False)
+        self.assertEqual(history["receipt"]["outcome"], "failure")
+        self.assertTrue(history["terminal_proven"])
 
     def test_native_advisory_reassessment_reuses_cycle_and_receipt(self):
         self.settings("success")

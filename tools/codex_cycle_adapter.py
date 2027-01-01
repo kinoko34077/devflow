@@ -30,7 +30,7 @@ _RESULT_NOT_SUPPLIED = object()
 
 
 def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
-                   advisory_reassessment=False, result_raw=_RESULT_NOT_SUPPLIED):
+                   advisory_reassessment=False, result_raw=_RESULT_NOT_SUPPLIED, stderr=b""):
     """Classify one completed native CLI turn, or None for unproven terminal.
 
     An explicit no-work response doesn't advance the shared progress count.
@@ -47,9 +47,9 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
     if (type(source_replacement) is not bool or type(advisory_reassessment) is not bool
             or (source_replacement and advisory_reassessment)):
         raise ValueError("invalid native terminal format")
-    # Exit 2 without a single event is the CLI refusing its own arguments: no
-    # thread started, so nothing ran.
-    if not rows and returncode == 2:
+    # The CLI refused its own arguments: no thread started, so nothing ran. Exit 2
+    # with no event is not enough by itself; the refusal has to be on stderr.
+    if not rows and returncode == 2 and stderr.startswith(b"error: unexpected argument "):
         return "failure"
     if not rows or any(type(row) is not dict for row in rows):
         return None
@@ -344,8 +344,11 @@ def _read_attempt_file(path: Path, *, sync=False):
 
 def _terminal_receipt(run_id, generation, source_digest, prompt_digest, kind,
                       raw, result_raw, returncode, event, observed_finished_at,
-                      *, advisory_reassessment=False):
+                      *, advisory_reassessment=False, stderr=b""):
     return {
+        # Bound only when stderr decided the outcome: an eventless failure.
+        **({"stderr_sha256": hashlib.sha256(stderr).hexdigest()}
+           if event == "failure" and not raw else {}),
         "run_id": run_id, "generation": generation, "kind": kind,
         "model": _NATIVE_MODEL, "source_prompt_sha256": source_digest,
         "prompt_sha256": prompt_digest, "stdout_sha256": hashlib.sha256(raw).hexdigest(),
@@ -410,13 +413,15 @@ def read_retained_native_terminal(state_dir: Path, *, run_id: str, generation: i
         if (kind not in ("LINEAR", "REASSESS") or reserved != expected_reservation
                 or (advisory_reassessment and kind != "REASSESS")):
             return {"status": "UNKNOWN"}
-        event = native_outcome(raw, receipt["returncode"],
+        stderr_path = root / "stderr.txt"
+        stderr_raw = _read_attempt_file(stderr_path) if os.path.lexists(stderr_path) else b""
+        event = native_outcome(raw, receipt["returncode"], stderr=stderr_raw,
                                source_replacement=not advisory_reassessment,
                                advisory_reassessment=advisory_reassessment, result_raw=result_raw)
         expected = _terminal_receipt(run_id, generation, prepared_sha256, prompt_digest,
                                      kind, raw, result_raw, receipt["returncode"], event,
                                      receipt["observed_finished_at"],
-                                     advisory_reassessment=advisory_reassessment)
+                                     advisory_reassessment=advisory_reassessment, stderr=stderr_raw)
         if receipt != expected:
             return {"status": "UNKNOWN"}
         return {"status": "RETAINED_NATIVE_TERMINAL_EVIDENCE", "receipt": receipt,
@@ -572,13 +577,14 @@ def run_authorized_source_once(
     try:
         raw = _read_attempt_file(events_path)
         result_raw = _read_attempt_file(result_path, sync=True) if os.path.lexists(result_path) else None
-        event = native_outcome(raw, completed.returncode,
+        stderr_raw = _read_attempt_file(evidence / "stderr.txt")
+        event = native_outcome(raw, completed.returncode, stderr=stderr_raw,
                                source_replacement=not advisory_reassessment,
                                advisory_reassessment=advisory_reassessment, result_raw=result_raw)
         receipt = _terminal_receipt(run_id, active_generation, source_digest, prompt_digest,
                                     reserved["kind"], raw, result_raw, completed.returncode, event,
                                     datetime.now(timezone.utc).isoformat(),
-                                    advisory_reassessment=advisory_reassessment)
+                                    advisory_reassessment=advisory_reassessment, stderr=stderr_raw)
         receipt_bytes = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
         _write_retained(evidence / "terminal-receipt.json", receipt_bytes)
         _sync_directory(evidence)
