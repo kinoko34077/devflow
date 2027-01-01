@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -33,13 +34,18 @@ def _gh(argv):
     return json.loads(done.stdout)
 
 
-def blockers(repository, instance, number, *, run=_gh, readers=None):
+def blockers(repository, instance, number, *, run=_gh, readers=None, expected_base=None):
     """Return (head sha, reasons). No reasons means the loop may merge it."""
     (pr, reviews, comments, verified), _, _ = review_readiness._github_review_packet_with_reader(
         repository, number, readers=readers)
     head = pr.get("head") or {}
     sha = str(head.get("sha") or "")
     reasons = []
+    base = str((pr.get("base") or {}).get("sha") or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or not re.fullmatch(r"[0-9a-f]{40}", base):
+        return sha, ["INVALID_COMMIT_ID"]
+    if expected_base is not None and base != expected_base:
+        return sha, ["BASE_CHANGED"]
     if pr.get("state") != "open" or pr.get("draft") is not False:
         reasons.append("NOT_OPEN_AND_READY")
     if ((pr.get("base") or {}).get("ref") != "main"
@@ -62,19 +68,28 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
                  and (c.get("app") or {}).get("slug") == "github-actions"]
         if not found or max(found, key=lambda c: c["id"]).get("conclusion") != "success":
             reasons.append("CHECK_NOT_PASSED:" + name)
-    files = run([root + "/pulls/" + str(number) + "/files?per_page=100"])
-    # Removed and renamed files are refused with everything else.
-    if not files or len(files) >= 100 or any(
-            f.get("status") not in ("added", "modified")
-            or not str(f.get("filename") or "").startswith(_ROOTS)
-            or not str(f.get("filename")).endswith(".md") for f in files):
+    # PR files is mutable. Bind the file list to the exact reviewed commits.
+    comparison = run([root + "/compare/" + base + "..." + sha])
+    files = comparison.get("files")
+    if ((comparison.get("base_commit") or {}).get("sha") != base
+            or not isinstance(files, list) or not files or len(files) >= 100
+            or type(pr.get("changed_files")) is not int or len(files) != pr["changed_files"]
+            or any(not isinstance(f, dict) or f.get("status") not in ("added", "modified")
+                   or not isinstance(f.get("filename"), str)
+                   or not f["filename"].startswith(_ROOTS) or not f["filename"].endswith(".md")
+                   or any(part in ("", ".", "..") for part in f["filename"].split("/"))
+                   for f in files)):
         reasons.append("PATHS_NEED_ANOTHER_MERGER")
     else:
-        # A symlink or submodule can be named like a document.
+        # A symlink or submodule can be named like a document. Check the blob
+        # identity as well as the mode in the immutable head tree.
         tree = run([root + "/git/trees/" + sha + "?recursive=1"])
-        modes = {e["path"]: e["mode"] for e in tree["tree"]}
+        entries = {e["path"]: e for e in tree["tree"]}
         if tree.get("truncated") is not False or any(
-                modes.get(f["filename"]) != "100644" for f in files):
+                entries.get(f["filename"], {}).get("mode") != "100644"
+                or entries.get(f["filename"], {}).get("type") != "blob"
+                or not f.get("sha")
+                or entries.get(f["filename"], {}).get("sha") != f["sha"] for f in files):
             reasons.append("NOT_A_REGULAR_FILE")
     return sha, reasons
 
@@ -110,13 +125,26 @@ def _open_codex_threads(repository, number, run):
 
 
 def merge(repository, instance, number, *, run=_gh, readers=None):
-    sha, reasons = blockers(repository, instance, number, run=run, readers=readers)
+    pull_path = "repos/%s/pulls/%d" % (repository, number)
+    initial = run([pull_path])
+    base = str((initial.get("base") or {}).get("sha") or "")
+    initial_head = str((initial.get("head") or {}).get("sha") or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", base) or not re.fullmatch(r"[0-9a-f]{40}", initial_head):
+        return {"verdict": "BLOCK", "reasons": ["INVALID_COMMIT_ID"], "head": initial_head}
+    sha, reasons = blockers(repository, instance, number, run=run, readers=readers, expected_base=base)
+    if sha != initial_head:
+        reasons.append("HEAD_CHANGED")
     if reasons:
         return {"verdict": "BLOCK", "reasons": reasons, "head": sha}
     threads = _open_codex_threads(repository, number, run)
     # Judge again after listing: a push or review in between must not have its
     # findings resolved under the earlier verdict.
-    if threads and blockers(repository, instance, number, run=run, readers=readers) != (sha, []):
+    if threads and blockers(repository, instance, number, run=run, readers=readers, expected_base=base) != (sha, []):
+        return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
+    current = run([pull_path])
+    if ((current.get("base") or {}).get("sha") != base
+            or (current.get("head") or {}).get("sha") != sha
+            or current.get("state") != "open" or current.get("draft") is not False):
         return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
     for thread in threads:
         run(["graphql", "-f", "query=" + _RESOLVE, "-f", "id=" + thread])
