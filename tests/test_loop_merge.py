@@ -130,6 +130,12 @@ class LoopMergeTests(unittest.TestCase):
                 self.assertEqual(loop_merge.main(extra), 2)
             run.assert_not_called()
 
+    def test_the_turn_can_remove_but_not_move_files(self):
+        _, argv = adapter._github_access("o/r", "claude-main", "run-1")
+        self.assertIn("Bash(git rm *)", argv)
+        self.assertNotIn("git mv *", " ".join(argv))
+        self.assertIn("Bash(git rm *.claude*)", argv[argv.index("--disallowedTools"):])
+
     def test_command_names_the_runners_interpreter(self):
         command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
         self.assertTrue(command.startswith(Path(sys.executable).as_posix() + " -B "))

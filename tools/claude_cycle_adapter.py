@@ -143,6 +143,7 @@ def _github_access(repository, instance, run_id, cwd=None):
         # Check-run output is empty; the failure text is only in the job log.
         + ("To see why a check failed, take the run id from its details_url and run `"
            + log_command + " <run-id>`. " if command else "") +
+        "Remove a file with `git rm`; to rename, write the new file and `git rm` the old one. "
         "Start each new change with `git fetch origin main`, then "
         "`git switch -c claude/<new-name> origin/main`. "
         # Codex reviews a new PR by itself, but not a later push.
@@ -160,12 +161,14 @@ def _github_access(repository, instance, run_id, cwd=None):
           for area in ("issues", "pulls", "commits")),
         "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git fetch *)",
         "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)",
+        # Removing unneeded work needs it. `git mv` stays out: it could move a file into .claude/.
+        "Bash(git rm *)",
         "Bash(git push -u origin claude/*)",
         # CI logs, read only (owner decision 2027-01-01).
         *(["Bash(" + command + " *)", "Bash(" + log_command + " *)"] if command else []),
     ]
     denied = [
-        "Edit(.claude/**)",
+        "Edit(.claude/**)", "Bash(git rm *.claude*)",
         # The gate is not rewritten by the turns it judges.
         "Edit(tools/loop_merge.py)", "Edit(tools/review_readiness.py)", "Bash(git push *--force*)", "Bash(git push * -f*)",
         # The allow rule sees only the first ref: refuse a destination or more refs.
