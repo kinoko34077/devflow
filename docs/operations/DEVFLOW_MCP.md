@@ -79,7 +79,8 @@ it does not change Claimability or execution authority.
 
 The server exposes only read operations:
 
-- `bootstrap_repository(repository)`
+- `bootstrap_repository(repository)` — `sections` omits Control sections already
+  returned with the same text as a top-level field
 - `get_repository_control(repository)`
 - `list_managed_repositories()`
 - `get_repository_projection(repository)`

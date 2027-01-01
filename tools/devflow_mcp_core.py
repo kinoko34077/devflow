@@ -2713,8 +2713,15 @@ class DevflowService:
 
     def bootstrap_repository(self, repository: str) -> dict[str, Any]:
         control = self.get_repository_control(repository)
+        # Every agent reads this first: do not return a section twice when a
+        # top-level field already carries the same text.
+        sections = {
+            name: text for name, text in control["sections"].items()
+            if control.get(name.lower().replace(" ", "_")) != text
+        }
         return {
             **control,
+            "sections": sections,
             "authority": "https://github.com/kinoko34077/devflow/blob/main/AGENTS.md#3-ownership-and-normal-lifecycle",
             "read_order": [
                 "devflow/AGENTS.md",
