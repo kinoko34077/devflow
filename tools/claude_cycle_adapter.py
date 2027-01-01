@@ -48,6 +48,9 @@ from tools import local_autorunner as runner
 
 
 _RUN_PREFIX = "claude-adapter-"
+# A run reserved while its process tree was bound to the adapter (Windows).
+_BOUND = "job-"
+_job = None  # the bound job's only handle; the OS closes it when this process ends
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _IDLE_RESULT = "CYCLE_HOLD"
 # No newline: a Windows .cmd launcher would cut the remaining arguments there.
@@ -215,6 +218,62 @@ def _login_expired(returncode, stdout, stderr):
     return (type(result) is dict and result.get("type") == "result"
             and isinstance(result.get("result"), str)
             and _LOGIN_EXPIRED in (line.strip() for line in result["result"].splitlines()))
+
+
+def _bind_children():
+    """Make the adapter's descendants end when it ends (Windows); True when bound.
+
+    The adapter joins a new kill-on-close Job Object, which its children inherit.
+    The one handle is never closed here: the OS closes it when this process
+    ends, however it ends, and then ends every process still in the job.
+    """
+    global _job
+    if os.name != "nt":
+        return False
+    if _job is not None:
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", Basic),
+                    ("IoInfo", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateJobObjectW(None, None)
+    if not handle:
+        return False
+    limits = Extended()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+    # 9: JobObjectExtendedLimitInformation
+    if not (kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and kernel.AssignProcessToJobObject(handle, kernel.GetCurrentProcess())):
+        kernel.CloseHandle(handle)
+        return False
+    _job = handle
+    return True
 
 
 def classify(returncode, stdout, stderr=""):
@@ -431,7 +490,8 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     second one is BUSY. A reservation this adapter made that is still active
     while the lock is free belongs to a run that is over: it is recorded as a
     failure and the next turn starts. On Windows the lock does not cover the
-    child, so it stays UNKNOWN_RESERVED there.
+    child: only a run bound to its adapter's job (see _bind_children) has
+    certainly ended, and any other stays UNKNOWN_RESERVED there.
     """
     if (model is None) != (effort is None) or model is not None and (
             not _MODEL_ID.fullmatch(model) or effort not in _EFFORTS):
@@ -473,7 +533,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if active is not None:
             if not active["run_id"].startswith(_RUN_PREFIX):
                 return "BUSY"
-            if os.name == "nt":
+            if os.name == "nt" and not active["run_id"].startswith(_RUN_PREFIX + _BOUND):
                 # A child does not keep the lock here, so it may still run.
                 print("unknown_run_id=%s generation=%s" % (active["run_id"], active["generation"]),
                       file=sys.stderr)
@@ -492,7 +552,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             return "AUTH_BLOCKED"
         if model is not None and _pin_conflict(cwd, model, effort):
             return "MODEL_BLOCKED"
-        run_id = _RUN_PREFIX + uuid.uuid4().hex
+        run_id = _RUN_PREFIX + (_BOUND if _job is not None else "") + uuid.uuid4().hex
         reserved = _command(state_dir, instance, "begin", run_id=run_id,
                             generation=observed["state"]["generation"])
         if reserved["status"] != "RESERVED":
@@ -606,6 +666,9 @@ def main(argv=None):
         p.error("state must be outside Git worktrees")
     if not Path(args.claude).is_absolute() or not args.cwd.is_dir() or args.max_runs < 1:
         p.error("invalid --claude, --cwd or --max-runs")
+    # Before any turn starts, so that every child is born inside the job.
+    if os.name == "nt" and not _bind_children():
+        print("children_not_bound=1", file=sys.stderr)
     status = run_cycle(state_dir, args.instance, args.claude, str(args.cwd),
                        max_runs=None if args.continuous else args.max_runs,
                        model=args.model, effort=args.effort,
