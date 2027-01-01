@@ -11,7 +11,7 @@ SIGNED = "Signed: Claude Code headless claude-main run-1"
 
 
 def pr(**over):
-    value = {"state": "open", "draft": False, "base": {"ref": "main"}, "body": SIGNED,
+    value = {"state": "open", "draft": False, "base": {"ref": "main", "sha": "b" * 40}, "changed_files": 1, "body": SIGNED,
              "head": {"sha": SHA, "ref": "claude/x", "repo": {"full_name": "o/r"}}}
     value.update(over)
     return value
@@ -20,11 +20,13 @@ def pr(**over):
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
                   files=("docs/a.md",), status="modified",
-                  mode="100644", threads=(), ready_again=True):
+                  mode="100644", threads=(), ready_again=True, compare_base="b" * 40, blob="c" * 40, count=None):
         calls = []
 
         def run(argv):
             calls.append(argv)
+            if argv[0] == "repos/o/r/pulls/5":
+                return pull or pr(changed_files=len(files) if count is None else count)
             if argv[0] == "graphql":
                 nodes = [{"id": i, "isResolved": done, "comments": {"nodes": [
                     {"author": {"__typename": kind, "login": login}}]}}
@@ -41,12 +43,15 @@ class LoopMergeTests(unittest.TestCase):
                     {"id": i, "name": n, "conclusion": check, "app": {"slug": "github-actions"}}
                     for i, n in enumerate(loop_merge.REQUIRED_CHECKS)]}
             if "/git/trees/" in argv[0]:
-                return {"truncated": False, "tree": [{"path": f, "mode": mode} for f in files]}
-            if "/files" in argv[0]:
-                return [{"filename": f, "status": status} for f in files]
+                return {"truncated": False, "tree": [
+                    {"path": f, "mode": mode, "type": "blob", "sha": blob} for f in files]}
+            if "/compare/" in argv[0]:
+                self.assertEqual(argv[0], "repos/o/r/compare/" + "b" * 40 + "..." + SHA)
+                return {"base_commit": {"sha": compare_base}, "files": [
+                    {"filename": f, "status": status, "sha": "c" * 40} for f in files]}
             return {}
 
-        packet = ((pull or pr(), [], [], {7}), None, None)
+        packet = ((pull or pr(changed_files=len(files) if count is None else count), [], [], {7}), None, None)
         result = mock.Mock(ready=ready, matched_review_id=matched)
         with mock.patch.object(loop_merge.review_readiness, "_github_review_packet_with_reader",
                                return_value=packet), \
@@ -71,6 +76,13 @@ class LoopMergeTests(unittest.TestCase):
         ]
         for case in cases:
             with self.subTest(case=str(case)):
+                outcome, merged = self.run_merge(**case)
+                self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+
+    def test_comparison_must_match_base_head_and_all_changed_files(self):
+        for case in ({"compare_base": "d" * 40}, {"count": 2}, {"blob": "d" * 40},
+                     {"files": ("docs/../tools/x.md",)}, {"mode": "120000"}):
+            with self.subTest(case=case):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
 
