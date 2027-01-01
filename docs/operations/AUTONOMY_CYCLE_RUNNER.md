@@ -100,8 +100,10 @@ python -B -m tools.local_result_publication publish --cwd <checkout> \
 ```
 
 Every published commit must be linear and signed, change only
-regular text files under `tools/`, `tests/`, `docs/` or `features/`, delete
-nothing, and add no recognized token, private key, personal path or email.
+regular text files under `tools/`, `tests/`, `docs/` or `features/` (deleting
+files there is allowed), and add no recognized token, private key, personal
+path or email. One publication carries at most 20 commits, 20 files and 512 KiB
+of added text.
 The checkout may be behind `main`: `publish` fetches the current `main` itself
 and checks every commit the push adds to it.
 After `PUBLISHED`, give the next turn a new clone of current `main`. A checkout
