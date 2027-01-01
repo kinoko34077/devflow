@@ -1,4 +1,6 @@
 import hashlib
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -9,6 +11,7 @@ from unittest import mock
 
 from tools import devflow_mcp_release_manager as manager
 from tools import local_autorunner_source_publisher as publisher
+from tools import local_autorunner as runner
 
 SOURCE = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
@@ -159,6 +162,50 @@ class FixedPublisherTests(unittest.TestCase):
                                  "--state-dir", str(self.state), "--runner-python", sys.executable])
         self.assertEqual(result, 0)
         self.assertEqual(manager.read_marker(self.root)["sha"], a)
+
+    def publisher_args(self, mode):
+        return [mode, "--release-root", str(self.root),
+                "--repo", str(self.repo), "--fallback", str(self.fallback),
+                "--fallback-sha", self.initial,
+                "--fallback-sha256", hashlib.sha256(self.fallback.read_bytes()).hexdigest(),
+                "--state-dir", str(self.state), "--runner-python", sys.executable]
+
+    def test_check_fixed_failure_codes_are_durable_without_raw_output(self):
+        cases = (
+            (manager.ReleaseError("required independent review not declared"), 7),
+            (manager.ReleaseError("formal source review unavailable"), 8),
+            (manager.ReleaseError("required main-push workflow has not succeeded"), 11),
+            (manager.ReleaseError("current Owner RELEASED evidence unavailable"), 13),
+            (manager.ReleaseError("current Owner source not RELEASED or ambiguous"), 14),
+            (manager.ReleaseError("required local Git or GitHub operation failed"), 15),
+            (manager.ReleaseError("private unexpected output"), 3),
+            (RuntimeError("private unexpected output"), 3),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected), mock.patch.object(
+                publisher, "observe_local_owner_account",
+                return_value=mock.Mock(status="OWNER_ACCOUNT_OBSERVED")
+            ), mock.patch.object(publisher.shutil, "which", return_value="/unused/gh"), mock.patch.object(
+                publisher.review, "_github_source_readers", return_value=(None, None)
+            ), mock.patch.object(publisher, "promote", side_effect=error) as promote, redirect_stderr(StringIO()) as stderr:
+                code = publisher.main(self.publisher_args("check"))
+                self.assertEqual(code, expected)
+                self.assertEqual(stderr.getvalue(), "AutoRunner source adoption held; existing runner retained.\n")
+                promote.assert_called_once()
+                self.assertIsNone(manager.read_marker(self.root))
+        job = {"id": "source-check", "enabled": True, "schedule": {"type": "once"}}
+        self.assertEqual(runner.dispatch([job], self.state, run=lambda _: 14), 1)
+        saved = json.loads((self.state / "state.json").read_text())
+        activity = json.loads((self.state / "activity.jsonl").read_text())
+        self.assertEqual((saved["source-check"]["status"], saved["source-check"]["exit_code"]), ("FAILED", 14))
+        self.assertEqual(activity["exit_code"], 14)
+
+    def test_non_check_failure_preserves_legacy_exit_three(self):
+        with mock.patch.object(manager, "status", side_effect=manager.ReleaseError(
+            "current Owner RELEASED evidence unavailable"
+        )), redirect_stderr(StringIO()) as stderr:
+            self.assertEqual(publisher.main(self.publisher_args("status")), 3)
+        self.assertEqual(stderr.getvalue(), "AutoRunner source adoption held; existing runner retained.\n")
 
     def reviewed_fixture(self, mismatch=False):
         main = self.git("branch", "--show-current")

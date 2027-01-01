@@ -38,6 +38,73 @@ RUNNER = "tools/local_autorunner.py"
 ROOT_NAME = "autorunner-reviewed-releases"
 _STATUS = re.compile(r"^(?:- )?(?:Session-)?Status:[ \t]*([A-Z_]+)[ \t]*$", re.MULTILINE)
 
+# The fixed runner already persists the child exit code in its existing
+# per-job result/activity. Keep nonzero failure semantics and 3 for an
+# unclassified failure. These codes expose only fixed allowlisted gate labels,
+# never exception text, command/API output, or credentials.
+#
+#  4 host configuration/authority, 5 source scope/integrity, 6 source PR identity,
+#  7 independent review declaration, 8 formal review unavailable,
+#  9 unresolved review, 10 reviewed merge mismatch, 11 required CI,
+# 12 Owner identity/observation, 13 Owner RELEASED missing,
+# 14 current Owner RELEASED not established, 15 required operation unavailable.
+_CHECK_FAILURE_EXIT = {
+    "protected runner release root unavailable": 4,
+    "protected runner release entry redirected": 4,
+    "invalid fixed host parameters": 4,
+    "fixed local owner account unavailable": 4,
+    "existing gh unavailable": 4,
+    "fixed fallback integrity mismatch": 5,
+    "release is not the fixed runner-only source scope": 5,
+    "unknown formal source profile": 5,
+    "unknown formal source repository": 5,
+    "untrusted formal source origin profile": 5,
+    "Git source is not the trusted repository origin": 5,
+    "known runner source does not match canonical baseline": 5,
+    "selected baseline not in actual main first-parent history": 5,
+    "runner source-changing commits unavailable": 5,
+    "source selection does not reconstruct current runner": 5,
+    "staged runner source differs from verified bytes": 5,
+    "invalid source archive path": 5,
+    "source archive contains unsupported symbolic link": 5,
+    "ambiguous source PR discovery": 6,
+    "source PR identity unavailable": 6,
+    "native merged PR mismatch": 6,
+    "required independent review not declared": 7,
+    "formal source review unavailable": 8,
+    "unresolved source review": 9,
+    "reviewed head changed": 10,
+    "reviewed versus actual merged delta mismatch": 10,
+    "real first-parent merge tree mismatch": 10,
+    "unknown formal source CI profile": 11,
+    "unique required main-push workflow evidence unavailable": 11,
+    "required main-push workflow has not succeeded": 11,
+    "required workflow job evidence incomplete": 11,
+    "invalid required workflow job evidence": 11,
+    "required main-commit verification has not succeeded": 11,
+    "invalid PR Owner declaration": 12,
+    "non-devflow Owner": 12,
+    "unexpected Owner": 12,
+    "untrusted Owner Issue": 12,
+    "Owner comment count unavailable": 12,
+    "Owner comment identity drift": 12,
+    "Owner comment observations incomplete": 12,
+    "current Owner RELEASED evidence unavailable": 13,
+    "current Owner source not RELEASED or ambiguous": 14,
+    "required local Git or GitHub operation unavailable": 15,
+    "required local Git or GitHub operation failed": 15,
+    "invalid GitHub API response": 15,
+    "GitHub main SHA unavailable": 15,
+    "GitHub main changed during source fetch; retry later": 15,
+}
+
+
+def _check_failure_exit(error: Exception) -> int:
+    if (isinstance(error, release.ReleaseError) and len(error.args) == 1
+            and type(error.args[0]) is str):
+        return _CHECK_FAILURE_EXIT.get(error.args[0], 3)
+    return 3
+
 
 def require(condition: bool, message: str) -> None:
     if not condition:
@@ -279,11 +346,11 @@ def main(argv: list[str] | None = None) -> int:
                              readers=review._github_source_readers())
         print(result, flush=True)
         return 0
-    except Exception:
+    except Exception as error:
         # Failure is local to source adoption; the existing selected/pinned
         # runner remains available. Never expose provider or command output.
         print("AutoRunner source adoption held; existing runner retained.", file=sys.stderr)
-        return 3
+        return _check_failure_exit(error) if args.mode == "check" else 3
 
 
 if __name__ == "__main__":
