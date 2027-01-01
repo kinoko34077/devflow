@@ -19,9 +19,10 @@ from tools import review_readiness  # noqa: E402
 
 SIGNATURE = "Signed: Claude Code headless "
 REQUIRED_CHECKS = ("verify", "pr-owner-metadata")
-# Code can carry security-sensitive changes, which need the owner's confirmation
-# (AGENTS.md). Review and checks cannot tell them apart, so code is left out.
-_ROOTS = ("tests/", "docs/", "features/")
+# Code and tests can carry or hide security-sensitive changes, which need the
+# owner's confirmation (AGENTS.md). Review and checks cannot tell them apart, so
+# only documentation is admitted.
+_ROOTS = ("docs/", "features/")
 
 
 def _gh(argv):
@@ -60,11 +61,11 @@ def blockers(repository, number, *, run=_gh, readers=None):
         if not found or max(found, key=lambda c: c["id"]).get("conclusion") != "success":
             reasons.append("CHECK_NOT_PASSED:" + name)
     files = run([root + "/pulls/" + str(number) + "/files?per_page=100"])
-    paths = [p for f in files for p in (f.get("filename"), f.get("previous_filename")) if p]
-    # A removed test or document weakens what later merges are judged by.
-    if len(files) >= 100 or not paths or any(
-            not p.startswith(_ROOTS) for p in paths) or any(
-            f.get("status") == "removed" for f in files):
+    # Removed and renamed files are refused with everything else.
+    if not files or len(files) >= 100 or any(
+            f.get("status") not in ("added", "modified")
+            or not str(f.get("filename") or "").startswith(_ROOTS)
+            or not str(f.get("filename")).endswith(".md") for f in files):
         reasons.append("PATHS_NEED_ANOTHER_MERGER")
     return sha, reasons
 
