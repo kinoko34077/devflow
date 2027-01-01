@@ -390,6 +390,25 @@ class GoalContextTests(unittest.TestCase):
         self.assertEqual(current["reason_code"], "CONFLICTING_OVERRIDES")
         self.assertNotIn("value", current)
 
+    def test_multiple_conflicts_preserve_all_claim_references(self):
+        parent = self.make_issue("org/repo", 11, self.v2_context([
+            self.claim("old", "runtime.mode", "safe"),
+            self.claim("other", "runtime.mode", "preview", scope="preview"),
+        ]))
+        child = self.make_issue("org/repo", 14, self.v2_context([
+            self.claim("new-a", "runtime.mode", "fast", supersedes="org/repo#11:old"),
+            self.claim("new-b", "runtime.mode", "balanced", supersedes="org/repo#11:old"),
+            self.claim("new-c", "runtime.mode", "slow"),
+        ], parent_goal_ref="org/repo#11"))
+        result = issue_goal_context.resolve_goal_context(child, lambda _repo, _number: parent)
+        effective = {(item["key"], item["scope"]): item for item in result["effective_specifications"]}
+        conflict = effective[("runtime.mode", "default")]
+        self.assertEqual(conflict["state"], "unknown")
+        self.assertEqual(set(conflict["conflicting_claim_refs"]), {
+            "org/repo#14:new-a", "org/repo#14:new-b", "org/repo#14:new-c",
+        })
+        self.assertEqual(effective[("runtime.mode", "preview")]["value"], "preview")
+
     def test_wrong_key_or_scope_supersedes_does_not_conflict_unrelated_claim(self):
         parent = self.make_issue("org/repo", 11, self.v2_context([
             self.claim("target", "runtime.mode", "safe"),
