@@ -108,3 +108,40 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 Use `--event failure` for a failed turn. Use `--event idle` only for a verified
 explicit hold; it does not advance the linear count. Never report an outcome
 you have not verified, and do not edit `state.json` to release a reservation.
+
+## Existing native Codex caller
+
+An already authorized Codex caller can use the same cycle instance lifecycle.
+There is no native Codex fixed job installed by this runbook. Check the actual
+existing subscription/usage allowance and exact model, genuine current task,
+source/Owner context, and absence of an active duplicate **before** reserving
+a new run. Do not retrospectively reserve an already completed inference.
+
+Register/observe/reserve with the existing `local_autorunner cycle` commands
+above, using the chosen Codex instance and unique run ID; launch only on
+`RESERVED`. Pass the returned instruction to the existing native
+`codex exec --json` call, retaining its exact stdout JSONL and exit code.
+At the existing native output-retention boundary, the trusted caller invokes:
+
+```python
+from tools.codex_cycle_adapter import record_native_terminal
+
+terminal = record_native_terminal(
+    state_dir, instance, run_id=run_id, generation=reserved_generation,
+    retained_stdout=existing_native_stdout_path, returncode=exit_code,
+    source_replacement=uses_existing_source_replacement_schema,
+)
+```
+
+The caller correlates the retained bytes and exit status to the exact reserved
+process. The adapter uses the existing cycle state and returns `RECORDED`
+with its next kind, `DUPLICATE`, `BUSY`, or `UNKNOWN`. It never starts a new
+process. Retry only the same verified terminal event on lock contention, not
+the model call. Unknown terminal evidence stays reserved; an explicit hold
+or the existing structured source-replacement no-edit result records idle
+without increasing the linear count. Candidate bytes still require the
+existing independent Oracle/Owner/PR path. After a known terminal, an already
+authorized caller may select the next distinct eligible task immediately,
+checking mode and existing authorization again; manual/stopped prevent the
+next reservation. No new scheduling, permission, model or paid usage is
+granted here.
