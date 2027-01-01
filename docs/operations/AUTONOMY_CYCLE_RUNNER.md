@@ -82,6 +82,12 @@ match command prefixes and are not a sandbox: `gh api` on those paths also
 accepts other methods and can attach local files, so keep the checkout and the
 account free of anything that must not be published.
 
+The turn is also told to check the open PRs signed by its instance before new
+work and to leave merging to others. Accepting those PRs still needs a separate
+reviewer and the normal merge rules. With or without `--github-repo`, the turn
+after a recorded failure is told to look for unfinished changes in the checkout
+before new work.
+
 ### Publishing a turn's local commits
 
 Without `--github-repo`, a turn's local commits stay in the checkout. A
