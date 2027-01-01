@@ -256,6 +256,27 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.state()["linear_completed"], 1)
         self.assertEqual(len(self.calls), 1)
 
+    def test_cycle_observes_state_once_before_reservation(self):
+        with patch.object(adapter, "_command", wraps=adapter._command) as command:
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
+        self.assertEqual([call.args[2] for call in command.call_args_list],
+                         ["status", "begin", "success"])
+
+    def test_busy_adapter_does_not_read_shared_state(self):
+        lock = runner.acquire(self.root / "claude-claude.lock")
+        self.assertIsNotNone(lock)
+        try:
+            with patch.object(adapter, "_command", wraps=adapter._command) as command:
+                self.assertEqual(self.run_cycle(), "BUSY")
+                command.assert_not_called()
+        finally:
+            runner.release(lock)
+
+    def test_invalid_instance_is_rejected_before_opening_a_lock(self):
+        for instance in ("../other", "", None):
+            with self.subTest(instance=instance), self.assertRaises(ValueError):
+                adapter.run_cycle(self.root, instance, "/bin/claude", str(self.root))
+
     def test_unregistered_instance_is_not_launched(self):
         status = adapter.run_cycle(self.root, "other", "/bin/claude", str(self.root),
                                    launch=lambda *a: self.fail("launched"))
