@@ -20,13 +20,19 @@ def pr(**over):
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
                   files=("docs/a.md",), status="modified",
-                  mode="100644", threads=(), ready_again=True, compare_base="b" * 40, blob="c" * 40, count=None):
+                  mode="100644", threads=(), ready_again=True, compare_base="b" * 40, blob="c" * 40, count=None, drift=None):
         calls = []
+        pull_reads = 0
 
         def run(argv):
+            nonlocal pull_reads
             calls.append(argv)
             if argv[0] == "repos/o/r/pulls/5":
-                return pull or pr(changed_files=len(files) if count is None else count)
+                pull_reads += 1
+                result = pull or pr(changed_files=len(files) if count is None else count)
+                if drift and pull_reads == drift[0]:
+                    result = {**result, drift[1]: {**result[drift[1]], "sha": "d" * 40}}
+                return result
             if argv[0] == "graphql":
                 nodes = [{"id": i, "isResolved": done, "comments": {"nodes": [
                     {"author": {"__typename": kind, "login": login}}]}}
@@ -85,6 +91,17 @@ class LoopMergeTests(unittest.TestCase):
             with self.subTest(case=case):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+
+    def test_changed_base_or_head_never_merges(self):
+        for field in ("base", "head"):
+            for read in (2, 3):
+                with self.subTest(field=field, read=read):
+                    outcome, merged = self.run_merge(
+                        threads=(("a", False, "Bot", "chatgpt-codex-connector"),),
+                        drift=(read, field))
+                    self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+                    if read == 2:
+                        self.assertEqual(self.resolved, [])
 
     def test_a_verdict_that_changes_while_listing_threads_resolves_nothing(self):
         outcome, merged = self.run_merge(
