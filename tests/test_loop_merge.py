@@ -166,8 +166,10 @@ class LoopMergeTests(unittest.TestCase):
     def test_command_names_the_runners_interpreter(self):
         command = adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere")
         self.assertTrue(command.startswith(Path(sys.executable).as_posix() + " -B "))
-        with mock.patch.object(adapter.sys, "executable", "/opt/my python/bin/python3"):
-            self.assertIsNone(adapter._merge_command("o/r", "claude-main", "/tmp/elsewhere"))
+        # An interpreter under a path with spaces falls back to the bare name, as the read command does.
+        with mock.patch.object(adapter, "_PYTHON", "python"):
+            self.assertTrue(adapter._merge_command(
+                "o/r", "claude-main", "/tmp/elsewhere").startswith("python -B "))
 
     def test_command_is_offered_only_outside_the_turn_checkout(self):
         offered, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
