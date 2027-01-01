@@ -23,8 +23,13 @@ from tools import local_autorunner as runner
 from tools.generated_artifact_packager import SOURCE_REPLACEMENT_OUTPUT_SCHEMA
 
 
+# Legacy retained-stdout classification has no separate result-file contract.
+# The actual native caller/readback always supplies bytes or explicit None.
+_RESULT_NOT_SUPPLIED = object()
+
+
 def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
-                   advisory_reassessment=False, result_raw: bytes | None = None):
+                   advisory_reassessment=False, result_raw=_RESULT_NOT_SUPPLIED):
     """Classify one completed native CLI turn, or None for unproven terminal.
 
     An explicit no-work response doesn't advance the shared progress count.
@@ -82,8 +87,11 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
         return "idle"
     if source_replacement:
         try:
+            if result_raw is not _RESULT_NOT_SUPPLIED:
+                if type(result_raw) is not bytes or result_raw.decode("utf-8").strip() != final:
+                    return None
             result = json.loads(final)
-        except (ValueError, RecursionError):
+        except (UnicodeError, ValueError, RecursionError):
             return None
         if (type(result) is not dict or set(result) != {"summary", "edits"}
                 or type(result["summary"]) is not str

@@ -37,11 +37,19 @@ class NativeCodexCycleTests(unittest.TestCase):
         self.assertIsNone(native_outcome(events("work") + events("work"), 0))
 
     def test_structured_noedit_is_not_progress(self):
-        self.assertEqual(native_outcome(events('{"summary":"no justified edit","edits":[]}'),
-                                       0, source_replacement=True), "idle")
-        self.assertEqual(native_outcome(events('{"summary":"candidate","edits":[{"path":"a.py","before_sha256":"abc","before":"a","after":"b"}]}'),
-                                       0, source_replacement=True), "success")
-        self.assertIsNone(native_outcome(events("not structured"), 0, source_replacement=True))
+        noedit = '{"summary":"no justified edit","edits":[]}'
+        candidate = '{"summary":"candidate","edits":[{"path":"a.py","before_sha256":"abc","before":"a","after":"b"}]}'
+        self.assertEqual(native_outcome(events(noedit), 0, source_replacement=True,
+                                        result_raw=noedit.encode()), "idle")
+        self.assertEqual(native_outcome(events(candidate), 0, source_replacement=True,
+                                        result_raw=candidate.encode()), "success")
+        self.assertEqual(native_outcome(events(candidate), 0, source_replacement=True), "success")
+        self.assertIsNone(native_outcome(events(candidate), 0, source_replacement=True,
+                                         result_raw=None))
+        self.assertIsNone(native_outcome(events(candidate), 0, source_replacement=True,
+                                         result_raw=b'{"summary":"different","edits":[]}'))
+        self.assertIsNone(native_outcome(events("not structured"), 0, source_replacement=True,
+                                         result_raw=b"not structured"))
 
     def test_saved_terminal_handoff_and_unknown_retention(self):
         with tempfile.TemporaryDirectory() as d:
@@ -130,13 +138,14 @@ if "--output-schema" in args:
     assert schema["required"] == ["summary", "edits"]
     assert "before_sha256" in prompt and "Source proposal only" in prompt
     result = {"summary":"fixture only","edits":[]}
-    if mode == "success":
+    if mode in ("success", "missing", "mismatch"):
         result["edits"] = [{"path":"a.py","before_sha256":"0"*64,"before":"a","after":"b"}]
     text = json.dumps(result)
 else:
     assert "Read-only reassessment only" in prompt and "CYCLE_HOLD" in prompt
     text = "CYCLE_HOLD" if mode == "idle" else "Reassess: continue concrete scoped work; evidence supports it."
-Path(args[args.index("-o")+1]).write_text("changed result" if mode == "mismatch" else text)
+if mode != "missing":
+    Path(args[args.index("-o")+1]).write_text("changed result" if mode == "mismatch" else text)
 rows = [{"type":"thread.started","thread_id":"fixture-thread"},
         {"type":"turn.started"},
         {"type":"item.completed","item":{"type":"agent_message","text":text}}]
@@ -324,6 +333,26 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         self.assertEqual(next_result["status"], "RECORDED")
         self.assertEqual(next_result["state"]["linear_completed"], 1)
         self.assertEqual(self.calls(), ["probe","exec","probe","exec"])
+
+    def _assert_unproven_structured_result(self, mode):
+        self.settings(mode)
+        result = self.invoke("unproven-" + mode)
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["native_returncode"], 0)
+        self.assertEqual(self.state_now()["linear_completed"], 0)
+        self.assertEqual(self.state_now()["active"]["generation"], result["generation"])
+        retained = self.retained("unproven-" + mode, result, advisory=False)
+        self.assertEqual(retained["status"], "RETAINED_NATIVE_TERMINAL_EVIDENCE")
+        self.assertFalse(retained["terminal_proven"])
+        self.assertFalse(retained["quality_accepted"])
+        self.assertEqual(self.invoke("unproven-" + mode)["status"], "ALREADY_RETAINED_NO_REPLAY")
+        self.assertEqual(self.calls(), ["probe", "exec"])
+
+    def test_structured_missing_result_file_does_not_advance(self):
+        self._assert_unproven_structured_result("missing")
+
+    def test_structured_mismatched_result_file_does_not_advance(self):
+        self._assert_unproven_structured_result("mismatch")
 
     def test_historical_receipt_survives_later_turn(self):
         from tools.codex_cycle_adapter import read_retained_native_terminal
