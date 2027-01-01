@@ -205,9 +205,14 @@ def promote(*, root: Path, repo: Path, fallback: Path, fallback_sha: str,
         # model, job run, state write or second scheduler is introduced.
         with tempfile.TemporaryDirectory(prefix=".candidate-", dir=root) as tmp:
             stage = Path(tmp) / selected
-            target = stage / RUNNER
-            target.parent.mkdir(parents=True)
-            target.write_bytes(current_bytes)
+            stage.mkdir()
+            # The existing archive admission rejects Git symlinks and unsafe
+            # paths. A bare git-show blob could turn a symlink target string
+            # into an executable regular file, unlike the reviewed tree.
+            release.source_archive(repo, selected, stage, paths=(RUNNER,))
+            target = _fixed_file(stage / RUNNER, "local_autorunner.py")
+            require(target.read_bytes() == current_bytes,
+                    "staged runner source differs from verified bytes")
             release.run([str(python), "-I", "-B", str(target), "check", "--state-dir", str(state_dir)])
             digest = release.release_tree_digest(stage)
             (root / "releases").mkdir(exist_ok=True)

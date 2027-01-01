@@ -217,6 +217,20 @@ class FixedPublisherTests(unittest.TestCase):
                 publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None))
         ci.assert_not_called()
 
+    def test_symlink_source_is_not_materialized_as_runner_program(self):
+        self.runner.unlink()
+        # "pass" as a symlink target is also a no-op Python program if the
+        # target string is copied into a regular file by mistake.
+        (self.runner.parent / "pass").write_bytes(self.fallback.read_bytes())
+        try:
+            self.runner.symlink_to("pass")
+        except OSError:
+            self.skipTest("symlink support unavailable")
+        changed = self.commit("runner symlink")
+        with self.assertRaises(manager.ReleaseError):
+            self.promote(changed)
+        self.assertIsNone(manager.read_marker(self.root))
+
     def test_candidate_scope_cannot_include_mcp_or_other_file(self):
         self.runner.write_bytes(self.runner.read_bytes() + b"\n# change\n")
         change = self.commit("change")
