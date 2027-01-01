@@ -1,12 +1,18 @@
+import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from tools import local_autorunner as runner
-from tools.codex_cycle_adapter import native_outcome, record_native_terminal
+from tools.codex_cycle_adapter import (
+    native_outcome, record_native_terminal, run_authorized_source_once,
+)
+from tools.generated_artifact_packager import prepare_source_replacement_input
 
 
 def events(text, terminal="turn.completed"):
@@ -77,6 +83,205 @@ class NativeCodexCycleTests(unittest.TestCase):
             resumed=runner.cycle_command(root,"codex","status")["state"]
             self.assertEqual(runner.cycle_command(root,"codex","begin",run_id="third",
                 generation=resumed["generation"])["status"],"RESERVED")
+
+
+# The executable fixture exercises the actual local status/exec process contract;
+# it has no provider, credentials, network, or repository-write action.
+_NATIVE_FIXTURE = r'''
+import json
+from pathlib import Path
+import sys
+
+root = Path(__file__).parent
+settings = json.loads((root / "provider.json").read_text())
+with (root / "calls.txt").open("a") as log:
+    log.write(("probe" if sys.argv[1] == "app-server" else "exec") + "\n")
+if sys.argv[1] == "app-server":
+    for line in sys.stdin:
+        req = json.loads(line)
+        if "id" not in req:
+            continue
+        method = req["method"]
+        if method == "initialize":
+            result = {"initialized": True}
+        elif method == "account/rateLimits/read":
+            result = {"ordinaryUsageAllowed": settings.get("ordinary", True),
+                      "rateLimits": {"credits": {"hasCredits": settings.get("credits", False)},
+                                     "spendControlReached": False, "rateLimitReachedType": None}}
+        elif method == "model/list":
+            result = {"data": [{"id": "gpt-6-luna", "model": "gpt-6-luna",
+                                "isDefault": settings.get("default", True)}]}
+        else:
+            raise AssertionError("unexpected native status method " + method)
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}), flush=True)
+    raise SystemExit(0)
+
+args = sys.argv[1:]
+assert args[:4] == ["-a", "never", "-c", 'web_search="disabled"']
+assert args[4] == "exec"
+assert args[args.index("--model")+1] == "gpt-6-luna"
+assert args[args.index("--sandbox")+1] == "read-only"
+assert "--ephemeral" in args and "--json" in args and args[-1] == "-"
+schema = json.loads(Path(args[args.index("--output-schema")+1]).read_text())
+assert schema["required"] == ["summary", "edits"]
+prompt = sys.stdin.buffer.read().decode()
+assert "before_sha256" in prompt and "Source proposal only" in prompt
+mode = settings["mode"]
+result = {"summary":"fixture only","edits":[]}
+if mode == "success":
+    result["edits"] = [{"path":"a.py","before_sha256":"0"*64,"before":"a","after":"b"}]
+text = json.dumps(result)
+Path(args[args.index("-o")+1]).write_text(text)
+rows = [{"type":"thread.started","thread_id":"fixture-thread"},
+        {"type":"turn.started"},
+        {"type":"item.completed","item":{"type":"agent_message","text":text}}]
+if mode == "tool":
+    rows.append({"type":"item.completed","item":{"type":"command_execution"}})
+if mode == "failed":
+    rows.append({"type":"turn.failed"})
+elif mode != "unknown":
+    rows.append({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}})
+for row in rows:
+    print(json.dumps(row), flush=True)
+raise SystemExit(1 if mode == "failed" else 0)
+'''
+
+
+@unittest.skipUnless(os.name == "posix", "executable native CLI fixture uses POSIX shebang")
+class AuthorizedNativeCallerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        clean_env = patch.dict(os.environ)
+        clean_env.start()
+        self.addCleanup(clean_env.stop)
+        for key in ("ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+            os.environ.pop(key, None)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        (self.state / "jobs.json").write_text('{"schema_version":1,"jobs":[]}')
+        runner.cycle_command(self.state, "codex", "mode", participation="auto")
+        self.codex = self.root / "codex"
+        self.codex.write_text("#!" + sys.executable + "\n" + _NATIVE_FIXTURE)
+        self.codex.chmod(0o700)
+        limits = {"max_files":1, "max_file_bytes":1024, "max_total_bytes":1024,
+                  "max_archive_bytes":1024, "max_expansion_ratio":100}
+        self.prepared = prepare_source_replacement_input(
+            "actual scoped fixture", ["a.py"], limits, {"a.py":b"a"})
+        self.grants = []
+
+    def settings(self, mode, **kwargs):
+        (self.root / "provider.json").write_text(json.dumps({"mode":mode, **kwargs}))
+
+    def state_now(self):
+        return runner.cycle_command(self.state, "codex", "status")["state"]
+
+    def calls(self):
+        path = self.root / "calls.txt"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def authority(self, run_id, generation, digest, model):
+        active = self.state_now()["active"]
+        self.assertEqual(active["run_id"], run_id)
+        self.assertEqual(active["generation"], generation)
+        path = self.state / ("codex-native-attempt-" + hashlib.sha256(run_id.encode()).hexdigest())
+        self.assertEqual(json.loads((path/"reservation.json").read_text())["generation"],generation)
+        self.assertTrue((path/"prompt.txt").is_file())
+        self.assertFalse((path/"events.jsonl").exists())
+        self.grants.append((run_id, generation, digest, model))
+        return True
+
+    def invoke(self, run_id, *, generation=None, authority=None, expected_digest=None):
+        return run_authorized_source_once(
+            self.state, "codex", run_id=run_id,
+            generation=self.state_now()["generation"] if generation is None else generation,
+            prepared_source=self.prepared,
+            prepared_sha256=(hashlib.sha256(self.prepared.encode()).hexdigest()
+                             if expected_digest is None else expected_digest),
+            codex=str(self.codex),
+            revalidate_authority=self.authority if authority is None else authority)
+
+    def test_existing_cli_idle_success_and_no_repeat(self):
+        self.settings("idle")
+        result = self.invoke("actual-first")
+        self.assertEqual(result["status"], "RECORDED")
+        self.assertEqual(result["state"]["last"]["outcome"], "IDLE")
+        self.assertEqual(result["state"]["linear_completed"], 0)
+        self.assertEqual(self.grants, [("actual-first", result["state"]["last"]["generation"],
+            hashlib.sha256(self.prepared.encode()).hexdigest(), "gpt-6-luna")])
+        root = Path(result["evidence_dir"])
+        self.assertEqual(hashlib.sha256((root/"events.jsonl").read_bytes()).hexdigest(),
+                         result["stdout_sha256"])
+        self.assertEqual(json.loads((root/"reservation.json").read_text())["run_id"],"actual-first")
+        self.assertEqual(hashlib.sha256((root/"prompt.txt").read_bytes()).hexdigest(),
+                         result["prompt_sha256"])
+        self.assertEqual(self.invoke("actual-first")["status"], "ALREADY_RETAINED_NO_REPLAY")
+        self.assertEqual(self.calls(), ["probe","exec"])
+        self.settings("success")
+        next_result = self.invoke("actual-second")
+        self.assertEqual(next_result["status"], "RECORDED")
+        self.assertEqual(next_result["state"]["linear_completed"], 1)
+        self.assertEqual(self.calls(), ["probe","exec","probe","exec"])
+
+    def test_status_blocks_before_reservation_authority_blocks_after_retention(self):
+        self.settings("idle", credits=True)
+        initial = self.state_now()
+        for key in ("ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "fixture-only"}):
+                self.assertEqual(self.invoke("alternate-auth")["status"],"AUTH_PATH_BLOCKED")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.invoke("credit-denied")["status"],"USAGE_MODEL_BLOCKED")
+        self.settings("idle", default=False)
+        self.assertEqual(self.invoke("model-denied")["status"],"USAGE_MODEL_BLOCKED")
+        self.settings("idle", ordinary=False)
+        self.assertEqual(self.invoke("quota-denied")["status"],"USAGE_MODEL_BLOCKED")
+        self.assertEqual(self.state_now(), initial)
+        self.settings("idle")
+        self.assertEqual(self.invoke("wrong-digest", expected_digest="0"*64)["status"],
+                         "SOURCE_DIGEST_MISMATCH")
+        self.assertEqual(self.state_now(), initial)
+        self.assertEqual(self.calls(), ["probe"]*3)
+        def revoked(*args):
+            self.authority(*args)
+            return False
+        denied = self.invoke("authority-denied", authority=revoked)
+        self.assertEqual(denied["status"],"AUTHORITY_BLOCKED")
+        self.assertEqual(denied["cycle_result"]["state"]["last"]["outcome"],"FAILURE")
+        self.assertIsNone(self.state_now()["active"])
+        self.assertEqual(self.state_now()["linear_completed"],0)
+        self.assertFalse((Path(denied["evidence_dir"])/"events.jsonl").exists())
+        self.assertEqual(self.calls(), ["probe"]*4)
+        self.assertEqual(len(self.grants), 1)
+        self.assertEqual(self.invoke("stale", generation=99)["status"],"STALE")
+        runner.cycle_command(self.state,"codex","mode",participation="manual")
+        self.assertEqual(self.invoke("paused")["status"],"PAUSED")
+        self.assertEqual(self.calls(), ["probe"]*4)
+
+    def test_unknown_retains_reservation_and_never_relaunches(self):
+        self.settings("unknown")
+        first = self.invoke("unknown-first")
+        self.assertEqual(first["status"],"UNKNOWN")
+        self.assertTrue((Path(first["evidence_dir"])/"events.jsonl").is_file())
+        self.assertEqual(self.state_now()["active"]["run_id"],"unknown-first")
+        self.assertEqual(self.invoke("unknown-first")["status"],"ALREADY_RETAINED_NO_REPLAY")
+        self.assertEqual(self.invoke("different-while-unknown")["status"],"BUSY")
+        self.assertEqual(self.calls(), ["probe","exec"])
+
+    def test_source_tool_evidence_is_not_a_success(self):
+        self.settings("tool")
+        first = self.invoke("unexpected-tool")
+        self.assertEqual(first["status"],"UNKNOWN")
+        self.assertEqual(self.state_now()["active"]["run_id"],"unexpected-tool")
+        self.assertEqual(self.state_now()["linear_completed"],0)
+
+    def test_explicit_failure_reassesses_without_second_launch(self):
+        self.settings("failed")
+        first = self.invoke("known-failure")
+        self.assertEqual(first["status"],"RECORDED")
+        self.assertEqual(first["state"]["last"]["outcome"],"FAILURE")
+        self.assertEqual(first["next_kind"],"REASSESS")
+        self.assertEqual(self.calls(),["probe","exec"])
 
 
 if __name__=="__main__":

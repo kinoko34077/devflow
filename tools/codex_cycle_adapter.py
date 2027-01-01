@@ -1,14 +1,23 @@
 """Project native Codex JSONL terminal evidence into the existing autonomy cycle.
 
-This is a source/terminal adapter, not a launcher, scheduler or permission gate.
-The already authorized caller owns the exact native child process, persistence
-of its unmodified stdout, process exit status, reservation identity, and
-next-work selection. Never use returned model text as execution authority.
+This adapter may run one exact source-only native turn for an existing trusted
+caller. It neither selects work nor grants authorization, installs a schedule,
+registers participation or adds credentials. The caller owns current source,
+permission, stable request identity and next-work selection. Never treat model
+output as execution authority.
 """
+import hashlib
 import json
+import os
 from pathlib import Path
+import queue
+import subprocess
+import threading
+import time
+from typing import Callable
 
 from tools import local_autorunner as runner
+from tools.generated_artifact_packager import SOURCE_REPLACEMENT_OUTPUT_SCHEMA
 
 
 def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False):
@@ -36,6 +45,13 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False):
             or type(started[0].get("thread_id")) is not str
             or not started[0]["thread_id"] or len(turns) != 1 or len(terminal) != 1
             or rows[-1] is not terminal[0]):
+        return None
+    if source_replacement and any(
+            str(row.get("type", "")).startswith("item.")
+            and (type(row.get("item")) is not dict
+                 or row["item"].get("type") not in ("agent_message", "reasoning"))
+            for row in rows):
+        # This launch is source-only. Unexpected tool activity needs reconciliation.
         return None
     if terminal[0]["type"] == "turn.failed":
         return "failure" if returncode != 0 else None
@@ -82,5 +98,240 @@ def record_native_terminal(state_dir: Path, instance: str, *, run_id: str,
                                   generation=generation)
     if result["status"] == "RECORDED":
         _, observation = runner.cycle_transition(result["state"], "status")
-        result = {**result, "next_kind": observation["next_kind"]}
+        result = {**result, "next_kind": observation["next_kind"],
+                  "stdout_sha256": hashlib.sha256(raw).hexdigest()}
     return result
+
+
+_NATIVE_MODEL = "gpt-6-luna"
+
+
+def _probe_native_status(codex: str, cwd: Path):
+    """Observe the existing local Codex account/model using status-only RPCs."""
+    try:
+        process = subprocess.Popen(
+            [codex, "app-server"], cwd=cwd, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            encoding="utf-8", bufsize=1)
+    except OSError:
+        return None
+    responses: queue.Queue = queue.Queue()
+
+    def read():
+        try:
+            for line in process.stdout:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if type(row) is dict and "id" in row:
+                    responses.put(row)
+        except (OSError, UnicodeError):
+            pass
+        finally:
+            responses.put(None)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+
+    def send(row):
+        process.stdin.write(json.dumps(row) + "\n")
+        process.stdin.flush()
+
+    def request(number, method, params=None):
+        row = {"jsonrpc": "2.0", "id": number, "method": method}
+        if params is not None:
+            row["params"] = params
+        send(row)
+        deadline = time.monotonic() + 9
+        while True:
+            response = responses.get(timeout=max(0, deadline - time.monotonic()))
+            if response is None:
+                return None
+            if response.get("id") == number:
+                return response.get("result") if "error" not in response else None
+    try:
+        if request(1, "initialize", {"clientInfo": {
+                "name": "devflow-native-codex-status", "version": "1.0.0"}}) is None:
+            return None
+        send({"jsonrpc": "2.0", "method": "initialized"})
+        rate = request(2, "account/rateLimits/read")
+        models = request(3, "model/list", {"limit": 100, "includeHidden": False})
+        return rate, models
+    except (OSError, ValueError, queue.Empty):
+        return None
+    finally:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        reader.join(timeout=2)
+        process.stdout.close()
+
+
+def _ordinary_luna_available(observation):
+    """Fail closed unless ordinary local use and the exact existing model are observed."""
+    if not isinstance(observation, tuple) or len(observation) != 2:
+        return False
+    rate, models = observation
+    if type(rate) is not dict or type(models) is not dict:
+        return False
+    limits = rate.get("rateLimits")
+    if type(limits) is not dict or type(limits.get("credits")) is not dict:
+        return False
+    if (rate.get("ordinaryUsageAllowed") is not True
+            or limits["credits"].get("hasCredits") is not False
+            or limits.get("spendControlReached") is not False
+            or limits.get("rateLimitReachedType") is not None):
+        return False
+    entries = models.get("data")
+    if type(entries) is not list:
+        return False
+    matching = [row for row in entries if type(row) is dict
+                and row.get("id") == _NATIVE_MODEL]
+    return (len(matching) == 1 and matching[0].get("model") == _NATIVE_MODEL
+            and matching[0].get("isDefault") is True)
+
+
+def _write_retained(path: Path, raw: bytes):
+    with path.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def run_authorized_source_once(
+    state_dir: Path, instance: str, *, run_id: str, generation: int,
+    prepared_source: str, prepared_sha256: str, codex: str,
+    revalidate_authority: Callable[[str, int, str, str], bool],
+):
+    """Run one existing, separately approved native source replacement request.
+
+    An already trusted operator (not a model, producer, locator or queue) must
+    choose a stable one-use run ID, preauthorize the exact prepared source SHA256
+    from the existing source-preparation helper, and provide a targeted grant
+    revalidator for that run/generation/digest/model. That callback is invoked
+    once immediately before native launch, after local reservation/evidence
+    retention. This function never acquires a grant or claims work.
+    Participation must already be auto. Each run has a private exclusive
+    evidence directory under the same state root; do not use a different run ID
+    to retry the same request. Unknown terminal evidence remains reserved.
+    """
+    if not state_dir.is_absolute():
+        raise ValueError("state directory must be an existing absolute path")
+    state_dir = state_dir.resolve()
+    if (not state_dir.is_dir() or any((p / ".git").exists()
+                                   for p in (state_dir, *state_dir.parents))
+            or not Path(codex).is_absolute() or not Path(codex).is_file()
+            or (os.name != "nt" and not os.access(codex, os.X_OK))
+            or type(run_id) is not str or not runner._CYCLE_RUN.fullmatch(run_id)
+            or type(generation) is not int or generation < 0
+            or type(prepared_source) is not str or not prepared_source.strip()
+            or not callable(revalidate_authority)):
+        raise ValueError("invalid trusted native source request")
+    source_digest = hashlib.sha256(prepared_source.encode("utf-8")).hexdigest()
+    if source_digest != prepared_sha256:
+        return {"status": "SOURCE_DIGEST_MISMATCH"}
+    evidence = state_dir / ("codex-native-attempt-" + hashlib.sha256(run_id.encode()).hexdigest())
+    if evidence.exists() or evidence.is_symlink():
+        return {"status": "ALREADY_RETAINED_NO_REPLAY", "evidence_dir": str(evidence)}
+    observed = runner.cycle_command(state_dir, instance, "status")
+    if observed["status"] != "OBSERVED":
+        return observed
+    current = observed["state"]
+    if current["generation"] != generation:
+        return {"status": "STALE"}
+    if current["active"] is not None:
+        return {"status": "BUSY"}
+    if current["mode"] != "auto":
+        return {"status": "PAUSED"}
+    # The local subscription route must not inherit an alternate API/token provider.
+    if any(os.environ.get(name) for name in (
+            "ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE")):
+        return {"status": "AUTH_PATH_BLOCKED"}
+    if not _ordinary_luna_available(_probe_native_status(codex, state_dir)):
+        return {"status": "USAGE_MODEL_BLOCKED"}
+    reserved = runner.cycle_command(state_dir, instance, "begin",
+                                    run_id=run_id, generation=generation)
+    if reserved["status"] != "RESERVED":
+        return reserved
+    active_generation = reserved["state"]["active"]["generation"]
+    prompt = (reserved["instruction"] + "\nSource proposal only: do not use tools or "
+              "inspect local files. Use the supplied exact source data. The supplied original "
+              "digests were computed by the caller; copy them, do not attempt to recalculate "
+              "them. The existing materializer verifies actual bytes.\n" +
+              prepared_source).encode("utf-8")
+    prompt_digest = hashlib.sha256(prompt).hexdigest()
+    context = {"run_id": run_id, "generation": active_generation,
+               "evidence_dir": str(evidence), "prompt_sha256": prompt_digest}
+    try:
+        evidence.mkdir(mode=0o700)
+        if os.name == "posix":
+            parent_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        _write_retained(evidence / "prompt.txt", prompt)
+        _write_retained(evidence / "schema.json", json.dumps(
+            SOURCE_REPLACEMENT_OUTPUT_SCHEMA, ensure_ascii=False).encode("utf-8"))
+        runner.save(evidence / "reservation.json", {
+            "run_id": run_id, "generation": active_generation, "kind": reserved["kind"],
+            "source_prompt_sha256": source_digest, "prompt_sha256": prompt_digest,
+            "model": _NATIVE_MODEL,
+        })
+    except FileExistsError:
+        # Prior evidence raced with reservation. Never launch or clear it blindly.
+        return {"status": "UNKNOWN_RESERVED", **context}
+    except OSError:
+        # Preparation failed before the child could be launched.
+        result = runner.cycle_command(state_dir, instance, "failure", run_id=run_id,
+                                      generation=active_generation)
+        return {"status": "PREPARE_FAILED", "cycle_result": result, **context}
+
+    # The trusted source owner rechecks the exact grant after local retention.
+    # A revoked/unavailable grant cannot launch a model; the reservation has a
+    # known non-executed failure and must not be replayed.
+    try:
+        authorized = revalidate_authority(
+            run_id, active_generation, source_digest, _NATIVE_MODEL) is True
+    except Exception:
+        authorized = False
+    if not authorized:
+        result = runner.cycle_command(state_dir, instance, "failure", run_id=run_id,
+                                      generation=active_generation)
+        return {"status": "AUTHORITY_BLOCKED", "cycle_result": result, **context}
+
+    events_path = evidence / "events.jsonl"
+    result_path = evidence / "result.json"
+    args = [codex, "-a", "never", "-c", 'web_search="disabled"',
+            "exec", "--model", _NATIVE_MODEL, "--sandbox", "read-only",
+            "--skip-git-repo-check", "--ephemeral", "--json", "--output-schema",
+            str(evidence / "schema.json"), "-o", str(result_path), "-"]
+    try:
+        with events_path.open("xb") as stdout, (evidence / "stderr.txt").open("xb") as stderr:
+            completed = subprocess.run(args, cwd=evidence, input=prompt, stdout=stdout,
+                                       stderr=stderr, check=False)
+            for stream in (stdout, stderr):
+                stream.flush()
+                os.fsync(stream.fileno())
+    except (OSError, subprocess.SubprocessError):
+        # An unproven child outcome cannot be treated as a completed failure.
+        return {"status": "UNKNOWN_RESERVED", **context}
+
+    result = record_native_terminal(state_dir, instance, run_id=run_id,
+                                    generation=active_generation,
+                                    retained_stdout=events_path,
+                                    returncode=completed.returncode,
+                                    source_replacement=True)
+    return {**result, **context, "native_returncode": completed.returncode}
