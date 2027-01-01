@@ -30,11 +30,13 @@ jobs:
         # verify is required on its own and is bound to the head, so a body or
         # title edit needs no re-assessment. Only a retarget can make it stale.
         run: |
+          # A run's created_at survives job re-runs, which keep the old merge
+          # candidate; only a push or reopen creates a newer run.
+          verified=$(gh api "repos/$REPO/actions/workflows/project-sync-tests.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" \
+            --jq '[.workflow_runs[].created_at] | max // ""')
           retargeted=$(gh api --paginate "repos/$REPO/issues/$PR/timeline?per_page=100" \
             --jq '.[] | select(.event == "base_ref_changed") | .created_at' | sort | tail -n 1)
           test -z "$retargeted" && exit 0
-          verified=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=verify&filter=all&per_page=100" \
-            --jq '[.check_runs[].started_at] | max // ""')
           if [[ ! "$verified" > "$retargeted" ]]; then
             echo "::error::Base changed after the last verify run; push or reopen to verify again."
             exit 1

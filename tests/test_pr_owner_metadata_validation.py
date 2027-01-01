@@ -570,7 +570,8 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
         source = (ROOT / ".github" / "workflows" / "pr-owner-metadata.yml").read_text(encoding="utf-8")
         # verify stays the code guarantee; an edit only has to catch a retarget.
         self.assertIn('select(.event == "base_ref_changed")', source)
-        self.assertIn("check_name=verify", source)
+        self.assertIn("actions/workflows/project-sync-tests.yml/runs?event=pull_request", source)
+        self.assertNotIn("started_at", source)
         self.assertIn('test "$BASE_REF" = main', source)
         self.assertNotIn("ci_metadata_edit_gate", source)
         self.assertNotIn(": write", source)
