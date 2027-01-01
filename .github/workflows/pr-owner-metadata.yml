@@ -33,7 +33,7 @@ jobs:
           # A run's created_at survives job re-runs, which keep the old merge
           # candidate; only a push or reopen creates a newer run.
           verified=$(gh api "repos/$REPO/actions/workflows/project-sync-tests.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" \
-            --jq '[.workflow_runs[].created_at] | max // ""')
+            --jq '[.workflow_runs[] | select(any(.pull_requests[]; .number == (env.PR | tonumber))) | .created_at] | max // ""')
           retargeted=$(gh api --paginate "repos/$REPO/issues/$PR/timeline?per_page=100" \
             --jq '.[] | select(.event == "base_ref_changed") | .created_at' | sort | tail -n 1)
           test -z "$retargeted" && exit 0

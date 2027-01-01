@@ -572,6 +572,7 @@ class RequiredOwnerWorkflowTests(unittest.TestCase):
         self.assertIn('select(.event == "base_ref_changed")', source)
         self.assertIn("actions/workflows/project-sync-tests.yml/runs?event=pull_request", source)
         self.assertNotIn("started_at", source)
+        self.assertIn(".number == (env.PR | tonumber)", source)
         self.assertIn('test "$BASE_REF" = main', source)
         self.assertNotIn("ci_metadata_edit_gate", source)
         self.assertNotIn(": write", source)
