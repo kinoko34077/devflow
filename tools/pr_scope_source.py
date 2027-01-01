@@ -38,7 +38,10 @@ _GATE_FIELDS = {"task_kind", "acceptance_satisfied", "owning_blocker",
 _MAX_PR_FILES = 3000
 _FILE_STATUSES = {"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"}
 _POLICY_ROOTS = {".github", ".devflow"}
-_POLICY_NAMES = {"agents.md", "claude.md", "review.md"}
+_POLICY_NAMES = {"agents.md", "claude.md", "review.md", "pyproject.toml",
+                 "setup.py", "setup.cfg", "requirements.txt", "requirements-dev.txt",
+                 "poetry.lock", "uv.lock", "pipfile", "pipfile.lock",
+                 ".gitmodules", ".gitattributes"}
 
 
 class ScopeSourceError(ValueError):
@@ -48,6 +51,13 @@ class ScopeSourceError(ValueError):
 def _require(condition: bool, reason: str) -> None:
     if not condition:
         raise ScopeSourceError(reason)
+
+
+def _path_parts(path: Any) -> tuple[str, ...] | None:
+    if not isinstance(path, str) or any(ord(c) < 32 or c == "\\" for c in path):
+        return None
+    parts = tuple(path.casefold().split("/"))
+    return None if any(part in ("", ".", "..") for part in parts) else parts
 
 
 def _diff_paths(diff: Any) -> set[tuple[str, ...]] | None:
@@ -70,11 +80,8 @@ def _diff_paths(diff: Any) -> set[tuple[str, ...]] | None:
             return None
         names.add(name)
         for path in (name, row["previous_filename"]) if moved else (name,):
-            if not isinstance(path, str) or "\\" in path or "\0" in path:
-                return None
-            # Case folding keeps case-insensitive checkouts from looking disjoint.
-            parts = tuple(path.casefold().split("/"))
-            if any(part in ("", ".", "..") for part in parts):
+            parts = _path_parts(path)
+            if parts is None:
                 return None
             paths.add(parts)
     return paths
@@ -92,12 +99,38 @@ def classify_diff_scope(left: Any, right: Any) -> str:
     mine, theirs = _diff_paths(left), _diff_paths(right)
     if mine is None or theirs is None:
         return "UNKNOWN"
-    if any(path[0] in _POLICY_ROOTS or path[-1] in _POLICY_NAMES for path in mine | theirs):
+    return _classify_paths(mine, theirs, policy_changes=mine | theirs)
+
+
+def _classify_paths(left, right, *, policy_changes) -> str:
+    if any(path[0] in _POLICY_ROOTS or path[-1] in _POLICY_NAMES for path in policy_changes):
         return "OVERLAP"
-    for one, other in ((mine, theirs), (theirs, mine)):
+    for one, other in ((left, right), (right, left)):
         if any(path[:size] in other for path in one for size in range(1, len(path) + 1)):
             return "OVERLAP"
     return "INDEPENDENT"
+
+
+def classify_source_scope(scope_paths: Any, diff: Any) -> str:
+    """Compare an observed source dependency closure to one complete PR diff.
+
+    Reading a shared policy file alone does not globally conflict with changes.
+    A change to any shared policy/toolchain file does. This is path observation
+    only, not authority; identity, freshness and Claim remain caller obligations.
+    """
+    if not isinstance(scope_paths, list) or not scope_paths:
+        return "UNKNOWN"
+    scope, names = set(), set()
+    for path in scope_paths:
+        parts = _path_parts(path)
+        if parts is None or path in names:
+            return "UNKNOWN"
+        names.add(path)
+        scope.add(parts)
+    changed = _diff_paths(diff)
+    if changed is None:
+        return "UNKNOWN"
+    return _classify_paths(scope, changed, policy_changes=changed)
 
 
 def _comment_identity(comment: dict, repo: str, owner: int, number: int) -> None:
