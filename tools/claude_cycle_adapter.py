@@ -130,6 +130,9 @@ def _github_access(repository, instance, run_id, cwd=None):
         # A fresh session does not know what an earlier turn left open.
         "Before new work, check the open PRs signed by instance " + instance + ": fix failed checks "
         "or review findings on them first. "
+        # It fails while no formal review exists, which no change by the turn can supply.
+        + ("A failed review-readiness check is advisory and needs no change. "
+           if repository == "kinoko34077/devflow" else "")
         + ("Merge one only with `" + command + " <number>`; it merges after another system's "
            "clean review and the required checks, otherwise leave it. " if command
            else "Leave merging to others. ")
