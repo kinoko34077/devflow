@@ -227,5 +227,60 @@ class StructuredSourceReplacementTests(unittest.TestCase):
         with self.assertRaises(ArtifactRejected):
             self.materialize([self.edit(a, "first = 1", "first = 7")])
 
+    def test_readonly_sources_are_optional_deterministic_full_text_data(self):
+        prompt = prepare_source_replacement_input(
+            "Change first and its test", self.paths, self.limits, self.base)
+        self.assertEqual(prompt, prepare_source_replacement_input(
+            "Change first and its test", self.paths, self.limits, self.base,
+            readonly_bytes={}))
+        readonly = {".devflow/WORKFLOW.yaml": b"key: value\r\n",
+                    "docs/仕様.md": "日本語\r\n".encode()}
+        with_data = prepare_source_replacement_input(
+            "Change first and its test", self.paths, self.limits, self.base,
+            readonly_bytes=readonly)
+        packet = json.loads(with_data.split(chr(10), 1)[1])
+        self.assertEqual(packet["readonly_sources"], [
+            {"path": path, "text": raw.decode(), "sha256": hashlib.sha256(raw).hexdigest()}
+            for path, raw in sorted(readonly.items())
+        ])
+        self.assertEqual(with_data, prepare_source_replacement_input(
+            "Change first and its test", self.paths, self.limits, self.base,
+            readonly_bytes=dict(reversed(list(readonly.items())))))
+        self.assertIn("context data only", with_data)
+        self.assertNotEqual(with_data, prompt)
+
+    def test_readonly_sources_reject_unsafe_colliding_and_nontext_inputs(self):
+        invalid = (
+            {"../outside": b"text"}, {"/absolute": b"text"},
+            {".git/config": b"text"}, {"nested/.GIT/config": b"text"},
+            {"C:/absolute": b"text"}, {"a//b": b"text"}, {"a\\b": b"text"},
+            {"a": b"x", "A": b"y"}, {"support.txt": b"a\x00b"}, {self.paths[0]: b"text"},
+            {"SRC/A.PY": b"text"}, {"support.txt": b"\xff"},
+            {"support.txt": "text"},
+        )
+        for readonly in invalid:
+            with self.subTest(readonly=readonly), self.assertRaises(ArtifactRejected):
+                prepare_source_replacement_input(
+                    "Change first and its test", self.paths, self.limits, self.base,
+                    readonly_bytes=readonly)
+        with self.assertRaises(ArtifactRejected):
+            prepare_source_replacement_input(
+                "Change first and its test", self.paths, self.limits, self.base,
+                readonly_bytes=[("support.txt", b"text")])
+
+    def test_materializer_rejects_readonly_source_edit(self):
+        readonly_path = ".devflow/WORKFLOW.yaml"
+        readonly = {readonly_path: b"key: value\n"}
+        prompt = prepare_source_replacement_input(
+            "Change first and its test", self.paths, self.limits, self.base,
+            readonly_bytes=readonly)
+        packet = json.loads(prompt.split(chr(10), 1)[1])
+        digest = packet["readonly_sources"][0]["sha256"]
+        with self.assertRaises(ArtifactRejected):
+            self.materialize([{
+                "path": readonly_path, "before_sha256": digest,
+                "before": "key: value", "after": "key: changed",
+            }])
+
 if __name__ == "__main__":
     unittest.main()
