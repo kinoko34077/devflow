@@ -100,11 +100,25 @@ def _pin_environment(model, effort):
     }
 
 
+def _capped(settings, model, effort):
+    """True when a maxEffortLevel cap would lower the pinned effort."""
+    per_model = settings.get("modelSettings", {})
+    if type(per_model) is not dict:
+        return True
+    for scope in (settings, per_model.get(model, {})):
+        if type(scope) is not dict:
+            return True
+        cap = scope.get("maxEffortLevel")
+        if cap is not None and (cap not in _EFFORTS or _EFFORTS.index(cap) < _EFFORTS.index(effort)):
+            return True
+    return False
+
+
 def _pin_conflict(cwd, model, effort):
     """True when local settings could override the pin.
 
-    A settings `env` entry replaces the inherited variable, and a configured
-    fallback chain has no off switch.
+    A settings `env` entry replaces the inherited variable, a maxEffortLevel cap
+    still applies over it, and a configured fallback chain has no off switch.
     """
     wanted = _pin_environment(model, effort)
     try:
@@ -113,7 +127,8 @@ def _pin_conflict(cwd, model, effort):
                 settings = json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 continue
-            if type(settings) is not dict or settings.get("fallbackModel"):
+            if (type(settings) is not dict or settings.get("fallbackModel")
+                    or _capped(settings, model, effort)):
                 return True
             env = settings.get("env", {})
             if type(env) is not dict or any(

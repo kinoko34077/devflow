@@ -74,10 +74,16 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
 
     def test_pin_conflicting_settings_block_before_reservation(self):
         for settings in ({"fallbackModel": ["claude-haiku-5-5"]},
-                         {"env": {"CLAUDE_CODE_EFFORT_LEVEL": "max"}}):
+                         {"env": {"CLAUDE_CODE_EFFORT_LEVEL": "max"}},
+                         {"maxEffortLevel": "none"},
+                         {"modelSettings": {"claude-sonnet-5-6": {"maxEffortLevel": "none"}}}):
             with self.subTest(settings=settings):
                 self.assertEqual(self.run_pinned([], settings), ("MODEL_BLOCKED", []))
                 self.assertEqual(self.state()["generation"], 0)
+
+    def test_pin_allows_a_cap_at_or_above_the_requested_effort(self):
+        self.assertEqual(self.run_pinned(["claude-sonnet-5-6"], {"maxEffortLevel": "low"})[0], "SUCCESS")
+        self.assertTrue(adapter._capped({"maxEffortLevel": "high"}, "claude-sonnet-5-6", "max"))
 
     def test_pin_requires_both_full_model_and_effort(self):
         for pin in ({"model": "claude-sonnet-5-6"}, {"effort": "low"},

@@ -64,13 +64,15 @@ effort, subagent-model, no-fast-mode, no-fallback and no-background-call
 variables for the child only, and:
 
 - returns `MODEL_BLOCKED` without reserving when a settings file sets one of
-  those variables differently or configures `fallbackModel`;
+  those variables differently, configures `fallbackModel`, or has a
+  `maxEffortLevel` below the pinned effort;
 - records a failure, switches the instance to `manual` and returns
   `MODEL_MISMATCH` when a successful result's `modelUsage` is not exactly the
   pinned ID. Check the run, then set `auto` again.
 
 This rests on the documented CLI options and has not been checked with a real
-`claude` run. Managed policy delivered outside local files is not inspected.
+`claude` run. Managed policy delivered outside local files is not inspected, and
+the effort actually applied is not reported back.
 
 ## Observe and stop
 
