@@ -30,14 +30,56 @@ from tools.control_semantic_postmerge_event import validate_pr_owner_metadata_ev
 from tools.devflow_mcp_core import DevflowMCPError, GitHubReader, normalize_repository
 
 
+def _observed_forward_diff(reader: GitHubReader, repository: str,
+                           base: str, head: str) -> dict | None:
+    """Exact immutable, complete forward GitHub compare path observation.
+
+    This is an impact hint for metadata-only admission, not a tested tree,
+    dependency equivalence or merge permission. GitHub caps compare files at
+    300 and can paginate commits; unknown/truncated responses are not proof.
+    """
+    if not _sha(base) or not _sha(head) or base == head:
+        return None
+    try:
+        raw = reader._read(reader._repository_url(repository, f"compare/{base}...{head}"))
+    except DevflowMCPError:
+        return None
+    raw = _object(raw)
+    commits, files, count = raw.get("commits"), raw.get("files"), raw.get("total_commits")
+    if (raw.get("status") != "ahead" or raw.get("behind_by") != 0
+            or type(count) is not int or count <= 0 or raw.get("ahead_by") != count
+            or _object(raw.get("base_commit")).get("sha") != base
+            or _object(raw.get("merge_base_commit")).get("sha") != base
+            or not isinstance(commits, list) or len(commits) != count
+            or _object(commits[-1]).get("sha") != head
+            or any(not _sha(_object(commit).get("sha")) for commit in commits)
+            or not isinstance(files, list) or not 0 < len(files) < 300):
+        return None
+    return {"files": files, "changed_files": len(files)}
+
+
+def _independent_historical_base(reader: GitHubReader, repository: str,
+                                 base: str, head: str, live_base: str) -> bool:
+    # Reuse the existing conflict classifier. It rejects shared policy,
+    # dependency manifests, path overlap/renames, and unknown diff inputs.
+    # This is deliberately not a general source-dependency proof.
+    from tools.pr_scope_source import classify_diff_scope
+    return classify_diff_scope(
+        _observed_forward_diff(reader, repository, base, head),
+        _observed_forward_diff(reader, repository, base, live_base),
+    ) == "INDEPENDENT"
+
+
 def _assess_metadata_edit_admission_once(
     reader: GitHubReader, repository: str, event: dict, event_checkout_sha: str,
     producer: NativeCandidateProducer, *, now: datetime,
 ) -> dict:
     """Decide whether an existing required native code check may remain.
 
-    Only a native body/title edit with an unchanged, currently observed
-    candidate and the latest successful reviewed native recipe qualifies.
+    Only a native body/title edit with an exact observed candidate and the
+    latest successful reviewed native recipe qualifies. A stale embedded
+    base can retain historical evidence only with proven disjoint paths;
+    it is never presented as the current merge candidate.
     The live owner metadata must match the event and be valid. In-flight
     runs require reobservation, not another expensive run. A changed candidate
     or absent/failed code check requires the normal native verification route.
@@ -86,7 +128,7 @@ def _assess_metadata_edit_admission_once(
     })
 
     evidence = read_native_candidate_evidence(
-        reader, repository, pr["number"], producer, now=now)
+        reader, repository, pr["number"], producer, now=now, metadata_only_history=True)
     if evidence.get("status") != "OBSERVED":
         reason = evidence.get("reason", "EDIT_EVIDENCE_UNKNOWN")
         if evidence.get("native_run_outcome") in ("queued", "in_progress"):
@@ -118,6 +160,11 @@ def _assess_metadata_edit_admission_once(
                 or not isinstance(parents, list)
                 or [_object(p).get("sha") for p in parents] != [base["sha"], head["sha"]]):
             return result("REQUIRE_NATIVE_RECHECK", "EDIT_CANDIDATE_CHANGED")
+    historical = evidence.get("historical_target_only") is True
+    historical_live_base = evidence.get("live_base_sha")
+    if historical and not _independent_historical_base(
+            reader, repository, base["sha"], head["sha"], historical_live_base):
+        return result("REQUIRE_NATIVE_RECHECK", "EDIT_HISTORICAL_BASE_IMPACT_UNPROVEN")
     current_metadata = _object(evidence.get("metadata"))
     if (current_metadata.get("status") != "VALID"
             or current_metadata.get("input_digest") != expected_metadata):
@@ -125,9 +172,15 @@ def _assess_metadata_edit_admission_once(
 
     # Re-read after collecting the job/recipe evidence. This is deliberately
     # not atomic with a future merge; GitHub's separate native gate remains.
-    live = read_pr_verification(reader, repository, pr["number"], include_source_identity=True)
+    live = read_pr_verification(reader, repository, pr["number"], include_source_identity=True,
+                                include_historical_candidate=historical)
     live_source = _object(live.get("source_identity"))
     live_candidate = _object(live.get("candidate"))
+    if historical:
+        if (live_candidate.get("reason") != "CANDIDATE_BASE_STALE"
+                or live.get("live_base_sha") != historical_live_base):
+            return result("HOLD", "EDIT_CANDIDATE_CHANGED_DURING_READ")
+        live_candidate = _object(live.get("historical_candidate"))
     live_metadata = _object(live.get("metadata"))
     if (live.get("status") != "OBSERVED" or live_candidate.get("status") != "OBSERVED"
             or live_candidate.get("tree_sha") != evidence.get("target_tree")
@@ -144,6 +197,14 @@ def _assess_metadata_edit_admission_once(
         reader, repository, head["sha"], head["ref"], producer)
     if error is not None or latest != evidence.get("native_run"):
         return result("HOLD", "EDIT_NATIVE_RUN_CHANGED_DURING_READ")
+    if historical:
+        return result(
+            "KEEP_NATIVE_CHECK", "HISTORICAL_NATIVE_CHECK_AND_VALID_METADATA",
+            historical_target_sha=live_candidate["sha"],
+            historical_target_tree=evidence["target_tree"],
+            live_base_sha=historical_live_base, event_checkout_sha=event_checkout_sha,
+            run_source_ref=evidence["run_source_ref"],
+        )
     return result(
         "KEEP_NATIVE_CHECK", "SAME_CANDIDATE_NATIVE_CHECK_AND_VALID_METADATA",
         target_sha=live_candidate["sha"], event_checkout_sha=event_checkout_sha,
