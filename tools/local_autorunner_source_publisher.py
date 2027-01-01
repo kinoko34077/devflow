@@ -61,19 +61,20 @@ def runner_entrypoint(root: Path, sha: str) -> Path:
     return _fixed_file(tree / RUNNER, "local_autorunner.py")
 
 
-def owner_release(pr: dict, merged_sha: str, get_json) -> int:
+def owner_release(pr: dict, merged_sha: str, get_json, *, repository=REPO, fixed_owner=None) -> int:
     """Use existing Owner metadata and current relevant RELEASED comments only."""
+    api = "https://api.github.com/repos/" + repository
+    web = "https://github.com/" + repository
     metadata = validate_pr_owner_metadata_event(
-        {"repository": {"full_name": REPO, "default_branch": "main"},
-         "pull_request": pr}, REPO, include_subject=True,
+        {"repository": {"full_name": repository, "default_branch": "main"},
+         "pull_request": pr}, repository, include_subject=True,
     )
     require(metadata.get("status") == "VALID", "invalid PR Owner declaration")
     owner_repo, number = metadata["subject"].rsplit("#", 1)
     number = int(number)
-    # This job is limited to devflow; cross-repo authority is not inferred.
-    require(owner_repo == REPO, "non-devflow Owner")
-    issue = get_json(f"{API}/issues/{number}")
-    verify_observed_issue_identity(issue, REPO, number)
+    require(owner_repo == repository and (fixed_owner is None or number == fixed_owner), "unexpected Owner")
+    issue = get_json(f"{api}/issues/{number}")
+    verify_observed_issue_identity(issue, repository, number)
     require(is_trusted_issue_author(issue), "untrusted Owner Issue")
     count = issue.get("comments")
     require(type(count) is int and count > 0, "Owner comment count unavailable")
@@ -84,13 +85,13 @@ def owner_release(pr: dict, merged_sha: str, get_json) -> int:
     since = quote(pr["merged_at"], safe="")
     rows = {}
     for page in iter_list_pages(
-        lambda page: (get_json(f"{API}/issues/{number}/comments?since={since}&per_page=100&page={page}"), None),
+        lambda page: (get_json(f"{api}/issues/{number}/comments?since={since}&per_page=100&page={page}"), None),
         per_page=100, max_pages=count // 100 + 1,
     ):
         for comment in page.rows:
             cid = comment.get("id")
             require(type(cid) is int and cid not in rows, "Owner comment identity drift")
-            scope._comment_identity(comment, REPO, number, cid)
+            scope._comment_identity(comment, repository, number, cid)
             rows[cid] = comment
         if not page.has_next:
             break
@@ -103,7 +104,7 @@ def owner_release(pr: dict, merged_sha: str, get_json) -> int:
         body = comment.get("body")
         if not isinstance(body, str):
             continue
-        pr_url = f"{WEB}/pull/{pr['number']}"
+        pr_url = f"{web}/pull/{pr['number']}"
         if pr_url not in body or merged_sha not in body:
             continue
         visible = _without_markdown_examples(body)
@@ -127,10 +128,15 @@ def owner_release(pr: dict, merged_sha: str, get_json) -> int:
     return cid
 
 
-def reviewed_merge(repo: Path, sha: str, gh: Path, readers) -> dict:
+def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, repository_id=1385584542, fixed_owner=None, ci_gate=None) -> dict:
     """Tie one real first-parent squash to its exact formally reviewed delta."""
+    require((repository, repository_id, fixed_owner) in {
+        (REPO, 1385584542, None), ("kinoko34077/execution-coordinator", 1389535500, 162),
+    }, "unknown formal source profile")
+    api = "https://api.github.com/repos/" + repository
+    web = "https://github.com/" + repository
     get_json, get_graphql = readers
-    associated = get_json(f"{API}/commits/{sha}/pulls?per_page=100")
+    associated = get_json(f"{api}/commits/{sha}/pulls?per_page=100")
     require(isinstance(associated, list) and len(associated) < 100,
             "ambiguous source PR discovery")
     numbers = [row["number"] for row in associated
@@ -139,14 +145,14 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers) -> dict:
     require(len(numbers) == 1 and type(numbers[0]) is int and numbers[0] > 0,
             "source PR identity unavailable")
     number = numbers[0]
-    packet, _, _ = review._github_review_packet_with_reader(REPO, number, readers=readers)
+    packet, _, _ = review._github_review_packet_with_reader(repository, number, readers=readers)
     pr, reviews, comments, verified = packet
     head = release.validate_sha((pr.get("head") or {}).get("sha"))
-    require(pr.get("number") == number and pr.get("html_url") == f"{WEB}/pull/{number}"
+    require(pr.get("number") == number and pr.get("html_url") == f"{web}/pull/{number}"
             and pr.get("merged") is True and pr.get("merge_commit_sha") == sha
             and (pr.get("base") or {}).get("ref") == "main"
-            and ((pr.get("base") or {}).get("repo") or {}).get("full_name") == REPO
-            and ((pr.get("base") or {}).get("repo") or {}).get("id") == 1385584542,
+            and ((pr.get("base") or {}).get("repo") or {}).get("full_name") == repository
+            and ((pr.get("base") or {}).get("repo") or {}).get("id") == repository_id,
             "native merged PR mismatch")
     body = pr.get("body") or ""
     require(review._yes_no_field(body, "Formal review required") == (True, True)
@@ -155,12 +161,12 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers) -> dict:
     decision = review.evaluate(pr, reviews, comments, verified_codex_ids=verified)
     require(decision.ready and type(decision.matched_review_id) is int,
             "formal source review unavailable")
-    request_changes, unresolved = scope._native_review_blockers(reviews, get_graphql, REPO, number, head)
+    request_changes, unresolved = scope._native_review_blockers(reviews, get_graphql, repository, number, head)
     require(not request_changes and not unresolved, "unresolved source review")
 
     parent = release.validate_sha(git(repo, "rev-parse", sha + "^1"))
     tree = release.validate_sha(git(repo, "rev-parse", sha + "^{tree}"))
-    native_merged_receipt(get_json, pr, base=parent, tree=tree)
+    native_merged_receipt(get_json, pr, base=parent, tree=tree, repository=repository)
     # Fetch the real, exact reviewed PR head, not a guessed branch or source file.
     git(repo, "fetch", "--no-tags", "origin", f"refs/pull/{number}/head")
     require(git(repo, "rev-parse", "FETCH_HEAD") == head, "reviewed head changed")
@@ -170,8 +176,8 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers) -> dict:
             "reviewed versus actual merged delta mismatch")
     require(git(repo, "merge-tree", "--write-tree", parent, head) == tree,
             "real first-parent merge tree mismatch")
-    release.github_gate(gh, sha)
-    cid = owner_release(pr, sha, get_json)
+    (ci_gate or release.github_gate)(gh, sha)
+    cid = owner_release(pr, sha, get_json, repository=repository, fixed_owner=fixed_owner)
     return {"sha": sha, "pr": number, "review": decision.matched_review_id, "owner": cid}
 
 

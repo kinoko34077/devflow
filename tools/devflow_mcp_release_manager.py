@@ -318,12 +318,20 @@ def gh_json(gh: Path, endpoint: str) -> object:
         raise ReleaseError("invalid GitHub API response") from error
 
 
-def github_gate(gh: Path, sha: str) -> None:
+def github_gate(
+    gh: Path, sha: str, *, repository=REPOSITORY, workflow_name="project-sync-tests.yml",
+    required_checks=REQUIRED_CHECKS,
+) -> None:
     """Verify the existing Required PR gate's exact main push and its jobs."""
     validate_sha(sha)
-    workflow = ".github/workflows/project-sync-tests.yml"
+    if (repository, workflow_name, frozenset(required_checks)) not in (
+        (REPOSITORY, "project-sync-tests.yml", REQUIRED_CHECKS),
+        ("kinoko34077/execution-coordinator", "verify.yml", frozenset({"verify"})),
+    ):
+        raise ReleaseError("unknown formal source CI profile")
+    workflow = ".github/workflows/" + workflow_name
     packet = gh_json(
-        gh, f"repos/{REPOSITORY}/actions/workflows/project-sync-tests.yml/runs"
+        gh, f"repos/{repository}/actions/workflows/{workflow_name}/runs"
         f"?head_sha={sha}&event=push&branch=main&per_page=100",
     )
     if (not isinstance(packet, dict) or type(packet.get("total_count")) is not int
@@ -344,7 +352,7 @@ def github_gate(gh: Path, sha: str) -> None:
         raise ReleaseError("required main-push workflow has not succeeded")
     run_id = record["id"]
     packet = gh_json(
-        gh, f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs"
+        gh, f"repos/{repository}/actions/runs/{run_id}/jobs"
         "?filter=latest&per_page=100",
     )
     if (not isinstance(packet, dict) or type(packet.get("total_count")) is not int
@@ -356,7 +364,7 @@ def github_gate(gh: Path, sha: str) -> None:
         if not isinstance(job, dict) or not isinstance(job.get("name"), str):
             raise ReleaseError("invalid required workflow job evidence")
         name = job["name"]
-        if name not in REQUIRED_CHECKS:
+        if name not in required_checks:
             continue
         if (name in seen or job.get("head_sha") != sha
                 or type(job.get("run_id")) is not int or job["run_id"] != run_id
@@ -366,16 +374,25 @@ def github_gate(gh: Path, sha: str) -> None:
                 or job.get("conclusion") != "success"):
             raise ReleaseError("required main-commit verification has not succeeded")
         seen.add(name)
-    if seen != REQUIRED_CHECKS:
+    if seen != required_checks:
         raise ReleaseError("required main-commit verification has not succeeded")
 
 
-def trusted_main(repo: Path, gh: Path, *, active_sha: str | None = None) -> str:
+def trusted_main(
+    repo: Path, gh: Path, *, active_sha: str | None = None,
+    repository=REPOSITORY, origin_urls=ORIGIN_URLS,
+) -> str:
     """Observe and fetch the fixed official main; admission belongs to the caller."""
+    if repository not in {REPOSITORY, "kinoko34077/execution-coordinator"}:
+        raise ReleaseError("unknown formal source repository")
+    allowed_origins = {"https://github.com/" + repository + suffix for suffix in ("", ".git")}
+    allowed_origins.add("git@github.com:" + repository + ".git")
+    if not origin_urls or not set(origin_urls) <= allowed_origins:
+        raise ReleaseError("untrusted formal source origin profile")
     remote = run(["git", "-C", str(repo), "config", "--get", "remote.origin.url"])
-    if remote not in ORIGIN_URLS:
-        raise ReleaseError("Git source is not the trusted Devflow origin")
-    branch = gh_json(gh, f"repos/{REPOSITORY}/branches/main")
+    if remote not in origin_urls:
+        raise ReleaseError("Git source is not the trusted repository origin")
+    branch = gh_json(gh, f"repos/{repository}/branches/main")
     try:
         github_sha = validate_sha(branch["commit"]["sha"])
     except (KeyError, TypeError) as error:
