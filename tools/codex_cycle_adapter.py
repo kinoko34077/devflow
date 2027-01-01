@@ -154,11 +154,71 @@ class _StatusFailure(Enum):
     RESULT_MISSING = "RESULT_MISSING"
 
 
-def _probe_native_status(codex: str, cwd: Path):
+# Codex 0.173.0 per-process feature keys. They disable tool routes, not
+# user authentication, permission policy, security hooks or provider selection.
+# Config readback is required because an explicit override may be constrained.
+_NO_TOOL_FEATURES = (
+    "apps", "plugins", "shell_tool", "view_image", "unified_exec", "code_mode",
+    "code_mode_only", "multi_agent", "multi_agent_v2", "sleep_tool", "memories",
+    "request_permissions_tool", "skill_mcp_dependency_install", "standalone_web_search",
+)
+
+
+class _ToolIsolationBlocked:
+    def __init__(self, reason):
+        self.reason = reason
+
+
+def _native_isolation_args(disabled_mcp_servers):
+    """Construct restrictive process-local overrides from exact caller-known IDs.
+
+    Do not enumerate or retain transport configurations/headers/credentials.
+    New enabled or unexpected configuration is detected by config/read before
+    native execution, not an attempt to rewrite the user's configuration.
+    """
+    if (type(disabled_mcp_servers) is not tuple
+            or any(type(name) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name)
+                   for name in disabled_mcp_servers)
+            or len(set(disabled_mcp_servers)) != len(disabled_mcp_servers)):
+        raise ValueError("invalid native MCP disable scope")
+    overrides = ['web_search="disabled"']
+    overrides.extend("features." + name + "=false" for name in _NO_TOOL_FEATURES)
+    overrides.extend("mcp_servers." + name + ".enabled=false" for name in sorted(disabled_mcp_servers))
+    return [arg for value in overrides for arg in ("-c", value)]
+
+
+def _tool_config_isolated(result):
+    """Only project declared server/feature enablement; discard all other data.
+
+    config/read is the official effective layer projection. This is not a
+    model-visible runtime tool inventory or a claim of semantic acceptance.
+    """
+    if type(result) is not dict or type(result.get("config")) is not dict:
+        return False
+    config = result["config"]
+    servers, features = config.get("mcp_servers"), config.get("features")
+    if (type(servers) is not dict or type(features) is not dict
+            or config.get("web_search") != "disabled"):
+        return False
+    for name, server in servers.items():
+        if (type(name) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name)
+                or type(server) is not dict or server.get("enabled") is not False):
+            return False
+    for feature in _NO_TOOL_FEATURES:
+        value = features.get(feature)
+        # Structured feature tables use an explicit enabled leaf.
+        if type(value) is dict:
+            value = value.get("enabled")
+        if value is not False:
+            return False
+    return True
+
+
+def _probe_native_status(codex: str, cwd: Path, *, isolation_args=None):
     """Observe the existing local Codex account/model using status-only RPCs."""
     try:
         process = subprocess.Popen(
-            [codex, "app-server"], cwd=cwd, stdin=subprocess.PIPE,
+            [codex, *(isolation_args or ()), "app-server"], cwd=cwd, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             encoding="utf-8", bufsize=1)
     except OSError:
@@ -221,12 +281,22 @@ def _probe_native_status(codex: str, cwd: Path):
         if isinstance(initialized, _StatusFailure):
             return initialized
         send({"jsonrpc": "2.0", "method": "initialized"})
-        rate = request(2, "account/rateLimits/read")
+        offset = 0
+        if isolation_args is not None:
+            config_result = request(2, "config/read", {"includeLayers": False, "cwd": str(cwd)})
+            if isinstance(config_result, _StatusFailure):
+                return _ToolIsolationBlocked("CONFIG_" + config_result.value)
+            if not _tool_config_isolated(config_result):
+                return _ToolIsolationBlocked("CONFIG_NOT_ISOLATED")
+            # The raw response is deliberately not returned or retained.
+            del config_result
+            offset = 1
+        rate = request(2 + offset, "account/rateLimits/read")
         if isinstance(rate, _StatusFailure):
             # This missing prerequisite already blocks the caller; a model
             # listing cannot change that result. No extra request or retry.
             return rate, None
-        models = request(3, "model/list", {"limit": 100, "includeHidden": False})
+        models = request(3 + offset, "model/list", {"limit": 100, "includeHidden": False})
         return rate, models
     except (OSError, ValueError):
         return _StatusFailure.IO_ERROR if rate is None else (rate, _StatusFailure.IO_ERROR)
@@ -347,7 +417,8 @@ def _read_attempt_file(path: Path, *, sync=False):
 
 def _terminal_receipt(run_id, generation, source_digest, prompt_digest, kind,
                       raw, result_raw, returncode, event, observed_finished_at,
-                      *, advisory_reassessment=False, advisory_discovery=False, stderr=b""):
+                      *, advisory_reassessment=False, advisory_discovery=False,
+                      tool_isolation_sha256=None, stderr=b""):
     return {
         # Bound only when stderr decided the outcome: an eventless failure.
         **({"stderr_sha256": hashlib.sha256(stderr).hexdigest()}
@@ -360,6 +431,7 @@ def _terminal_receipt(run_id, generation, source_digest, prompt_digest, kind,
         "observed_finished_at": observed_finished_at,
         **({"advisory_reassessment": True} if advisory_reassessment else {}),
         **({"advisory_discovery": True} if advisory_discovery else {}),
+        **({"tool_isolation_sha256": tool_isolation_sha256} if tool_isolation_sha256 is not None else {}),
     }
 
 
@@ -412,11 +484,16 @@ def read_retained_native_terminal(state_dir: Path, *, run_id: str, generation: i
             return {"status": "UNKNOWN"}
         prompt_digest = hashlib.sha256(prompt).hexdigest()
         kind = reserved.get("kind")
+        isolation_digest = reserved.get("tool_isolation_sha256")
+        if "tool_isolation_sha256" in reserved and (type(isolation_digest) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", isolation_digest) is None):
+            return {"status": "UNKNOWN"}
         expected_reservation = {"run_id": run_id, "generation": generation, "kind": kind,
             "source_prompt_sha256": prepared_sha256, "prompt_sha256": prompt_digest,
             "model": _NATIVE_MODEL,
             **({"advisory_reassessment": True} if advisory_reassessment else {}),
-            **({"advisory_discovery": True} if advisory_discovery else {})}
+            **({"advisory_discovery": True} if advisory_discovery else {}),
+            **({"tool_isolation_sha256": isolation_digest} if isolation_digest is not None else {})}
         if (kind not in ("LINEAR", "REASSESS") or reserved != expected_reservation
                 or (advisory_reassessment and kind != "REASSESS")
                 or (advisory_discovery and kind != "LINEAR")):
@@ -431,7 +508,8 @@ def read_retained_native_terminal(state_dir: Path, *, run_id: str, generation: i
                                      kind, raw, result_raw, receipt["returncode"], event,
                                      receipt["observed_finished_at"],
                                      advisory_reassessment=advisory_reassessment,
-                                     advisory_discovery=advisory_discovery, stderr=stderr_raw)
+                                     advisory_discovery=advisory_discovery,
+                                     tool_isolation_sha256=isolation_digest, stderr=stderr_raw)
         if receipt != expected:
             return {"status": "UNKNOWN"}
         return {"status": "RETAINED_NATIVE_TERMINAL_EVIDENCE", "receipt": receipt,
@@ -448,6 +526,7 @@ def run_authorized_source_once(
     revalidate_authority: Callable[[str, int, str, str], bool],
     advisory_reassessment: bool = False,
     advisory_discovery: bool = False,
+    disabled_mcp_servers: tuple[str, ...] = (),
 ):
     """Run one existing, separately approved native source or advisory request.
 
@@ -466,6 +545,10 @@ def run_authorized_source_once(
     is qualified. Advice is neither permission nor accepted work; the existing
     qualifier must validate the selected target/source/effects independently.
     The default structured source-replacement contract remains unchanged.
+    The trusted caller may supply exact known configured MCP identifiers to
+    disable for this invocation; all source/advisory modes require a successful
+    config/read projection using the same restrictive arguments as native exec.
+    No raw provider config is returned; a new enabled server holds before effect.
     Each run has a private exclusive
     evidence directory under the same state root; do not use a different run ID
     to retry the same request. Unknown terminal evidence remains reserved.
@@ -485,6 +568,9 @@ def run_authorized_source_once(
             or (advisory_reassessment and advisory_discovery)):
         raise ValueError("invalid trusted native source request")
     advisory = advisory_reassessment or advisory_discovery
+    isolation_args = _native_isolation_args(disabled_mcp_servers)
+    isolation_digest = hashlib.sha256(json.dumps(
+        isolation_args, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
     source_digest = hashlib.sha256(prepared_source.encode("utf-8")).hexdigest()
     if source_digest != prepared_sha256:
         return {"status": "SOURCE_DIGEST_MISMATCH"}
@@ -512,7 +598,10 @@ def run_authorized_source_once(
     if any(os.environ.get(name) for name in (
             "ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE")):
         return {"status": "AUTH_PATH_BLOCKED"}
-    reason = _ordinary_luna_block_reason(_probe_native_status(codex, state_dir))
+    observation = _probe_native_status(codex, state_dir, isolation_args=isolation_args)
+    if isinstance(observation, _ToolIsolationBlocked):
+        return {"status": "TOOL_ISOLATION_BLOCKED", "reason": observation.reason}
+    reason = _ordinary_luna_block_reason(observation)
     if reason is not None:
         return {"status": "USAGE_MODEL_BLOCKED", "reason": reason}
     expected_kind = ("REASSESS" if advisory_reassessment else
@@ -557,6 +646,7 @@ def run_authorized_source_once(
             "model": _NATIVE_MODEL,
             **({"advisory_reassessment": True} if advisory_reassessment else {}),
             **({"advisory_discovery": True} if advisory_discovery else {}),
+            "tool_isolation_sha256": isolation_digest,
         })
     except FileExistsError:
         # Prior evidence raced with reservation. Never launch or clear it blindly.
@@ -582,7 +672,7 @@ def run_authorized_source_once(
 
     events_path = evidence / "events.jsonl"
     result_path = evidence / "result.json"
-    args = [codex, "-a", "never", "-c", 'web_search="disabled"',
+    args = [codex, "-a", "never", *isolation_args,
             "exec", "--model", _NATIVE_MODEL, "--sandbox", "read-only",
             "--skip-git-repo-check", "--ephemeral", "--json"]
     if not advisory:
@@ -614,7 +704,8 @@ def run_authorized_source_once(
                                     reserved["kind"], raw, result_raw, completed.returncode, event,
                                     datetime.now(timezone.utc).isoformat(),
                                     advisory_reassessment=advisory_reassessment,
-                                    advisory_discovery=advisory_discovery, stderr=stderr_raw)
+                                    advisory_discovery=advisory_discovery,
+                                    tool_isolation_sha256=isolation_digest, stderr=stderr_raw)
         receipt_bytes = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
         _write_retained(evidence / "terminal-receipt.json", receipt_bytes)
         _sync_directory(evidence)
