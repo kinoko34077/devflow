@@ -244,7 +244,8 @@ def approved_auth(claude, cwd):
         status = json.loads(result.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False
-    return result.returncode == 0 and type(status) is dict and status.get("authMethod") == "claude.ai"
+    return (result.returncode == 0 and type(status) is dict
+            and status.get("loggedIn") is True and status.get("authMethod") == "claude.ai")
 
 
 def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, auth_check=approved_auth,

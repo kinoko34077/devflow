@@ -278,8 +278,14 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             for method, expected in (("claude.ai", True), ("api_key", False),
                                      ("third_party", False), (None, False)):
                 with self.subTest(method=method), patch.object(adapter.subprocess, "run") as run:
-                    run.return_value = subprocess.CompletedProcess([], 0, json.dumps({"authMethod": method}), "")
+                    run.return_value = subprocess.CompletedProcess(
+                        [], 0, json.dumps({"authMethod": method, "loggedIn": True}), "")
                     self.assertEqual(adapter.approved_auth("/bin/claude", str(self.root)), expected)
+            for logged_in in (False, None, "true"):
+                with self.subTest(logged_in=logged_in), patch.object(adapter.subprocess, "run") as run:
+                    run.return_value = subprocess.CompletedProcess(
+                        [], 0, json.dumps({"authMethod": "claude.ai", "loggedIn": logged_in}), "")
+                    self.assertFalse(adapter.approved_auth("/bin/claude", str(self.root)))
             with patch.object(adapter.subprocess, "run", side_effect=subprocess.TimeoutExpired("claude", 15)):
                 self.assertFalse(adapter.approved_auth("/bin/claude", str(self.root)))
 
