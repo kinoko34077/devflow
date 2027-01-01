@@ -6,11 +6,14 @@ registers participation or adds credentials. The caller owns current source,
 permission, stable request identity and next-work selection. Never treat model
 output as execution authority.
 """
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import queue
+import re
+import stat
 import subprocess
 import threading
 import time
@@ -92,6 +95,10 @@ def record_native_terminal(state_dir: Path, instance: str, *, run_id: str,
     except OSError:
         return {"status": "UNKNOWN"}
     event = native_outcome(raw, returncode, source_replacement=source_replacement)
+    return _record_observed_terminal(state_dir, instance, run_id, generation, raw, event)
+
+
+def _record_observed_terminal(state_dir, instance, run_id, generation, raw, event):
     if event is None:
         return {"status": "UNKNOWN"}
     result = runner.cycle_command(state_dir, instance, event, run_id=run_id,
@@ -210,6 +217,115 @@ def _write_retained(path: Path, raw: bytes):
         os.fsync(stream.fileno())
 
 
+def _sync_directory(path: Path):
+    if os.name == "posix":
+        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def _read_attempt_file(path: Path, *, sync=False):
+    # The attempt is private and deterministic. Do not follow a replaced
+    # evidence entry or read outside its own retained directory.
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError("invalid retained native path")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or (os.name == "posix" and before.st_uid != os.getuid())):
+            raise ValueError("invalid retained native file")
+        raw = stream.read()
+        if sync:
+            os.fsync(stream.fileno())
+        after = os.fstat(stream.fileno())
+        named = path.lstat()
+        def sig(info):
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        if sig(before) != sig(after) or sig(after) != sig(named):
+            raise ValueError("retained native file changed")
+        return raw
+
+
+def _terminal_receipt(run_id, generation, source_digest, prompt_digest, kind,
+                      raw, result_raw, returncode, event, observed_finished_at):
+    return {
+        "run_id": run_id, "generation": generation, "kind": kind,
+        "model": _NATIVE_MODEL, "source_prompt_sha256": source_digest,
+        "prompt_sha256": prompt_digest, "stdout_sha256": hashlib.sha256(raw).hexdigest(),
+        "result_sha256": hashlib.sha256(result_raw).hexdigest() if result_raw is not None else None,
+        "returncode": returncode, "outcome": event or "unknown",
+        "observed_finished_at": observed_finished_at,
+    }
+
+
+def read_retained_native_terminal(state_dir: Path, *, run_id: str, generation: int,
+                                  prepared_sha256: str, expected_receipt_sha256: str | None = None):
+    """Read exact historical terminal evidence; never relaunch or mutate cycle.
+
+    The Owner supplies the original approved source digest and run identity.
+    This does not grant authority or accept a source candidate, and does not
+    depend on the current cycle's possibly superseded last event.
+    """
+    if (not state_dir.is_absolute() or
+            type(run_id) is not str or not runner._CYCLE_RUN.fullmatch(run_id)
+            or type(generation) is not int or generation < 1
+            or type(prepared_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", prepared_sha256) is None
+            or (expected_receipt_sha256 is not None and
+                (type(expected_receipt_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_receipt_sha256) is None))):
+        return {"status": "UNKNOWN"}
+    root = state_dir.resolve() / ("codex-native-attempt-" + hashlib.sha256(run_id.encode()).hexdigest())
+    try:
+        if root.is_symlink() or root.resolve() != root or not root.is_dir():
+            return {"status": "UNKNOWN"}
+        if os.name == "posix":
+            info = root.stat()
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                return {"status": "UNKNOWN"}
+        receipt_raw = _read_attempt_file(root / "terminal-receipt.json")
+        receipt_digest = hashlib.sha256(receipt_raw).hexdigest()
+        if expected_receipt_sha256 is not None and receipt_digest != expected_receipt_sha256:
+            return {"status": "UNKNOWN"}
+        receipt = json.loads(receipt_raw)
+        if json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8") != receipt_raw:
+            return {"status": "UNKNOWN"}
+        reserved = json.loads(_read_attempt_file(root / "reservation.json"))
+        prompt = _read_attempt_file(root / "prompt.txt")
+        raw = _read_attempt_file(root / "events.jsonl")
+        result_path = root / "result.json"
+        result_raw = _read_attempt_file(result_path) if os.path.lexists(result_path) else None
+        if (type(receipt) is not dict or type(reserved) is not dict
+                or type(receipt.get("returncode")) is not int
+                or type(receipt.get("generation")) is not int
+                or type(reserved.get("generation")) is not int
+                or type(receipt.get("observed_finished_at")) is not str):
+            return {"status": "UNKNOWN"}
+        observed_at = datetime.fromisoformat(receipt["observed_finished_at"])
+        if observed_at.utcoffset() != timezone.utc.utcoffset(None):
+            return {"status": "UNKNOWN"}
+        prompt_digest = hashlib.sha256(prompt).hexdigest()
+        kind = reserved.get("kind")
+        expected_reservation = {"run_id": run_id, "generation": generation, "kind": kind,
+            "source_prompt_sha256": prepared_sha256, "prompt_sha256": prompt_digest,
+            "model": _NATIVE_MODEL}
+        if kind not in ("LINEAR", "REASSESS") or reserved != expected_reservation:
+            return {"status": "UNKNOWN"}
+        event = native_outcome(raw, receipt["returncode"], source_replacement=True)
+        expected = _terminal_receipt(run_id, generation, prepared_sha256, prompt_digest,
+                                     kind, raw, result_raw, receipt["returncode"], event,
+                                     receipt["observed_finished_at"])
+        if receipt != expected:
+            return {"status": "UNKNOWN"}
+        return {"status": "RETAINED_NATIVE_TERMINAL_EVIDENCE", "receipt": receipt,
+                "terminal_receipt_sha256": receipt_digest,
+                "terminal_proven": event is not None,
+                "can_authorize_execution": False, "quality_accepted": False}
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        return {"status": "UNKNOWN"}
+
+
 def run_authorized_source_once(
     state_dir: Path, instance: str, *, run_id: str, generation: int,
     prepared_source: str, prepared_sha256: str, codex: str,
@@ -276,12 +392,7 @@ def run_authorized_source_once(
                "evidence_dir": str(evidence), "prompt_sha256": prompt_digest}
     try:
         evidence.mkdir(mode=0o700)
-        if os.name == "posix":
-            parent_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(parent_fd)
-            finally:
-                os.close(parent_fd)
+        _sync_directory(state_dir)
         _write_retained(evidence / "prompt.txt", prompt)
         _write_retained(evidence / "schema.json", json.dumps(
             SOURCE_REPLACEMENT_OUTPUT_SCHEMA, ensure_ascii=False).encode("utf-8"))
@@ -329,9 +440,21 @@ def run_authorized_source_once(
         # An unproven child outcome cannot be treated as a completed failure.
         return {"status": "UNKNOWN_RESERVED", **context}
 
-    result = record_native_terminal(state_dir, instance, run_id=run_id,
-                                    generation=active_generation,
-                                    retained_stdout=events_path,
-                                    returncode=completed.returncode,
-                                    source_replacement=True)
-    return {**result, **context, "native_returncode": completed.returncode}
+    # Keep durable native terminal identity before committing the shared cycle
+    # outcome. A later cycle may overwrite last; neither recovery nor review
+    # should need to replay this provider turn.
+    try:
+        raw = _read_attempt_file(events_path)
+        result_raw = _read_attempt_file(result_path, sync=True) if os.path.lexists(result_path) else None
+        event = native_outcome(raw, completed.returncode, source_replacement=True)
+        receipt = _terminal_receipt(run_id, active_generation, source_digest, prompt_digest,
+                                    reserved["kind"], raw, result_raw, completed.returncode, event,
+                                    datetime.now(timezone.utc).isoformat())
+        receipt_bytes = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        _write_retained(evidence / "terminal-receipt.json", receipt_bytes)
+        _sync_directory(evidence)
+    except (OSError, ValueError):
+        return {"status": "UNKNOWN_RESERVED", **context}
+    result = _record_observed_terminal(state_dir, instance, run_id, active_generation, raw, event)
+    return {**result, **context, "native_returncode": completed.returncode,
+            "terminal_receipt_sha256": hashlib.sha256(receipt_bytes).hexdigest()}
