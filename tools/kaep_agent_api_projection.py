@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from tools.kaep_mailbox_codec import (
-    InvalidMessage, MESSAGE_ID, REASON_CODE, RECIPIENTS, fail,
+    InvalidMessage, MESSAGE_ID, REASON_CODE, RECIPIENTS, fail, matches,
 )
 from tools.kaep_link_validation import owner_comment_url, owner_issue_url
 from tools.kaep_repository_validation import REPOSITORY, valid_owner_repository_offset
@@ -120,6 +120,9 @@ def project_agent_view(union: dict[str, Any], *, now: datetime | None = None,
                 or row.get("issue_state") not in ("open", "closed")
                 or row.get("source_validation") not in
                     ("STRICT_COMPLETE_FOR_CANDIDATE", "PARTIAL_UNKNOWN")
+                or ("expected_head" in row
+                    and row["expected_head"] is not None
+                    and not matches(r"[0-9a-f]{40}", row["expected_head"]))
                 or type(row.get("reply_observation")) is not str
                 or not _CODE.fullmatch(row["reply_observation"])
                 or (repo, number, cid, message) in seen):
@@ -134,6 +137,8 @@ def project_agent_view(union: dict[str, Any], *, now: datetime | None = None,
             "recipient": recipient, "issue_state": row["issue_state"],
             "reply_observation": row["reply_observation"],
             "source_validation": row["source_validation"],
+            **({"expected_head": row["expected_head"]}
+               if "expected_head" in row else {}),
             "is_authoritative_assignment": False,
         })
 
