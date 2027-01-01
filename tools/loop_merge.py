@@ -120,6 +120,10 @@ def merge(repository, instance, number, *, run=_gh, readers=None, graphql=None):
     threads = open_codex_threads(repository, number, graphql)
     if threads is None:
         return {"verdict": "BLOCK", "reasons": ["UNRESOLVED_THREADS"], "head": sha}
+    # Judge again after listing: a push or review in between must not have its
+    # findings resolved under the earlier verdict.
+    if threads and blockers(repository, instance, number, run=run, readers=readers) != (sha, []):
+        return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
     for thread in threads:
         _data(graphql(_RESOLVE, {"thread": thread}))
     # A neutral message: a closing keyword must not close an Issue on merge.
