@@ -347,6 +347,10 @@ _CYCLE_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 # Shared natural-language instructions. The worker chooses and interprets work;
 # the cycle only selects which instruction is due.
 _CYCLE_DICTIONARY = (
+    # A headless turn starts with no memory of the last one.
+    "Every turn: read AGENTS.md first unless its current text is already in this "
+    "session, and apply necessity, removal, simplification and reuse (イーロン式) "
+    "before building anything. "
     "LINEAR: 「続けて」「再開」「継続」「イーロン式で」. "
     "Waiting, no new request or no open PR is not a lack of work: "
     "take another unfinished item from the owning records. "
