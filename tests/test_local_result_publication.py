@@ -62,6 +62,10 @@ class LocalResultPublicationTests(unittest.TestCase):
                 self.commit(files)
                 self.assertIn(reason, self.check()["reasons"])
 
+    def test_diff_attribute_cannot_hide_added_text(self):
+        self.commit({"tools/.gitattributes": "*.py -diff\n", "tools/a.py": TOKEN + "\n"})
+        self.assertIn("TOKEN", self.check()["reasons"])
+
     def test_content_removed_by_a_later_commit_still_blocks(self):
         self.commit({"tools/a.py": TOKEN + "\n"})
         self.commit({"tools/a.py": "x = 2\n"})
@@ -82,8 +86,10 @@ class LocalResultPublicationTests(unittest.TestCase):
 
         result = publication.publish(str(self.root), self.base, "HEAD", "o/r", 541, run=run)
         self.assertEqual((result["verdict"], result["pull_request"]), ("PUBLISHED", 7))
-        self.assertEqual(calls[0], ["git", "push", "origin",
-                                    head + ":refs/heads/claude/direct-" + head[:12]])
+        self.assertEqual(calls[0][-2:], ["https://github.com/o/r.git",
+                                         head + ":refs/heads/claude/direct-" + head[:12]])
+        for flag in ("core.hooksPath=/dev/null", "--no-follow-tags", "--no-verify"):
+            self.assertIn(flag, calls[0])
         self.assertIn("draft=true", calls[1])
         self.assertIn("title=Fix a", calls[1])
         self.assertIn(SIGNED, calls[1][-1])

@@ -90,7 +90,7 @@ def check(cwd, base, head):
                 reasons.add("NOT_TEXT")
                 continue
             # Only what this commit adds; the base content is already public.
-            added = _git(cwd, "diff-tree", "-p", "--no-renames", "--no-textconv",
+            added = _git(cwd, "diff-tree", "-p", "--text", "--no-renames", "--no-textconv",
                          "--no-ext-diff", "--no-commit-id", "-r", commit, "--", path)
             hunks = added.decode("utf-8", "replace").partition("\n@@")[2] if status != "A" else None
             _scan(text if hunks is None else "\n".join(
@@ -113,7 +113,10 @@ def publish(cwd, base, head, repository, issue, run=_run):
     message = _git(cwd, "log", "-1", "--format=%s%x00%B", sha).decode("utf-8", "replace")
     title, _, body = message.partition("\0")
     signature = _SIGNATURE.search(body).group(0)
-    run(["git", "push", "origin", sha + ":refs/heads/" + branch], cwd)
+    # The checkout is untrusted: no hooks, no inherited tag push, a fixed URL.
+    run(["git", "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
+         "--no-follow-tags", "--no-recurse-submodules",
+         "https://github.com/" + repository + ".git", sha + ":refs/heads/" + branch], cwd)
     pr = run(["gh", "api", "repos/" + repository + "/pulls", "-f", "title=" + title,
               "-f", "head=" + branch, "-f", "base=main", "-F", "draft=true", "-f",
               "body=- Owning-Issue: #%d\n- Formal review required: yes\n"
