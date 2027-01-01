@@ -66,16 +66,6 @@ def read_operation(
 ) -> Any:
     """Delegate directly to the accepted, read-only MCP core implementation."""
     ci_target = _validate_ci_target(operation, repository, pr_number, run_id)
-    if operation == "issue-recent":
-        if (type(repository) is not str or not repository.strip()
-                or type(issue_number) is not int or issue_number < 1):
-            raise ValueError("INVALID_ISSUE_NUMBER")
-        if (recipient != "codex" or type(limit) is not int or not 1 <= limit <= 100
-                or offset != 0 or work_status is not None or plan is not None or outcome is not None
-                or include_recent_kaep is not False or include_published_supply is not False
-                or mapped_request is not None or allowed_repositories is not None):
-            raise ValueError("INVALID_RECENT_DISCOVERY_OPTION")
-        return service.reader.read_recent_issue(repository, issue_number, limit=limit)
     if candidate_request is not None and operation != "ci-candidate-evidence":
         raise ValueError("CI_OPTIONS_CONFLICT")
     if artifact_request is not None and operation != "ci-artifact-evidence":
@@ -101,6 +91,16 @@ def read_operation(
         return read_native_ci_observation(
             service.reader, ci_target[0], pr_number=pr_number, run_id=run_id,
         )
+    if operation == "issue-recent":
+        if (type(repository) is not str or not repository.strip()
+                or type(issue_number) is not int or issue_number < 1):
+            raise ValueError("INVALID_ISSUE_NUMBER")
+        if (recipient != "codex" or type(limit) is not int or not 1 <= limit <= 100
+                or offset != 0 or work_status is not None or plan is not None or outcome is not None
+                or include_recent_kaep is not False or include_published_supply is not False
+                or mapped_request is not None or allowed_repositories is not None):
+            raise ValueError("INVALID_RECENT_DISCOVERY_OPTION")
+        return service.reader.read_recent_issue(repository, issue_number, limit=limit)
     if operation == "mapped-read":
         if (repository is not None or recipient != "codex" or limit != MAX_INBOX_LIMIT
                 or offset != 0 or work_status is not None or issue_number is not None
