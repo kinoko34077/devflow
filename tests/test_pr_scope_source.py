@@ -11,7 +11,7 @@ from unittest import mock
 from io import StringIO
 from contextlib import redirect_stdout
 
-from tools.pr_scope_source import collect_scope_candidate, locate_scope_event, ScopeSourceError, SCOPE_EVENT_MARKER
+from tools.pr_scope_source import classify_diff_scope, collect_scope_candidate, locate_scope_event, ScopeSourceError, SCOPE_EVENT_MARKER
 from tools import review_readiness, kaep_mailbox_codec
 from tools.review_readiness import ReadinessResult
 
@@ -485,3 +485,49 @@ class ScopeSourceTests(unittest.TestCase):
             self.assertIn(guard,job)
         self.assertIn("run: python -B -m tools.review_readiness --scope-acceptance-event",job)
         self.assertNotIn("run: ${{",job)
+
+
+class DiffScopeTests(unittest.TestCase):
+    @staticmethod
+    def diff(*rows, count=None):
+        files = [row if isinstance(row, dict) else {"filename": row, "status": "modified"}
+                 for row in rows]
+        return {"files": files, "changed_files": len(files) if count is None else count}
+
+    def check(self, expected, left, right):
+        self.assertEqual(classify_diff_scope(left, right), expected)
+        self.assertEqual(classify_diff_scope(right, left), expected)
+
+    def test_only_disjoint_paths_are_independent(self):
+        self.check("INDEPENDENT", self.diff("tools/a.py", "docs/a.md"),
+                   self.diff("tools/b.py", "tools/a.py.bak"))
+        for left, right in (("tools/a.py", "tools/a.py"), ("tools/a", "tools/a/b.py"),
+                            ("Tools/A.py", "tools/a.py")):
+            self.check("OVERLAP", self.diff(left), self.diff(right))
+
+    def test_rename_and_copy_cover_both_paths(self):
+        for status in ("renamed", "copied"):
+            moved = self.diff({"filename": "new.py", "previous_filename": "old.py",
+                               "status": status})
+            for path in ("old.py", "new.py"):
+                self.check("OVERLAP", moved, self.diff(path))
+
+    def test_shared_policy_change_is_never_independent(self):
+        for path in ("AGENTS.md", "sub/CLAUDE.md", ".github/workflows/x.yml",
+                     ".devflow/WORKFLOW.yaml"):
+            self.check("OVERLAP", self.diff(path), self.diff("tools/b.py"))
+
+    def test_incomplete_or_invalid_diff_is_unknown(self):
+        good = self.diff("tools/b.py")
+        bad = [None, {}, self.diff(), self.diff("a.py", count=2),
+               self.diff("a.py", count=True), self.diff("a.py", "a.py"),
+               self.diff(*(f"f{n}" for n in range(3000))),
+               self.diff("../a.py"), self.diff("/a.py"), self.diff("a//b"), self.diff("a\\b"),
+               self.diff({"filename": "a.py"}),
+               self.diff({"filename": "a.py", "status": []}),
+               self.diff({"filename": "a.py", "status": "renamed"}),
+               self.diff({"filename": "a.py", "status": "modified",
+                          "previous_filename": "b.py"})]
+        for value in bad:
+            with self.subTest(value=str(value)[:80]):
+                self.check("UNKNOWN", value, good)
