@@ -361,6 +361,7 @@ def _launch(argv, cwd, env=None):
 
 _WINDOWS = os.name == "nt"
 _job = None  # never closed: Windows closes it when this process ends
+_kept_locks = []  # of runs whose job is still open
 
 
 def _contain():
@@ -502,7 +503,7 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     lock = runner.acquire(state_dir / ("claude-" + instance + ".lock"))
     if lock is None:
         return "BUSY"
-    status = None
+    status, contained = None, False
     try:
         contained = _WINDOWS and _contain()
         if os.name != "nt":
@@ -514,7 +515,11 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
         return status
     finally:
         # Unknown or interrupted: only close, so a surviving child keeps it.
-        if status in (None, "UNKNOWN"):
+        if status in (None, "UNKNOWN") and contained:
+            # The job is still open, so the turn's processes may be running:
+            # hold the lock until this process, and with it the job, ends.
+            _kept_locks.append(lock)
+        elif status in (None, "UNKNOWN"):
             lock.close()
         else:
             runner.release(lock)

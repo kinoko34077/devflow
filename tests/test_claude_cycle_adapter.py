@@ -558,8 +558,16 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.run_cycle(KeyboardInterrupt())
         return self.state()["active"]
 
+    def end_windows_process(self):
+        while adapter._kept_locks:
+            adapter._kept_locks.pop().close()
+
     def test_windows_resumes_after_an_interrupted_run_that_was_contained(self):
+        self.addCleanup(self.end_windows_process)
         self.assertIsNotNone(self.interrupted_on_windows(True))
+        # The same process still holds the job, so the turn may still run.
+        self.assertEqual(self.run_cycle(), "BUSY")
+        self.end_windows_process()
         with mock.patch.object(adapter, "_WINDOWS", True), \
                 mock.patch.object(adapter, "_contain", return_value=True), redirect_stderr(StringIO()):
             self.assertEqual(self.run_cycle(OK), "SUCCESS")
