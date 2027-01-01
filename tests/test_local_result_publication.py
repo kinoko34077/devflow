@@ -48,6 +48,15 @@ class LocalResultPublicationTests(unittest.TestCase):
         self.assertEqual((result["verdict"], result["reasons"]), ("PASS", []))
         self.assertEqual(result["files"], ["tests/t.py", "tools/a.py"])
 
+    def test_size_limit_counts_only_what_becomes_public(self):
+        self.commit({"tools/big.py": "x = 1\n" * 100_000}, "big base")
+        self.base = self.git("rev-parse", "HEAD")
+        for value in ("2", "3"):
+            self.commit({"tools/big.py": "x = 1\n" * 100_000 + "y = " + value + "\n"})
+        self.assertEqual(self.check()["reasons"], [])
+        self.commit({"tools/new.py": "z = 1\n" * 100_000})
+        self.assertEqual(self.check()["reasons"], ["TOO_LARGE"])
+
     def test_git_remote_address_is_not_an_email(self):
         self.commit({"docs/b.md": "git" + "@" + "github.com:owner/repo.git\n"})
         self.assertEqual(self.check()["reasons"], [])
