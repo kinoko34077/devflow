@@ -61,10 +61,32 @@ def _command(state_dir, instance, event, **kwargs):
         time.sleep(0.05)
 
 
+_LOGIN_EXPIRED = "Failed to authenticate: this login reached its time limit and cannot be renewed."
+
+
+def _login_expired(returncode, stdout, stderr):
+    """Recognize the CLI's explicit expired-login terminal, never a timeout."""
+    if returncode == 0 or "background tasks still running" in stderr.lower():
+        return False
+    if _LOGIN_EXPIRED in (line.strip() for line in stderr.splitlines()):
+        return True
+    if stdout.strip() == _LOGIN_EXPIRED:
+        return True
+    try:
+        result = json.loads(stdout)
+    except ValueError:
+        return False
+    return (type(result) is dict and result.get("type") == "result"
+            and isinstance(result.get("result"), str)
+            and _LOGIN_EXPIRED in (line.strip() for line in result["result"].splitlines()))
+
+
 def classify(returncode, stdout, stderr=""):
     """Return "success", "failure" or None (unknown) for one CLI run."""
     if "background tasks still running" in stderr.lower():
         return None
+    if _login_expired(returncode, stdout, stderr):
+        return "failure"
     try:
         result = json.loads(stdout)
     except ValueError:
@@ -281,10 +303,11 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if model is not None:
             argv += ["--model", model, "--effort", effort]
             extra = (_pin_environment(model, effort),)
-        idle = mismatch = False
+        idle = mismatch = expired = False
         try:
             result = launch(argv, cwd, *extra)
             outcome = classify(*result)
+            expired = outcome == "failure" and _login_expired(*result)
             if outcome == "success":
                 response = json.loads(result[1]).get("result")
                 idle = isinstance(response, str) and response.strip() == _IDLE_RESULT
@@ -296,9 +319,12 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if outcome is None:
             return "UNKNOWN"
         recorded = _command(state_dir, instance, "idle" if idle else outcome,
-                            run_id=run_id, generation=generation)
+                            run_id=run_id, generation=generation,
+                            **({"pause_on_failure": True} if expired else {}))
         if recorded["status"] != "RECORDED":
             return "UNKNOWN"
+        if expired:
+            return "AUTH_BLOCKED"
         if mismatch:
             # Do not spend again on an unproven model until an operator looks.
             _command(state_dir, instance, "mode", participation="manual")
