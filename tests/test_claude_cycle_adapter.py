@@ -109,7 +109,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.state()["linear_completed"], 1)
         self.assertIsNone(self.state()["active"])
         self.assertEqual(self.calls[0], ["/bin/claude", "-p",
-                         runner._CYCLE_INSTRUCTIONS["LINEAR"] + adapter._IDLE_INSTRUCTION,
+                         runner.cycle_instruction("LINEAR", 1) + adapter._IDLE_INSTRUCTION,
                          "--output-format", "json"])
 
     def test_refused_tool_calls_request_one_reassessment(self):
@@ -142,9 +142,9 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
 
     def test_launch_arguments_have_no_newline(self):
         # cmd.exe ends a .cmd launcher's command line at a newline.
-        for kind, instruction in runner._CYCLE_INSTRUCTIONS.items():
-            with self.subTest(kind=kind):
-                argument = instruction + adapter._IDLE_INSTRUCTION
+        for kind, words in runner._CYCLE_INSTRUCTIONS.items():
+            for generation in range(len(words)):
+                argument = runner.cycle_instruction(kind, generation) + adapter._IDLE_INSTRUCTION
                 self.assertNotIn("\n", argument)
                 self.assertNotIn("\r", argument)
 
@@ -225,8 +225,9 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
 
     def test_successive_runs_reach_reassessment(self):
         self.assertEqual(self.run_cycle(*[OK] * 9, max_runs=9), "SUCCESS")
-        self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"] + adapter._IDLE_INSTRUCTION,
-                      [call[2] for call in self.calls])
+        reassess = {runner.cycle_instruction("REASSESS", i) + adapter._IDLE_INSTRUCTION
+                    for i in range(3)}
+        self.assertTrue(reassess & {call[2] for call in self.calls})
 
     def test_error_result_and_launch_failure_are_failures_and_stop(self):
         for result in (ERROR, FileNotFoundError("claude")):

@@ -27,24 +27,22 @@ class RunnerTests(unittest.TestCase):
                 release.join()
 
 
-    def test_cycle_instructions_include_discovery_without_selected_work(self):
+    def test_cycle_sends_dictionary_words_and_principles(self):
         with TemporaryDirectory() as d:
             root = Path(d)
             runner.cycle_command(root, "claude-main", "mode", participation="auto")
-            for index in range(2):
+            for index, kind in enumerate(("LINEAR", "REASSESS")):
                 observed = runner.cycle_command(root, "claude-main", "status")
-                run_id = "discovery-" + str(index)
+                run_id = "words-" + str(index)
                 reserved = runner.cycle_command(
                     root, "claude-main", "begin", run_id=run_id,
                     generation=observed["state"]["generation"])
-                instruction = reserved["instruction"]
-                for required in ("no work is selected", "#1045", "#1416",
-                                 "active sessions", "incomplete discovery", "INCOMPLETE",
-                                 "read the body and the newest comments",
-                                 "unresolved_issue_discovery.role_review_issue_numbers",
-                                 "verify each relevant original Issue", "no TASK or execution authority"):
-                    self.assertIn(required, instruction)
                 generation = reserved["state"]["active"]["generation"]
+                self.assertEqual(reserved["instruction"], runner.cycle_instruction(kind, generation))
+                word = reserved["instruction"].split("。")[0]
+                self.assertIn(word, runner._CYCLE_INSTRUCTIONS[kind])
+                for required in ("AGENTS.md", "#1045", "#1416", "最新コメント"):
+                    self.assertIn(required, reserved["instruction"])
                 runner.cycle_command(root, "claude-main", "success",
                                      run_id=run_id, generation=generation)
                 runner.cycle_command(root, "claude-main", "reassess")

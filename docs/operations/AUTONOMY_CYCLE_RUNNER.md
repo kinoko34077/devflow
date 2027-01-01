@@ -126,6 +126,9 @@ continues through its own scheduled check-ins.
 2. At each wake, read `--event status`, then `--event begin --run-id <unique>
    --generation <current>`. Start work only on `RESERVED` and follow the returned
    instruction (`LINEAR` or `REASSESS`).
+   The instruction is a short word the user uses (for example 「続けて」, or
+   「大局判断」 for `REASSESS`) and the principles to apply (#1045); the working
+   AI selects the work itself.
 3. When that unit of work ends, report it with `--event success` (or `failure`,
    `idle`) `--run-id <reserved run id> --generation <reserved generation>`.
 4. After `success`, if another eligible item is known, `begin` it at once. The

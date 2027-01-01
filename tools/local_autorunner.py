@@ -344,30 +344,22 @@ _CYCLE_KEY = "_autonomy_cycles_v1"
 _CYCLE_RECEIPTS_KEY = "_autonomy_comment_receipts_v1"
 _CYCLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 _CYCLE_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
-_CYCLE_DISCOVERY = (
-    "If no work is selected or the current work is complete, use live AGENTS.md, "
-    "#1045, #1416 and the owning records to select the next genuine eligible task. "
-    "Their histories are long and listed oldest first: read the body and the newest "
-    "comments, then follow links; for long Issues use "
-    "python -B -m tools.devflow_read_cli issue-recent --repository kinoko34077/devflow "
-    "--issue-number N --limit 20 (replace N and repository as needed). "
-    "Check active sessions and existing PRs to avoid overlap. "
-    "Also check requests addressed to you and reviews waiting for you. "
-    "While one item waits on CI, review or a reply, continue another independent eligible "
-    "item; consult or delegate through existing routes when useful, and save results in the "
-    "owning record so that the next worker can continue from them. Distinguish incomplete "
-    "discovery from no eligible work; record the reason if blocked. "
-    "If the existing Work View is INCOMPLETE, inspect its "
-    "unresolved_issue_discovery.role_review_issue_numbers and titles as locators, "
-    "then verify each relevant original Issue; locators confer no TASK or execution authority."
-)
+# The words the user actually uses. The working AI, not this runner, selects the work.
 _CYCLE_INSTRUCTIONS = {
-    "LINEAR": "Continue the selected genuine work within existing authority; "
-              "save results to the owning Issue/PR. " + _CYCLE_DISCOVERY,
-    "REASSESS": "Reassess the objective, current evidence and remaining work under "
-                "AGENTS.md and #1045. Choose continue, reroute, separate, hold or end; "
-                "save the decision to the owning record. " + _CYCLE_DISCOVERY,
+    "LINEAR": ("続けて", "再開", "継続", "イーロン式で"),
+    "REASSESS": ("大局判断", "ほんとにそれ書いてんの", "ほんとにそれ必要なの"),
 }
+_CYCLE_PRINCIPLES = (
+    "AGENTS.mdの開発原則とイーロン式に従う。必要な作業は#1045・#1416の本文と最新コメントから自分で判断し、"
+    "実行・委任・検証・統合して所有Issue/PRに記録する。新着依頼がないことは作業不要を意味せず、待ちの間は別の必要作業を進める。"
+    "長いIssueは python -B -m tools.devflow_read_cli issue-recent --repository kinoko34077/devflow "
+    "--issue-number N --limit 20 で最新を読む。"
+)
+
+
+def cycle_instruction(kind, generation):
+    words = _CYCLE_INSTRUCTIONS[kind]
+    return words[generation % len(words)] + "。" + _CYCLE_PRINCIPLES
 
 
 def cycle_transition(previous, event, *, run_id=None, generation=None, participation=None, draw=None):
@@ -459,7 +451,8 @@ def cycle_transition(previous, event, *, run_id=None, generation=None, participa
             state["reassess"] = False
         state["active"] = {"run_id": run_id, "kind": kind, "outcome": "RUNNING",
                            "generation": state["generation"]}
-        return state, {"status": "RESERVED", "kind": kind, "instruction": _CYCLE_INSTRUCTIONS[kind]}
+        return state, {"status": "RESERVED", "kind": kind,
+                       "instruction": cycle_instruction(kind, state["generation"])}
     outcome = {"success": "SUCCESS", "failure": "FAILURE", "idle": "IDLE"}[event]
     if last is not None and last["run_id"] == run_id and last["generation"] == generation:
         if last["outcome"] != outcome:

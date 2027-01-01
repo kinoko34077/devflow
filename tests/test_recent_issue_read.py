@@ -96,11 +96,8 @@ class RecentIssueTests(unittest.TestCase):
                            repository=REPO, issue_number=1416, offset=1)
 
     def test_cycle_discovery_points_to_existing_bounded_reader(self):
-        from tools.local_autorunner import _CYCLE_DISCOVERY
-        self.assertIn("tools.devflow_read_cli issue-recent", _CYCLE_DISCOVERY)
-        self.assertIn("newest comments", _CYCLE_DISCOVERY)
-        self.assertIn("requests addressed to you", _CYCLE_DISCOVERY)
-        self.assertIn("continue another independent eligible", _CYCLE_DISCOVERY)
+        from tools.local_autorunner import _CYCLE_PRINCIPLES
+        self.assertIn("tools.devflow_read_cli issue-recent", _CYCLE_PRINCIPLES)
 
     def test_other_operation_payloads_are_rejected(self):
         reader, _, _ = self.reader(0)
