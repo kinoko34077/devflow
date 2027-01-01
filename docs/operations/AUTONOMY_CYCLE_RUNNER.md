@@ -103,7 +103,8 @@ nor acceptance: required CI, independent review and merge rules still apply.
 `--reviewed-head` names the exact commit that someone other than its author has
 read for private text. The caller must also match that commit to the turn it
 retained (run ID and generation); the signature line alone does not prove it.
-A rerun after a lost response reports the existing PR.
+Before writing, `publish` reads the branch and its PRs: one exact PR is only
+reported, and anything partial or different is `HOLD_EARLIER_ATTEMPT`.
 Nothing runs it automatically, and it adds no permission to a turn.
 
 The adapter requires an existing `claude.ai` subscription login. API key or

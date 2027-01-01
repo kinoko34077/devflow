@@ -126,20 +126,46 @@ def _inspect(cwd, base, head):
             "base": base, "head": head, "files": sorted(files)}
 
 
+def _earlier_attempt(cwd, repository, branch, sha, run):
+    """What an earlier publish left: None, its exact PR number, or "HOLD"."""
+    owner = repository.partition("/")[0]
+    pulls = json.loads(run(["gh", "api", "repos/" + repository + "/pulls?state=all&head="
+                            + owner + ":" + branch], cwd))
+    refs = json.loads(run(["gh", "api", "repos/" + repository
+                           + "/git/matching-refs/heads/" + branch], cwd))
+    if not pulls and not refs:
+        return None
+    if len(pulls) == 1:
+        pull = pulls[0]
+        if (pull["head"]["sha"] == sha and pull["base"]["ref"] == "main"
+                and (pull["head"]["repo"] or {}).get("full_name") == repository):
+            return pull["number"]
+    return "HOLD"
+
+
 def publish(cwd, head, repository, issue, reviewed_head, run=_run):
     """Push the checked commit to claude/direct-<sha> and open a draft PR."""
     if not _REPOSITORY.fullmatch(repository) or issue < 1:
         raise ValueError("repository and owning issue are required")
-    # The published history starts at the real main, never at a local ref.
-    base = run(["gh", "api", "repos/" + repository + "/commits/main", "--jq", ".sha"],
-               cwd).decode().strip()
-    if not _SHA.fullmatch(base):
-        raise RuntimeError("remote main is unreadable")
     sha = _resolve(cwd, head)
     # The patterns are no substitute for a reader: name the commit someone
     # other than its author has read and cleared for publication.
     if reviewed_head != sha:
         return {"verdict": "BLOCK", "reasons": ["NOT_REVIEWED_HEAD"], "head": sha}
+    branch = "claude/direct-" + sha[:12]
+    # Read back before writing: a lost response must not push or create again.
+    earlier = _earlier_attempt(cwd, repository, branch, sha, run)
+    if earlier == "HOLD":
+        return {"verdict": "BLOCK", "reasons": ["HOLD_EARLIER_ATTEMPT"],
+                "head": sha, "branch": branch}
+    if earlier is not None:
+        return {"verdict": "PUBLISHED", "head": sha, "branch": branch,
+                "pull_request": earlier}
+    # The published history starts at the real main, never at a local ref.
+    base = run(["gh", "api", "repos/" + repository + "/commits/main", "--jq", ".sha"],
+               cwd).decode().strip()
+    if not _SHA.fullmatch(base):
+        raise RuntimeError("remote main is unreadable")
     with _clean_repository(cwd) as clean:
         result = _inspect(clean, base, sha)
         if _run(["git", "rev-list", "--count", sha + ".." + base], clean).strip() != b"0":
@@ -147,17 +173,9 @@ def publish(cwd, head, repository, issue, reviewed_head, run=_run):
                       "reasons": sorted({*result["reasons"], "BASE_NOT_ANCESTOR"})}
         if result["verdict"] != "PASS":
             return result
-        branch = "claude/direct-" + sha[:12]
         message = _git(clean, "log", "-1", "--format=%s%x00%B", sha).decode("utf-8", "replace")
         run(["git", "push", "--no-follow-tags", "https://github.com/" + repository + ".git",
              sha + ":refs/heads/" + branch], clean)
-    # After a lost response, report the PR that exists instead of creating again.
-    owner = repository.partition("/")[0]
-    existing = json.loads(run(["gh", "api", "repos/" + repository + "/pulls?state=all&head="
-                               + owner + ":" + branch], cwd))
-    if existing:
-        return {**result, "verdict": "PUBLISHED", "branch": branch,
-                "pull_request": existing[0]["number"]}
     title, _, body = message.partition("\0")
     signature = _SIGNATURE.search(body).group(0)
     pr = run(["gh", "api", "repos/" + repository + "/pulls", "-f", "title=" + title,
