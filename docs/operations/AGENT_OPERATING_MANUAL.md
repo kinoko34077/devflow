@@ -601,13 +601,14 @@ After merge, apply §5.2's evidence separation: integration readback is always r
 
 1. read the actual merged default-branch SHA and verify the merged PR/outcome;
 2. verify only applicable post-merge-specific checks/workflows and actual deploy/environment effects; when an already-configured `push` workflow runs, record its actual outcome if it is an acceptance gate, but do not manually rerun identical PR tests by default. If none is required, record the SHA/outcome and proceed without extra CI;
-3. update repository-local Current State/specs if needed;
-4. update the devflow Control Issue only when its summary changed;
-5. set `Audit SHA` to an accepted current SHA only when the relevant state has actually been rechecked;
-6. skip the Control `Active Work` / `Next Action` write when only a local Issue, PR, merge, Review or CI fact changed; read those facts at their GitHub owners. Reconcile only a materially changed cross-repository pointer, gate or independent decision. Keep the existing manual Control fallback for unresolved local-work authority until scoped M3.1 admission; never infer a complete inventory from partial coverage;
-7. set the active Execution Session Record to `RELEASED`, `HANDOFF` or `FAILED` with the final checkpoint/next state rather than leaving it apparently running;
-8. allow Project event-sync to update the display layer;
-9. inspect Sync Health when Project synchronization is part of acceptance.
+3. when the change only takes effect in a running path (an installed release, a scheduled job, an adapter or a client that must load it), acceptance includes that path using it. Take the evidence from a genuine run, not a run started only to verify. Until then keep the owning Issue open for that remainder and record which path is still unconnected. A change with no running-path effect needs no host verification. This adds no ledger, monitor or authority to change a host;
+4. update repository-local Current State/specs if needed;
+5. update the devflow Control Issue only when its summary changed;
+6. set `Audit SHA` to an accepted current SHA only when the relevant state has actually been rechecked;
+7. skip the Control `Active Work` / `Next Action` write when only a local Issue, PR, merge, Review or CI fact changed; read those facts at their GitHub owners. Reconcile only a materially changed cross-repository pointer, gate or independent decision. Keep the existing manual Control fallback for unresolved local-work authority until scoped M3.1 admission; never infer a complete inventory from partial coverage;
+8. set the active Execution Session Record to `RELEASED`, `HANDOFF` or `FAILED` with the final checkpoint/next state rather than leaving it apparently running;
+9. allow Project event-sync to update the display layer;
+10. inspect Sync Health when Project synchronization is part of acceptance.
 
 Closing a local Issue does not automatically mean the repository is `DONE`; the Control Issue describes repository-level operational state.
 
