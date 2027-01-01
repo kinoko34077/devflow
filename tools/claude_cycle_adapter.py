@@ -84,14 +84,6 @@ _DEVFLOW_READ_HINT = (
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 
 
-def _merge_command(repository):
-    """The one guarded merge command, or None where a prefix rule cannot name it."""
-    script = Path(__file__).with_name("loop_merge.py").resolve().as_posix()
-    if any(c.isspace() or c in "*()" for c in script):
-        return None
-    return "python -B " + script + " --repository " + repository + " --pull"
-
-
 def _merge_command(repository, instance, cwd):
     """The one guarded merge command, or None where it cannot be offered safely."""
     script = Path(__file__).with_name("loop_merge.py").resolve()
@@ -100,7 +92,7 @@ def _merge_command(repository, instance, cwd):
         return None
     if any(c.isspace() or c in "*()" for c in script.as_posix() + instance):
         return None
-    return "python -B " + script.as_posix() + " --repository " + repository + " --pull"
+    return "python -B " + script.as_posix() + " --repository " + repository + " --instance " + instance + " --pull"
 
 
 def _github_access(repository, instance, run_id, cwd=None):
@@ -109,7 +101,7 @@ def _github_access(repository, instance, run_id, cwd=None):
     The rules are command-prefix matches, not a sandbox: `gh api` in the allowed
     areas also accepts other methods and local file fields.
     """
-    command = _merge_command(repository, cwd)
+    command = _merge_command(repository, instance, cwd)
     instruction = (
         " GitHub access for " + repository + " is allowed: call `gh api repos/" + repository
         + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches, written exactly as `git push -u origin claude/<name>`. Run each command on its own: chained or piped commands are refused. "
@@ -125,7 +117,9 @@ def _github_access(repository, instance, run_id, cwd=None):
         "`- Different reviewer required: yes` and `- Implementer-System: Claude Code`. "
         # A checkout left on a squash-merged branch would carry old commits into the next PR.
         "Start each new change with `git fetch origin main`, then "
-        "`git switch -c claude/<new-name> origin/main`. Sign every write: "
+        "`git switch -c claude/<new-name> origin/main`. "
+        # Codex reviews a new PR by itself, but not a later push.
+        "After pushing to an open PR, comment `@codex review` on it. Sign every write: "
         "end each comment, review, Issue or PR body and commit message with the line "
         "`Signed: Claude Code headless " + instance + " " + run_id + "`."
     )

@@ -37,7 +37,7 @@ class LoopMergeTests(unittest.TestCase):
         with mock.patch.object(loop_merge.review_readiness, "_github_review_packet_with_reader",
                                return_value=packet), \
              mock.patch.object(loop_merge.review_readiness, "evaluate", return_value=result):
-            outcome = loop_merge.merge("o/r", 5, run=run)
+            outcome = loop_merge.merge("o/r", "claude-main", 5, run=run)
         merged = [c for c in calls if c[0].endswith("/merge")]
         return outcome, merged
 
@@ -50,6 +50,7 @@ class LoopMergeTests(unittest.TestCase):
         cases = [
             {"ready": False}, {"matched": None}, {"check": "failure"},
             {"files": (".github/workflows/x.yml",)}, {"files": ("tools/a.py",)}, {"files": ("tests/test_a.py",)}, {"status": "renamed"},
+            {"pull": pr(body=SIGNED.replace("claude-main", "claude-other"))},
             {"pull": pr(draft=True)}, {"pull": pr(body="unsigned")},
         ]
         for case in cases:
@@ -60,13 +61,14 @@ class LoopMergeTests(unittest.TestCase):
     def test_appended_arguments_are_refused(self):
         with mock.patch.object(loop_merge, "merge") as merge:
             self.assertEqual(loop_merge.main(
-                ["--repository", "o/r", "--pull", "5", "--repository", "other/repo"]), 2)
+                ["--repository", "o/r", "--instance", "claude-main", "--pull", "5",
+                 "--repository", "other/repo"]), 2)
         merge.assert_not_called()
 
     def test_command_is_offered_only_outside_the_turn_checkout(self):
         offered, argv = adapter._github_access("o/r", "claude-main", "run-1", "/tmp/elsewhere")
-        self.assertIn("loop_merge.py --repository o/r --pull <number>", offered)
-        self.assertIn("loop_merge.py --repository o/r --pull *)", " ".join(argv))
+        self.assertIn("loop_merge.py --repository o/r --instance claude-main --pull <number>", offered)
+        self.assertIn("loop_merge.py --repository o/r --instance claude-main --pull *)", " ".join(argv))
         root = Path(loop_merge.__file__).parents[1]
         self.assertIn("Leave merging to others",
                       adapter._github_access("o/r", "claude-main", "run-1", root)[0])
