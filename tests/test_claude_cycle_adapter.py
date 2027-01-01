@@ -528,6 +528,25 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(status, "SUCCESS")
 
+    @unittest.skipIf(os.name == "nt", "a Windows child does not keep the lock")
+    def test_child_left_by_an_unknown_result_keeps_the_next_one_busy(self):
+        children = []
+        self.addCleanup(lambda: [(c.kill(), c.wait()) for c in children])
+
+        def leaves_child(*_):
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"], close_fds=False))
+            return (0, OK[1], "Background tasks still running")
+
+        self.assertEqual(adapter.run_cycle(
+            self.root, "claude", "/bin/claude", str(self.root),
+            auth_check=lambda *_: True, launch=leaves_child), "UNKNOWN")
+        self.assertEqual(self.run_cycle(), "BUSY")
+        children[0].kill()
+        children[0].wait()
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
+
     def test_killed_adapter_does_not_stop_the_loop_and_other_launchers_stay_busy(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_cycle(KeyboardInterrupt())

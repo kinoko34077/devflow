@@ -373,15 +373,21 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
     lock = runner.acquire(state_dir / ("claude-" + instance + ".lock"))
     if lock is None:
         return "BUSY"
+    status = None
     try:
         if os.name != "nt":
-            # A child that outlives a killed adapter keeps the lock, so the next
-            # one stays BUSY. A normal release unlocks it for every holder.
+            # A child that outlives the turn keeps the lock, so the next one
+            # stays BUSY. A release after a known result unlocks every holder.
             os.set_inheritable(lock.fileno(), True)
-        return _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
-                           model, effort, allow_devflow_read, github_repo)
+        status = _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
+                             model, effort, allow_devflow_read, github_repo)
+        return status
     finally:
-        runner.release(lock)
+        # Unknown or interrupted: only close, so a surviving child keeps it.
+        if status in (None, "UNKNOWN"):
+            lock.close()
+        else:
+            runner.release(lock)
 
 
 def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort,
