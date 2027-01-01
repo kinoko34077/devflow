@@ -346,6 +346,8 @@ _CYCLE_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _CYCLE_DISCOVERY = (
     "If no work is selected or the current work is complete, use live AGENTS.md, "
     "#1045, #1416 and the owning records to select the next genuine eligible task. "
+    "Their histories are long and listed oldest first: read the body and the newest "
+    "comments, then follow links; do not load whole histories. "
     "Check active sessions and existing PRs to avoid overlap. Distinguish incomplete "
     "discovery from no eligible work; record the reason if blocked. "
     "If the existing Work View is INCOMPLETE, inspect its "
