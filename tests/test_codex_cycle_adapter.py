@@ -698,13 +698,17 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
     def test_native_tool_isolation_holds_before_model_or_reservation(self):
         before = self.state_now()
         log = self.root/"rpc.txt"
-        for index, settings in enumerate((
+        cases = (
             {"configured_servers":["fixture-a", "new-server"]},
             {"configured_servers":["fixture-a"], "managed_server":"fixture-a"},
             {"configured_servers":["fixture-a"], "managed_feature":"apps"},
+            {"configured_servers":["fixture-a"], "managed_feature":"image_generation"},
+            {"configured_servers":["fixture-a"], "managed_feature":"send_message_to_user_async"},
+            {"configured_servers":["fixture-a"], "managed_feature":"deferred_executor"},
             {"configured_servers":["fixture-a"], "missing_feature":"plugins"},
             {"malformed_config":True},
-        )):
+        )
+        for index, settings in enumerate(cases):
             with self.subTest(settings=settings):
                 if log.exists():
                     log.unlink()
@@ -716,11 +720,11 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
         self.settings("success", fault_method="config/read", fault=-32603)
         self.assertEqual(self.invoke("isolation-rpc-failure", disabled_mcp_servers=("fixture-a",)),
                          {"status":"TOOL_ISOLATION_BLOCKED","reason":"CONFIG_RPC_INTERNAL_ERROR"})
-        self.assertEqual(self.calls(), ["probe"]*6)
+        self.assertEqual(self.calls(), ["probe"]*(len(cases)+1))
         self.assertEqual(self.grants, [])
         with self.assertRaises(ValueError):
             self.invoke("bad-name", disabled_mcp_servers=("x.y",))
-        self.assertEqual(self.calls(), ["probe"]*6)
+        self.assertEqual(self.calls(), ["probe"]*(len(cases)+1))
 
     def test_unknown_retains_reservation_and_never_relaunches(self):
         self.settings("unknown")

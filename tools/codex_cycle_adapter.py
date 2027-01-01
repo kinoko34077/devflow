@@ -158,9 +158,11 @@ class _StatusFailure(Enum):
 # user authentication, permission policy, security hooks or provider selection.
 # Config readback is required because an explicit override may be constrained.
 _NO_TOOL_FEATURES = (
-    "apps", "plugins", "shell_tool", "view_image", "unified_exec", "code_mode",
+    "apps", "plugins", "shell_tool", "view_image", "image_generation", "unified_exec",
+    "code_mode",
     "code_mode_only", "multi_agent", "multi_agent_v2", "sleep_tool", "memories",
     "request_permissions_tool", "skill_mcp_dependency_install", "standalone_web_search",
+    "send_message_to_user_async", "deferred_executor",
 )
 
 
