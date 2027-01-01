@@ -46,6 +46,7 @@ from tools.maintenance_supply import (  # noqa: E402
     reconcile_control_projection_body,
 )
 from tools.maintenance_github import (  # noqa: E402
+    _scalar_section,
     CANDIDATE_BEGIN,
     CANDIDATE_END,
     DEVFLOW_REPOSITORY,
@@ -330,19 +331,6 @@ def _sections(body: str) -> dict[str, str]:
         key: "\n".join(lines).strip()
         for key, lines in result.items()
     }
-
-
-def _scalar_section(sections: dict[str, str], name: str) -> str | None:
-    value = sections.get(name)
-    if value is None:
-        return None
-    lines = [line.strip() for line in value.splitlines() if line.strip()]
-    if len(lines) != 1:
-        return None
-    text = lines[0]
-    if len(text) >= 2 and text[0] == text[-1] == "`":
-        text = text[1:-1].strip()
-    return text or None
 
 
 def _candidate_snapshot_from_body(
