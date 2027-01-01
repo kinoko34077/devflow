@@ -33,7 +33,7 @@ def _gh(argv):
     return json.loads(done.stdout)
 
 
-def blockers(repository, instance, number, *, run=_gh, readers=None):
+def blockers(repository, instance, number, *, run=_gh, readers=None, expected_base=None):
     """Return (head sha, reasons). No reasons means the loop may merge it."""
     (pr, reviews, comments, verified), _, _ = review_readiness._github_review_packet_with_reader(
         repository, number, readers=readers)
@@ -65,6 +65,8 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
     # Pull files are mutable even after the review packet was read. Compare
     # immutable commits using the same three-dot semantics as a pull request.
     base = str((pr.get("base") or {}).get("sha") or "")
+    if expected_base is not None and base != expected_base:
+        return sha, reasons + ["BASE_CHANGED"]
     if not all(len(v) == 40 and all(c in "0123456789abcdef" for c in v) for v in (base, sha)):
         return sha, reasons + ["INVALID_COMPARISON"]
     comparison = run([root + "/compare/" + base + "..." + sha])
@@ -119,16 +121,35 @@ def _open_codex_threads(repository, number, run):
 
 
 def merge(repository, instance, number, *, run=_gh, readers=None):
-    sha, reasons = blockers(repository, instance, number, run=run, readers=readers)
+    path = "repos/%s/pulls/%d" % (repository, number)
+    initial = run([path])
+    base = (initial.get("base") or {}).get("sha")
+    head = (initial.get("head") or {}).get("sha")
+    if not base or not head:
+        return {"verdict": "BLOCK", "reasons": ["INVALID_COMPARISON"], "head": head}
+
+    def same_revision():
+        current = run([path])
+        return (current.get("state") == "open" and current.get("draft") is False
+                and (current.get("base") or {}).get("sha") == base
+                and (current.get("head") or {}).get("sha") == head)
+
+    sha, reasons = blockers(repository, instance, number, run=run, readers=readers, expected_base=base)
+    if sha != head:
+        reasons.append("HEAD_CHANGED")
     if reasons:
         return {"verdict": "BLOCK", "reasons": reasons, "head": sha}
     threads = _open_codex_threads(repository, number, run)
     # Judge again after listing: a push or review in between must not have its
     # findings resolved under the earlier verdict.
-    if threads and blockers(repository, instance, number, run=run, readers=readers) != (sha, []):
+    if threads and blockers(repository, instance, number, run=run, readers=readers, expected_base=base) != (sha, []):
+        return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
+    if not same_revision():
         return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
     for thread in threads:
         run(["graphql", "-f", "query=" + _RESOLVE, "-f", "id=" + thread])
+    if threads and not same_revision():
+        return {"verdict": "BLOCK", "reasons": ["CHANGED_WHILE_ADMITTING"], "head": sha}
     # A neutral message: a closing keyword must not close an Issue on merge.
     run(["repos/%s/pulls/%d/merge" % (repository, number), "-X", "PUT",
          "-f", "merge_method=squash", "-f", "sha=" + sha,
