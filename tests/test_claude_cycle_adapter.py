@@ -201,8 +201,10 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
 
     def test_continuous_cli_is_explicit(self):
         args = ["--state-dir", str(self.root), "--instance", "claude",
-                "--claude", "/bin/claude", "--cwd", str(self.root)]
-        with patch.object(adapter, "run_cycle", return_value="SUCCESS") as run, redirect_stdout(StringIO()):
+                "--claude", str(self.root / "claude"), "--cwd", str(self.root)]
+        # Binding would put the test process itself into a job on Windows.
+        with patch.object(adapter, "_bind_children", return_value=True), \
+                patch.object(adapter, "run_cycle", return_value="SUCCESS") as run, redirect_stdout(StringIO()):
             self.assertEqual(adapter.main(args + ["--continuous"]), 0)
             self.assertIsNone(run.call_args.kwargs["max_runs"])
             self.assertEqual(adapter.main(args), 0)
@@ -357,6 +359,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertEqual(self.state()["last"]["outcome"], "FAILURE")
         self.assertEqual(len(self.calls), 2)
 
+    @patch.object(adapter, "_job", object())
     def test_unproven_result_is_recorded_as_failure_by_the_next_invocation(self):
         for result in ((-9, "", ""), (0, OK[1], "Background tasks still running")):
             with self.subTest(result=result):
@@ -584,6 +587,15 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         with redirect_stderr(StringIO()):
             self.assertEqual(self.run_cycle(OK), "SUCCESS")
 
+    @unittest.skipUnless(os.name == "nt", "Job Objects are Windows only")
+    def test_windows_binding_keeps_the_adapter_exit_code(self):
+        code = ("import sys\nfrom tools import claude_cycle_adapter as a\n"
+                "assert a._bind_children()\nsys.exit(3)\n")
+        done = subprocess.run([sys.executable, "-B", "-c", code], timeout=30,
+                              cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(done.returncode, 3)
+
+    @patch.object(adapter, "_job", object())  # a bound run, which Windows may record
     def test_killed_adapter_does_not_stop_the_loop_and_other_launchers_stay_busy(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_cycle(KeyboardInterrupt())
@@ -593,6 +605,13 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                              generation=self.state()["generation"])
         self.assertEqual(self.run_cycle(), "BUSY")
         self.assertEqual(len(self.calls), 2)
+
+    @unittest.skipUnless(os.name == "nt", "the POSIX lock covers the child")
+    def test_windows_unbound_run_is_left_for_a_person(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_cycle(KeyboardInterrupt())
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
 
     def test_expired_login_records_failure_and_resumes_after_login(self):
         result = (1, json.dumps({"type": "result", "subtype": "success",
