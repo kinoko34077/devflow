@@ -27,7 +27,11 @@ class LoopMergeTests(unittest.TestCase):
                 nodes = [{"id": i, "isResolved": done, "comments": {"nodes": [
                     {"author": {"__typename": kind, "login": login}}]}}
                     for i, done, kind, login in threads]
-                return {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}}
+                # One thread per page.
+                at = next((int(a[6:]) for a in argv if a.startswith("after=")), 0)
+                page = {"nodes": nodes[at:at + 1], "pageInfo": {
+                    "hasNextPage": at + 1 < len(nodes), "endCursor": str(at + 1)}}
+                return {"data": {"repository": {"pullRequest": {"reviewThreads": page}}}}
             if argv[0].endswith("/commits/" + SHA):
                 return {"commit": {"message": "x\n\n" + SIGNED}}
             if "check-runs" in argv[0]:
@@ -70,9 +74,10 @@ class LoopMergeTests(unittest.TestCase):
     def test_only_open_reviewer_threads_are_resolved_and_only_before_a_merge(self):
         bot = "chatgpt-codex-connector"
         threads = (("a", False, "Bot", bot), ("b", True, "Bot", bot),
-                   ("c", False, "User", "someone"), ("d", False, "User", bot))
+                   ("c", False, "User", "someone"), ("d", False, "User", bot),
+                   ("e", False, "Bot", bot))
         self.run_merge(threads=threads)
-        self.assertEqual(self.resolved, ["id=a"])
+        self.assertEqual(self.resolved, ["id=a", "id=e"])
         self.run_merge(threads=threads, check="failure")
         self.assertEqual(self.resolved, [])
 

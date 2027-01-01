@@ -79,8 +79,9 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
     return sha, reasons
 
 
-_THREADS = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
-            "pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved "
+_THREADS = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){"
+            "pullRequest(number:$number){reviewThreads(first:100,after:$after){"
+            "pageInfo{hasNextPage endCursor} nodes{id isResolved "
             "comments(first:1){nodes{author{__typename login}}}}}}}}")
 _RESOLVE = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
 
@@ -92,14 +93,20 @@ def _resolve_codex_threads(repository, number, run):
     opened by anyone else stay, and GitHub then refuses the merge.
     """
     owner, name = repository.split("/", 1)
-    data = run(["graphql", "-f", "query=" + _THREADS, "-f", "owner=" + owner,
-                "-f", "name=" + name, "-F", "number=" + str(number)])
-    for thread in data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
-        first = thread["comments"]["nodes"]
-        author = (first[0]["author"] or {}) if first else {}
-        if (not thread["isResolved"] and author.get("__typename") == "Bot"
-                and author.get("login") == "chatgpt-codex-connector"):
-            run(["graphql", "-f", "query=" + _RESOLVE, "-f", "id=" + thread["id"]])
+    query = ["graphql", "-f", "query=" + _THREADS, "-f", "owner=" + owner,
+             "-f", "name=" + name, "-F", "number=" + str(number)]
+    after = []
+    while True:
+        threads = run(query + after)["data"]["repository"]["pullRequest"]["reviewThreads"]
+        for thread in threads["nodes"]:
+            first = thread["comments"]["nodes"]
+            author = (first[0]["author"] or {}) if first else {}
+            if (not thread["isResolved"] and author.get("__typename") == "Bot"
+                    and author.get("login") == "chatgpt-codex-connector"):
+                run(["graphql", "-f", "query=" + _RESOLVE, "-f", "id=" + thread["id"]])
+        if not threads["pageInfo"]["hasNextPage"]:
+            return
+        after = ["-f", "after=" + threads["pageInfo"]["endCursor"]]
 
 
 def merge(repository, instance, number, *, run=_gh, readers=None):
