@@ -133,9 +133,12 @@ def _earlier_attempt(cwd, repository, branch, sha, run):
                             + owner + ":" + branch], cwd))
     refs = json.loads(run(["gh", "api", "repos/" + repository
                            + "/git/matching-refs/heads/" + branch], cwd))
+    # The branch may be gone after a merge, but must not point anywhere else.
+    moved = any(ref["object"]["sha"] != sha for ref in refs
+                if ref["ref"] == "refs/heads/" + branch)
     if not pulls and not refs:
         return None
-    if len(pulls) == 1:
+    if len(pulls) == 1 and not moved:
         pull = pulls[0]
         if (pull["head"]["sha"] == sha and pull["base"]["ref"] == "main"
                 and (pull["head"]["repo"] or {}).get("full_name") == repository):

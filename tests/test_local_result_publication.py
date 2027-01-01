@@ -141,9 +141,12 @@ class LocalResultPublicationTests(unittest.TestCase):
         exact = {"number": 9, "base": {"ref": "main"},
                  "head": {"sha": head, "repo": {"full_name": "o/r"}}}
         other = {**exact, "head": {"sha": self.base, "repo": {"full_name": "o/r"}}}
-        ref = [{"ref": "refs/heads/claude/direct-" + head[:12]}]
+        name = "refs/heads/claude/direct-" + head[:12]
+        ref = [{"ref": name, "object": {"sha": head}}]
+        moved = [{"ref": name, "object": {"sha": self.base}}]
         for pulls, refs, expected in (([exact], ref, "PUBLISHED"), ([other], ref, "BLOCK"),
-                                      ([exact, exact], ref, "BLOCK"), ([], ref, "BLOCK")):
+                                      ([exact, exact], ref, "BLOCK"), ([], ref, "BLOCK"),
+                                      ([exact], moved, "BLOCK"), ([exact], [], "PUBLISHED")):
             with self.subTest(expected=expected, pulls=len(pulls)):
                 def run(argv, cwd):
                     # Reads only: a moved main is irrelevant once the PR exists.
