@@ -146,8 +146,22 @@ def failed_log(repository, run_id):
     return 0 if done.returncode == 0 else 2
 
 
+def remove_file(path):
+    """Remove one tracked file of the turn's checkout, never anything under .claude."""
+    # Literal pathspec and no -r: a directory or glob cannot reach other files.
+    if ".claude" in path.replace("\\", "/").casefold().split("/"):
+        print(json.dumps({"verdict": "ERROR", "reason": "PROTECTED_PATH"}))
+        return 2
+    done = subprocess.run(["git", "--literal-pathspecs", "rm", "--", path],
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    print((done.stdout + done.stderr).decode("utf-8", "replace").strip())
+    return 0 if done.returncode == 0 else 2
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[0:1] + argv[2:3] == ["--repository", "--remove"] and len(argv) == 4:
+        return remove_file(argv[3])
     if argv[0:1] + argv[2:3] == ["--repository", "--log"]:
         # Exactly four arguments, so nothing appended can name another repository.
         if len(argv) == 4 and argv[3].isascii() and argv[3].isdigit():

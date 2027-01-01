@@ -74,7 +74,7 @@ A headless turn that cannot read GitHub ends without work. The owner approved
 The owner approved GitHub reads and result writes for this direct loop on
 2027-01-01 (#541), with a signature on every write. To enable it for a job, add
 `--github-repo <owner>/<name>` to its `argv`. That turn alone gets allow rules
-for local edits, commits, `claude/` branch pushes and `gh api` on that
+for local edits, single-file removals, commits, `claude/` branch pushes and `gh api` on that
 repository's `issues`, `pulls` and `commits` paths, plus the failed CI log of that
 repository so the turn can read why CI failed (owner, 2027-01-01), and is told to end every
 write with `Signed: Claude Code headless <instance> <run_id>`. The host settings

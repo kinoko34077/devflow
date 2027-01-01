@@ -124,6 +124,8 @@ def _github_access(repository, instance, run_id, cwd=None):
     command = _merge_command(repository, instance, cwd)
     # Same guarded helper as the merge: exact arguments, so the repository cannot be replaced.
     log_command = command and command.partition(" --instance ")[0] + " --log"
+    # Raw `git rm` can reach .claude/ through a directory or glob, so it is not allowed.
+    remove_command = command and command.partition(" --instance ")[0] + " --remove"
     instruction = (
         " GitHub access for " + repository + " is allowed: call `gh api repos/" + repository
         + "/issues`, `/pulls` or `/commits` with the path first, and push only claude/ branches, written exactly as `git push -u origin claude/<name>`. Run each command on its own: chained or piped commands are refused. "
@@ -143,6 +145,8 @@ def _github_access(repository, instance, run_id, cwd=None):
         # Check-run output is empty; the failure text is only in the job log.
         + ("To see why a check failed, take the run id from its details_url and run `"
            + log_command + " <run-id>`. " if command else "") +
+        ("Remove a tracked file with `" + remove_command + " <path>`; to rename, write the new "
+           "file and remove the old one. " if command else "") +
         "Start each new change with `git fetch origin main`, then "
         "`git switch -c claude/<new-name> origin/main`. "
         # Codex reviews a new PR by itself, but not a later push.
@@ -160,9 +164,11 @@ def _github_access(repository, instance, run_id, cwd=None):
           for area in ("issues", "pulls", "commits")),
         "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git fetch *)",
         "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)",
+
         "Bash(git push -u origin claude/*)",
         # CI logs, read only (owner decision 2027-01-01).
-        *(["Bash(" + command + " *)", "Bash(" + log_command + " *)"] if command else []),
+        *(["Bash(" + command + " *)", "Bash(" + log_command + " *)",
+           "Bash(" + remove_command + " *)"] if command else []),
     ]
     denied = [
         "Edit(.claude/**)",
