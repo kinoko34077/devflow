@@ -17,7 +17,7 @@ def pr(**over):
 
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
-                  files=("tools/a.py",)):
+                  files=("docs/a.md",)):
         calls = []
 
         def run(argv):
@@ -49,7 +49,7 @@ class LoopMergeTests(unittest.TestCase):
     def test_refuses_everything_else(self):
         cases = [
             {"ready": False}, {"matched": None}, {"check": "failure"},
-            {"files": (".github/workflows/x.yml",)}, {"files": ("tools/loop_merge.py",)},
+            {"files": (".github/workflows/x.yml",)}, {"files": ("tools/a.py",)},
             {"pull": pr(draft=True)}, {"pull": pr(body="unsigned")},
         ]
         for case in cases:

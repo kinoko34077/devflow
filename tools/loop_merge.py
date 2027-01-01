@@ -19,12 +19,9 @@ from tools import review_readiness  # noqa: E402
 
 SIGNATURE = "Signed: Claude Code headless "
 REQUIRED_CHECKS = ("verify", "pr-owner-metadata")
-_ROOTS = ("tools/", "tests/", "docs/", "features/")
-# A pull request must not merge a change to the gate that admits it.
-_GATE = frozenset({
-    "tools/loop_merge.py", "tools/review_readiness.py", "tools/github_issue_trust.py",
-    "tools/github_http_boundary.py", "tools/claude_cycle_adapter.py",
-})
+# Code can carry security-sensitive changes, which need the owner's confirmation
+# (AGENTS.md). Review and checks cannot tell them apart, so code is left out.
+_ROOTS = ("tests/", "docs/", "features/")
 
 
 def _gh(argv):
@@ -64,8 +61,10 @@ def blockers(repository, number, *, run=_gh, readers=None):
             reasons.append("CHECK_NOT_PASSED:" + name)
     files = run([root + "/pulls/" + str(number) + "/files?per_page=100"])
     paths = [p for f in files for p in (f.get("filename"), f.get("previous_filename")) if p]
+    # A removed test or document weakens what later merges are judged by.
     if len(files) >= 100 or not paths or any(
-            not p.startswith(_ROOTS) or p in _GATE for p in paths):
+            not p.startswith(_ROOTS) for p in paths) or any(
+            f.get("status") == "removed" for f in files):
         reasons.append("PATHS_NEED_ANOTHER_MERGER")
     return sha, reasons
 
