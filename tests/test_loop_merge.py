@@ -18,11 +18,16 @@ def pr(**over):
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
                   files=("docs/a.md",), status="modified",
-                  mode="100644"):
+                  mode="100644", threads=()):
         calls = []
 
         def run(argv):
             calls.append(argv)
+            if argv[0] == "graphql":
+                nodes = [{"id": i, "isResolved": done, "comments": {"nodes": [
+                    {"author": {"__typename": kind, "login": login}}]}}
+                    for i, done, kind, login in threads]
+                return {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}}
             if argv[0].endswith("/commits/" + SHA):
                 return {"commit": {"message": "x\n\n" + SIGNED}}
             if "check-runs" in argv[0]:
@@ -42,6 +47,7 @@ class LoopMergeTests(unittest.TestCase):
              mock.patch.object(loop_merge.review_readiness, "evaluate", return_value=result):
             outcome = loop_merge.merge("o/r", "claude-main", 5, run=run)
         merged = [c for c in calls if c[0].endswith("/merge")]
+        self.resolved = [c[-1] for c in calls if c[0] == "graphql" and "mutation" in c[2]]
         return outcome, merged
 
     def test_merges_the_exact_head_when_review_and_checks_pass(self):
@@ -60,6 +66,15 @@ class LoopMergeTests(unittest.TestCase):
             with self.subTest(case=str(case)):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+
+    def test_only_open_reviewer_threads_are_resolved_and_only_before_a_merge(self):
+        bot = "chatgpt-codex-connector"
+        threads = (("a", False, "Bot", bot), ("b", True, "Bot", bot),
+                   ("c", False, "User", "someone"), ("d", False, "User", bot))
+        self.run_merge(threads=threads)
+        self.assertEqual(self.resolved, ["id=a"])
+        self.run_merge(threads=threads, check="failure")
+        self.assertEqual(self.resolved, [])
 
     def test_appended_arguments_are_refused(self):
         with mock.patch.object(loop_merge, "merge") as merge:
