@@ -126,7 +126,7 @@ def _inspect(cwd, base, head):
             "base": base, "head": head, "files": sorted(files)}
 
 
-def publish(cwd, head, repository, issue, run=_run):
+def publish(cwd, head, repository, issue, reviewed_head, run=_run):
     """Push the checked commit to claude/direct-<sha> and open a draft PR."""
     if not _REPOSITORY.fullmatch(repository) or issue < 1:
         raise ValueError("repository and owning issue are required")
@@ -136,14 +136,28 @@ def publish(cwd, head, repository, issue, run=_run):
     if not _SHA.fullmatch(base):
         raise RuntimeError("remote main is unreadable")
     sha = _resolve(cwd, head)
+    # The patterns are no substitute for a reader: name the commit someone
+    # other than its author has read and cleared for publication.
+    if reviewed_head != sha:
+        return {"verdict": "BLOCK", "reasons": ["NOT_REVIEWED_HEAD"], "head": sha}
     with _clean_repository(cwd) as clean:
         result = _inspect(clean, base, sha)
+        if _run(["git", "rev-list", "--count", sha + ".." + base], clean).strip() != b"0":
+            result = {**result, "verdict": "BLOCK",
+                      "reasons": sorted({*result["reasons"], "BASE_NOT_ANCESTOR"})}
         if result["verdict"] != "PASS":
             return result
         branch = "claude/direct-" + sha[:12]
         message = _git(clean, "log", "-1", "--format=%s%x00%B", sha).decode("utf-8", "replace")
         run(["git", "push", "--no-follow-tags", "https://github.com/" + repository + ".git",
              sha + ":refs/heads/" + branch], clean)
+    # After a lost response, report the PR that exists instead of creating again.
+    owner = repository.partition("/")[0]
+    existing = json.loads(run(["gh", "api", "repos/" + repository + "/pulls?state=all&head="
+                               + owner + ":" + branch], cwd))
+    if existing:
+        return {**result, "verdict": "PUBLISHED", "branch": branch,
+                "pull_request": existing[0]["number"]}
     title, _, body = message.partition("\0")
     signature = _SIGNATURE.search(body).group(0)
     pr = run(["gh", "api", "repos/" + repository + "/pulls", "-f", "title=" + title,
@@ -162,14 +176,15 @@ def main(argv=None):
     p.add_argument("--cwd", default=".")
     p.add_argument("--base", default="origin/main")
     p.add_argument("--head", default="HEAD")
+    p.add_argument("--reviewed-head", help="full SHA cleared for publication")
     p.add_argument("--repository")
     p.add_argument("--issue", type=int)
     args = p.parse_args(argv)
-    if args.command == "publish" and (args.repository is None or args.issue is None):
-        p.error("publish needs --repository and --issue")
+    if args.command == "publish" and None in (args.repository, args.issue, args.reviewed_head):
+        p.error("publish needs --repository, --issue and --reviewed-head")
     try:
         result = (check(args.cwd, args.base, args.head) if args.command == "check" else
-                  publish(args.cwd, args.head, args.repository, args.issue))
+                  publish(args.cwd, args.head, args.repository, args.issue, args.reviewed_head))
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"verdict": "ERROR", "reason": str(error)}))
         return 2

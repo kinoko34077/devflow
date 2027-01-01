@@ -101,10 +101,12 @@ class LocalResultPublicationTests(unittest.TestCase):
                                cwd=cwd, check=True)
             if argv[-1] == ".sha":
                 return self.base.encode()
+            if "state=all" in argv[-1]:
+                return b"[]"
             calls.append(argv)
             return json.dumps({"number": 7}).encode()
 
-        result = publication.publish(str(self.root), "HEAD", "o/r", 541, run=run)
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541, head, run=run)
         self.assertEqual((result["verdict"], result["pull_request"]), ("PUBLISHED", 7))
         self.assertEqual(calls[0][-2:], ["https://github.com/o/r.git",
                                          head + ":refs/heads/claude/direct-" + head[:12]])
@@ -113,6 +115,39 @@ class LocalResultPublicationTests(unittest.TestCase):
         self.assertIn("title=Fix a", calls[1])
         self.assertIn(SIGNED, calls[1][-1])
 
+    def test_unreviewed_head_and_moved_main_are_not_pushed(self):
+        self.git("checkout", "-q", "-b", "work")
+        self.commit({"tools/a.py": "x = 2\n"})
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.commit({"tools/m.py": "z = 1\n"})
+        main = self.git("rev-parse", "HEAD")
+
+        def run(argv, cwd):
+            if argv[-1] != ".sha":
+                self.fail("must not run")
+            return main.encode()
+
+        stale = publication.publish(str(self.root), head, "o/r", 541, head, run=run)
+        self.assertEqual(stale["reasons"], ["BASE_NOT_ANCESTOR"])
+        unread = publication.publish(str(self.root), head, "o/r", 541, self.base, run=run)
+        self.assertEqual(unread["reasons"], ["NOT_REVIEWED_HEAD"])
+
+    def test_existing_pull_request_is_reported_not_recreated(self):
+        self.commit({"tools/a.py": "x = 2\n"})
+        calls = []
+
+        def run(argv, cwd):
+            if argv[-1] == ".sha":
+                return self.base.encode()
+            calls.append(argv)
+            return b'[{"number": 9}]' if argv[0] == "gh" else b""
+
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541,
+                                     self.git("rev-parse", "HEAD"), run=run)
+        self.assertEqual(result["pull_request"], 9)
+        self.assertEqual([argv[0] for argv in calls], ["git", "gh"])
+
     def test_blocked_result_is_not_pushed(self):
         self.commit({"tools/a.py": TOKEN + "\n"})
         def run(argv, cwd):
@@ -120,8 +155,9 @@ class LocalResultPublicationTests(unittest.TestCase):
                 self.fail("must not run")
             return self.base.encode()
 
-        result = publication.publish(str(self.root), "HEAD", "o/r", 541, run=run)
-        self.assertEqual(result["verdict"], "BLOCK")
+        result = publication.publish(str(self.root), "HEAD", "o/r", 541,
+                                     self.git("rev-parse", "HEAD"), run=run)
+        self.assertEqual(result["reasons"], ["TOKEN"])
 
 
 if __name__ == "__main__":
