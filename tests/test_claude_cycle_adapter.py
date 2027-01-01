@@ -480,8 +480,11 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
     def test_killed_adapter_is_visible_and_other_launchers_stay_busy(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_cycle(KeyboardInterrupt())
-        self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
+        with redirect_stderr(StringIO()) as err:
+            self.assertEqual(self.run_cycle(), "UNKNOWN_RESERVED")
         active = self.state()["active"]
+        self.assertIn("unknown_run_id=%s generation=%s" % (active["run_id"], active["generation"]),
+                      err.getvalue())
         runner.cycle_command(self.root, "claude", "failure",
                              run_id=active["run_id"], generation=active["generation"])
         runner.cycle_command(self.root, "claude", "begin", run_id="claude-manual",
