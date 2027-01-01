@@ -56,8 +56,11 @@ mode after the current turn. No such launcher is installed by this procedure.
 reservation before reporting its outcome.
 
 A turn can end normally after the CLI refused some of its tool calls. The
-adapter writes `permission_denials=<count>` to stderr and, after a linear turn,
-requests a reassessment. Permissions stay as the host configured them.
+adapter writes `permission_denials=<count> tools=<names>` to stderr and, after a
+linear turn, requests a reassessment. Permissions stay as the host configured
+them. A headless turn cannot answer a permission prompt: unless the host already
+allows the reads and writes the work needs, it ends as a hold (#541
+c8278735678).
 
 The adapter requires an existing `claude.ai` subscription login. API key or
 provider overrides, in the environment or Claude settings, give `AUTH_BLOCKED`.
