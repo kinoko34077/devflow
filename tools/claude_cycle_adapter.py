@@ -134,6 +134,9 @@ def _github_access(repository, instance, run_id, cwd=None):
            "clean review and the required checks, otherwise leave it. " if command
            else "Leave merging to others. ")
         # Otherwise a fresh session redoes work that still waits for another merger.
+        # Free text on the shared parent reads as a newer owner decision to another agent's check.
+        + ("Record progress on the owning Issue or PR, never as a comment on #1416. "
+           if repository == "kinoko34077/devflow" else "")
         + "Do not redo what any open PR already covers; one that only waits for a merger "
         "needs nothing more from you, so take other work. "
         + "A PR body must contain "
