@@ -39,7 +39,7 @@ class RunnerTests(unittest.TestCase):
                     generation=observed["state"]["generation"])
                 self.assertEqual(reserved["kind"], kind)
                 instruction = reserved["instruction"]
-                for required in ("続けて", "再開", "継続", "イーロン式で", "大局判断",
+                for required in ("Every turn: read AGENTS.md first", "続けて", "再開", "継続", "イーロン式で", "大局判断",
                                  "ほんとにそれ書いてんの", "ほんとにそれ必要なの",
                                  "AGENTS.md", "Drive 03", "necessity",
                                  "independent work", "required CI/review"):
