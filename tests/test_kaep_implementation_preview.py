@@ -337,7 +337,7 @@ class ExactSourceBindingTests(unittest.TestCase):
             ([comment(11, self.original), comment(12, dict(ack, in_reply_to="msg_missing"))],
              "UNKNOWN_PARENT"),
             ([{"id": n, "body": "ordinary", "user": {"login": OWNER, "id": 79015263}}
-              for n in range(1, 502)], "ISSUE_COMMENTS_LIMIT"),
+              for n in range(1, agent_inbox.MAX_ISSUE_COMMENTS + 2)], "ISSUE_COMMENTS_LIMIT"),
         ):
             with self.subTest(code=code):
                 self.comments = comments
