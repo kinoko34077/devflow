@@ -1,3 +1,4 @@
+import base64
 import os
 from pathlib import Path
 import re
@@ -23,7 +24,7 @@ def pr(**over):
 class LoopMergeTests(unittest.TestCase):
     def run_merge(self, *, pull=None, ready=True, matched=7, check="success",
                   files=("docs/a.md",), status="modified",
-                  mode="100644", threads=(), ready_again=True, comparison_base="b" * 40, mains=("b" * 40,) * 2):
+                  mode="100644", threads=(), ready_again=True, blob="", comparison_base="b" * 40, mains=("b" * 40,) * 2):
         tips = list(mains)
         calls = []
 
@@ -47,7 +48,9 @@ class LoopMergeTests(unittest.TestCase):
                     {"id": i, "name": n, "conclusion": check, "app": {"slug": "github-actions"}}
                     for i, n in enumerate(loop_merge.REQUIRED_CHECKS)]}
             if "/git/trees/" in argv[0]:
-                return {"truncated": False, "tree": [{"path": f, "mode": mode} for f in files]}
+                return {"truncated": False, "tree": [{"path": f, "mode": mode, "sha": "d" * 40} for f in files]}
+            if "/git/blobs/" in argv[0]:
+                return {"content": base64.b64encode(blob.encode()).decode()}
             if "/compare/" in argv[0]:
                 self.assertTrue(argv[0].endswith("..." + SHA))
                 return {"base_commit": {"sha": comparison_base},
@@ -88,14 +91,23 @@ class LoopMergeTests(unittest.TestCase):
     def test_code_is_admitted_unless_it_judges_publishes_or_runs_in_ci(self):
         protected = loop_merge._protected()
         admitted = lambda name: loop_merge._admitted(name, protected)
-        for name in ("docs/a.md", "tools/chat_worker_profile.py", "tests/test_chat_worker_profile.py"):
+        for name in ("docs/a.md", "tools/chat_worker_profile.py", "tests/test_boolean_fact_parser.py"):
             self.assertTrue(admitted(name), name)
-        for name in ("tools/loop_merge.py", "tools/review_readiness.py", "tests/test_loop_merge.py",
+        for name in ("tests/test_local_autorunner_cli.py",  # named otherwise, guards a gate
+                     "tools/loop_merge.py", "tools/review_readiness.py", "tests/test_loop_merge.py",
                      "tools/pr_scope_effect.py", "tools/reference_seed_provider.py",
                      "tools/kaep_discovery_reader.py", "tools/task_checkpoint_cursor_transport.py", "tools/bootstrap_token_probe.py", "tools/json.py",
                      "tools/__init__.py", "tools/diagnostics/a.py", "tests/helpers.py",
                      ".github/workflows/a.yml", "AGENTS.md", "docs/a.py"):
             self.assertFalse(admitted(name), name)
+
+    def test_a_test_is_judged_by_what_the_head_imports(self):
+        files = ("tests/test_boolean_fact_parser.py",)
+        outcome, merged = self.run_merge(files=files, status="added", blob="import json\n")
+        self.assertEqual(outcome["verdict"], "MERGED")
+        for blob in ("from tools import local_autorunner\n", "def broken(:\n"):
+            outcome, merged = self.run_merge(files=files, status="added", blob=blob)
+            self.assertEqual((outcome["reasons"], merged), (["PATHS_NEED_ANOTHER_MERGER"], []))
 
     def test_the_comparison_follows_main_not_the_pull_requests_old_base(self):
         # pr() still reports the old base; only the ref says where main is now.

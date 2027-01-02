@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import json
 import posixpath
 import re
@@ -36,8 +37,12 @@ _SOURCE = Path(__file__).resolve().parents[1]
 
 def _imports(path):
     """Names of the tools modules one source file imports."""
+    return _imported(path.read_bytes())
+
+
+def _imported(text):
     names = set()
-    for node in ast.walk(ast.parse(path.read_bytes())):
+    for node in ast.walk(ast.parse(text)):
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
             if module == "tools" or (node.level and not module):
@@ -73,7 +78,7 @@ def _protected(source=_SOURCE):
     return seen
 
 
-def _admitted(filename, protected):
+def _admitted(filename, protected, source=_SOURCE):
     """Whether the loop may merge a change to this file without another merger."""
     if filename.startswith(_ROOTS) and filename.endswith(".md"):
         return True
@@ -83,8 +88,12 @@ def _admitted(filename, protected):
     name = found.group(1) or found.group(2)
     # A test is as sensitive as the module it is named for, which must exist or
     # arrive with it; a new module must not shadow the standard library.
-    return not (name in protected or name == "__init__" or name in sys.stdlib_module_names
-                or _SENSITIVE.search(name))
+    if (name in protected or name == "__init__" or name in sys.stdlib_module_names
+            or _SENSITIVE.search(name)):
+        return False
+    # Whatever its own name, a test that imports a protected module guards it.
+    test = source / filename
+    return not (found.group(2) and test.is_file() and _imports(test) & protected)
 
 
 def _gh(argv):
@@ -144,11 +153,25 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
     else:
         # A symlink or submodule can be named like a document.
         tree = run([root + "/git/trees/" + sha + "?recursive=1"])
-        modes = {e["path"]: e["mode"] for e in tree["tree"]}
+        entries = {e["path"]: e for e in tree["tree"]}
+        modes = {path: entry["mode"] for path, entry in entries.items()}
         if tree.get("truncated") is not False or any(
                 modes.get(f["filename"]) != "100644" for f in files):
             reasons.append("NOT_A_REGULAR_FILE")
+        # An import added by this head is not in the runner's own checkout.
+        elif any(_guards(run, root, entries[f["filename"]], protected) for f in files
+                 if f["filename"].startswith("tests/")):
+            reasons.append("PATHS_NEED_ANOTHER_MERGER")
     return sha, reasons
+
+
+def _guards(run, root, entry, protected):
+    """True when the test at this head imports a protected module, or cannot be read."""
+    try:
+        blob = run([root + "/git/blobs/" + entry["sha"]])
+        return bool(_imported(base64.b64decode(blob["content"])) & protected)
+    except (KeyError, TypeError, ValueError, SyntaxError, RuntimeError):
+        return True
 
 
 _THREADS = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){"
