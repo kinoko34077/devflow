@@ -120,6 +120,16 @@ class ReadOnlyInboxTests(unittest.TestCase):
         self.assertEqual(d["messages"][0]["github_actor_id"], 7)
         self.assertFalse(d["messages"][0]["provider_identity_verified"])
 
+    def test_malformed_actor_id_is_not_projected(self):
+        body = encode_comment(envelope())
+        for bad in ("bad", "7", True, 7.0, 0, -1, None):
+            with self.subTest(actor_id=bad):
+                row = comment(11, body)
+                row["user"]["id"] = bad
+                d = inspect_pages(pages([row]), repository=REPO, issue=503,
+                                  recipient="claude-code")
+                self.assertIsNone(d["messages"][0]["github_actor_id"])
+
     def test_missing_reply_parent_fails_closed(self):
         ack = encode_comment(envelope(kind="ACK", recipient="chatgpt",
                                      message_id="msg_ack002",
