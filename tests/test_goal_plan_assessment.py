@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from tools.goal_plan_assessment import (
     PLAN_MARKER_END,
@@ -193,24 +194,19 @@ class GoalPlanAssessmentTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-            def geturl(self):
-                return "https://api.github.com/repos/org/repo/issues/14"
-
             def read(self, _size):
                 return payload
 
-        with patch("urllib.request.urlopen", return_value=Response()) as open_url:
+        with patch("tools.goal_plan_assessment.open_no_redirect", return_value=Response()) as open_url:
             result = fetch_public_issue("org/repo", 14)
         request = open_url.call_args.args[0]
         self.assertEqual(result["issue_number"], 14)
         self.assertNotIn("Authorization", request.headers)
         self.assertEqual(request.full_url, "https://api.github.com/repos/org/repo/issues/14")
 
-        class Redirected(Response):
-            def geturl(self):
-                return "https://example.invalid/repos/org/repo/issues/14"
-
-        with patch("urllib.request.urlopen", return_value=Redirected()):
+        # The shared boundary surfaces a redirect as HTTPError without a second request.
+        redirect = HTTPError(request.full_url, 302, "Found", {}, None)
+        with patch("tools.goal_plan_assessment.open_no_redirect", side_effect=redirect):
             with self.assertRaises(PlanAssessmentError):
                 fetch_public_issue("org/repo", 14)
 
@@ -224,7 +220,7 @@ class GoalPlanAssessmentTests(unittest.TestCase):
             def read(self, _size):
                 return pull_request_payload
 
-        with patch("urllib.request.urlopen", return_value=PullRequestResponse()):
+        with patch("tools.goal_plan_assessment.open_no_redirect", return_value=PullRequestResponse()):
             with self.assertRaises(PlanAssessmentError):
                 fetch_public_issue("org/repo", 14)
 
@@ -249,7 +245,7 @@ class GoalPlanAssessmentTests(unittest.TestCase):
                     return mutated_body
 
             with self.subTest(invalid_payload=invalid_payload):
-                with patch("urllib.request.urlopen", return_value=MismatchedIdentityResponse()):
+                with patch("tools.goal_plan_assessment.open_no_redirect", return_value=MismatchedIdentityResponse()):
                     with self.assertRaises(PlanAssessmentError):
                         fetch_public_issue("org/repo", 14)
 
