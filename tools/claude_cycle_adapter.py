@@ -142,7 +142,7 @@ def _github_access(repository, instance, run_id, cwd=None):
            else "Leave merging to others. ")
         # Otherwise a fresh session redoes work that still waits for another merger.
         # Free text on the shared parent reads as a newer owner decision to another agent's check.
-        + ("Record progress on the owning Issue or PR, never as a comment on #1416. "
+        + ("Record progress on the owning Issue or PR, never as a comment on #1416. When nothing else is in hand, find one task that advances autonomous operation and progress it: the unfinished items are in #1416, #1045 and #541. "
            if repository == "kinoko34077/devflow" else "")
         + "Do not redo what any open PR already covers; one that only waits for a merger "
         "needs nothing more from you, so take other work. "
