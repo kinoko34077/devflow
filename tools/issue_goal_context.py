@@ -13,6 +13,7 @@ import math
 import re
 import urllib.parse
 from collections.abc import Callable, Mapping
+from pathlib import PurePosixPath
 from typing import Any
 
 START = "<!-- DEVFLOW_ISSUE_GOAL_CONTEXT_V1_BEGIN -->"
@@ -281,6 +282,85 @@ def upsert_goal_context(body: str, context: Mapping[str, Any]) -> str:
         _, after = rest.split(old_end, 1)
         return before + block + after
     return body.rstrip("\n") + "\n\n" + block + "\n"
+
+
+# Existing autonomy work proposal is a candidate-only projection of the
+# goal context. Its current consumer class is intentionally limited to
+# devflow #1416; no grant, Claim, execution or acceptance is inferred here.
+GOAL_WORK_ORDER_PROPOSAL_PREFIX = "GOAL_WORK_ORDER_PROPOSAL="
+_GOAL_WORK_ORDER_REF = "kinoko34077/devflow#1416"
+_GOAL_WORK_ORDER_URL = "https://github.com/kinoko34077/devflow/issues/1416"
+
+
+def _goal_work_candidate_path(value: object) -> bool:
+    if (type(value) is not str or not value
+            or any(ord(char) < 32 or char == "\\" for char in value)):
+        return False
+    candidate = PurePosixPath(value)
+    return (not candidate.is_absolute() and str(candidate) == value
+            and all(part not in (".", "..", "") for part in candidate.parts))
+
+
+def normalize_goal_work_proposal(value: object, *, allow_advisory: bool = False) -> dict[str, Any]:
+    """Normalize the existing typed candidate, without authorizing its work."""
+    if type(value) is not dict:
+        raise GoalContextError("goal work proposal must be an object")
+    proposal = _fields(value, "goal work proposal", required={
+        "goal_context", "action_identity", "oracle", "source_evidence", "work_requirements",
+    })
+    context = normalize_goal_context(proposal["goal_context"])
+    if (context.get("request_ref") != _GOAL_WORK_ORDER_URL
+            or context.get("parent_goal_ref") != _GOAL_WORK_ORDER_URL):
+        raise GoalContextError("invalid goal work proposal context reference")
+    action = proposal["action_identity"]
+    if type(action) is not dict or set(action) != {"owner_ref", "goal_ref", "action", "source_scope"}:
+        raise GoalContextError("invalid goal work proposal action identity")
+    scope = action["source_scope"]
+    if (action["owner_ref"] != _GOAL_WORK_ORDER_REF or action["goal_ref"] != _GOAL_WORK_ORDER_REF
+            or type(action["action"]) is not str
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,119}", action["action"])
+            or type(scope) is not list or not scope
+            or not all(_goal_work_candidate_path(path) for path in scope)
+            or len(set(scope)) != len(scope)):
+        raise GoalContextError("invalid goal work proposal action scope")
+    oracle = proposal["oracle"]
+    if (type(oracle) is not dict or set(oracle) != {"kind", "modules"}
+            or oracle["kind"] != "PYTHON_UNITTEST" or type(oracle["modules"]) is not list
+            or not oracle["modules"]
+            or not all(type(module) is str and re.fullmatch(
+                r"tests\.[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)?", module)
+                for module in oracle["modules"])):
+        raise GoalContextError("invalid goal work proposal oracle")
+    evidence = proposal["source_evidence"]
+    if (type(evidence) is not list or _GOAL_WORK_ORDER_URL not in evidence
+            or not all(type(url) is str and re.fullmatch(
+                r"https://github\.com/kinoko34077/devflow/issues/[1-9][0-9]*(?:#issuecomment-[1-9][0-9]*)?", url)
+                for url in evidence)):
+        raise GoalContextError("invalid goal work proposal source evidence")
+    requirements = proposal["work_requirements"]
+    if (type(requirements) is not dict or set(requirements) != {"intent", "effect", "difficulty"}
+            or requirements["difficulty"] not in ("LOW", "MEDIUM")
+            or not ((requirements["intent"] == "IMPLEMENT" and requirements["effect"] == "SOURCE_ONLY_IMPLEMENT")
+                    or (allow_advisory is True and requirements["intent"] == "ANALYZE" and requirements["effect"] == "READ_ONLY"))):
+        raise GoalContextError("invalid goal work proposal requirements")
+    return {**proposal, "goal_context": context}
+
+
+def parse_goal_work_proposal(body: str, *, allow_advisory: bool = False) -> dict[str, Any] | None:
+    """Parse one existing line marker; malformed or duplicate proposals fail closed."""
+    if type(body) is not str:
+        raise GoalContextError("goal work proposal text must be a string")
+    rows = [line[len(GOAL_WORK_ORDER_PROPOSAL_PREFIX):]
+            for line in body.splitlines() if line.startswith(GOAL_WORK_ORDER_PROPOSAL_PREFIX)]
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise GoalContextError("goal work proposal contains multiple entries")
+    try:
+        proposal = json.loads(rows[0], object_pairs_hook=_unique_json_pairs)
+    except (ValueError, TypeError) as exc:
+        raise GoalContextError("invalid goal work proposal JSON") from exc
+    return normalize_goal_work_proposal(proposal, allow_advisory=allow_advisory)
 
 
 def _parse_issue_reference(value: str) -> tuple[str, int]:
