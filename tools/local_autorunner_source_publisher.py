@@ -114,7 +114,7 @@ def runner_entrypoint(root: Path, sha: str) -> Path:
 
 
 def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, repository_id=1385584542, fixed_owner=None, ci_gate=None) -> dict:
-    """Tie one real first-parent squash to its exact formally reviewed delta."""
+    """Tie one real first-parent squash tree to its formally reviewed head."""
     require((repository, repository_id, fixed_owner) in {
         (REPO, 1385584542, None), ("kinoko34077/execution-coordinator", 1389535500, 162),
     }, "unknown formal source profile")
@@ -155,14 +155,11 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, 
     # Fetch the real, exact reviewed PR head, not a guessed branch or source file.
     git(repo, "fetch", "--no-tags", "origin", f"refs/pull/{number}/head")
     require(git(repo, "rev-parse", "FETCH_HEAD") == head, "reviewed head changed")
-    reviewed_base = release.validate_sha(git(repo, "merge-base", parent, head))
-    diff = ("diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff")
-    require(git_bytes(repo, *diff, reviewed_base, head) == git_bytes(repo, *diff, parent, sha),
-            "reviewed versus actual merged delta mismatch")
+    # Bind the actual squash tree to the reviewed head and its real parent.
     require(git(repo, "merge-tree", "--write-tree", parent, head) == tree,
             "real first-parent merge tree mismatch")
     (ci_gate or release.github_gate)(gh, sha)
-    # Review, the exact merged delta and main CI admit the source. A separate
+    # Review, the exact merge tree and main CI admit the source. A separate
     # per-PR release record is not required; release holds stop an update.
     metadata = validate_pr_owner_metadata_event(
         {"repository": {"full_name": repository, "default_branch": "main"},

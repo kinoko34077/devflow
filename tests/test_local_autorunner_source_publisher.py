@@ -145,12 +145,16 @@ class FixedPublisherTests(unittest.TestCase):
             self.assertEqual(publisher.main(self.publisher_args("status")), 3)
         self.assertEqual(stderr.getvalue(), "AutoRunner source adoption held; existing runner retained.\n")
 
-    def reviewed_fixture(self, mismatch=False):
+    def reviewed_fixture(self, mismatch=False, drift=False):
         main = self.git("branch", "--show-current")
         self.git("checkout", "-b", "reviewed")
         self.runner.write_bytes(self.runner.read_bytes() + b"\n# reviewed\n")
         head = self.commit("reviewed change")
         self.git("checkout", main)
+        parent = self.initial
+        if drift:
+            self.runner.write_bytes(b"# unrelated base change\n" + self.runner.read_bytes())
+            parent = self.commit("base drift")
         self.git("merge", "--squash", "reviewed")
         if mismatch:
             self.runner.write_bytes(self.runner.read_bytes() + b"\n# unreviewed\n")
@@ -167,7 +171,7 @@ class FixedPublisherTests(unittest.TestCase):
             if "/pulls?" in url:
                 return [pr]
             if "/git/commits/" in url:
-                return {"sha": merged, "tree": {"sha": tree}, "parents": [{"sha": self.initial}]}
+                return {"sha": merged, "tree": {"sha": tree}, "parents": [{"sha": parent}]}
             raise AssertionError("no further GitHub read is needed: " + url)
         return merged, pr, read
 
@@ -182,6 +186,21 @@ class FixedPublisherTests(unittest.TestCase):
             result = publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None))
         self.assertEqual(result, {"sha": merged, "pr": 7, "review": 4})
         ci.assert_called_once_with(Path("/gh"), merged)
+
+    def test_reviewed_merge_tree_accepts_unrelated_base_drift(self):
+        merged, pr, read = self.reviewed_fixture(drift=True)
+        parent = self.git("rev-parse", merged + "^1")
+        head = pr["head"]["sha"]
+        base = self.git("merge-base", parent, head)
+        self.assertNotEqual(publisher.git_bytes(self.repo, "diff", "--binary", "--full-index", base, head),
+                            publisher.git_bytes(self.repo, "diff", "--binary", "--full-index", parent, merged))
+        with mock.patch.object(publisher.review, "_github_review_packet_with_reader",
+                               return_value=((pr, [], [], set()), read, None)), mock.patch.object(
+            publisher.review, "evaluate", return_value=publisher.review.ReadinessResult(True, "ready", 4)
+        ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)):
+            result = publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None),
+                                              ci_gate=lambda *a: None)
+        self.assertEqual(result["pr"], 7)
 
     def test_fixed_owner_profile_still_binds_the_owning_issue(self):
         merged, pr, read = self.reviewed_fixture()
@@ -225,7 +244,7 @@ class FixedPublisherTests(unittest.TestCase):
         ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)), mock.patch.object(
             manager, "github_gate"
         ) as ci:
-            with self.assertRaises(manager.ReleaseError):
+            with self.assertRaisesRegex(manager.ReleaseError, "real first-parent merge tree mismatch"):
                 publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None))
         ci.assert_not_called()
 
