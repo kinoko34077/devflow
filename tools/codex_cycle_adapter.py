@@ -821,22 +821,68 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             runner.release(lock)
 
 
+def run_cycle(state_dir: Path, instance: str, codex: str, cwd: str, *, chain_seconds=None, launch=None):
+    """Chain known completed turns within an operator-selected time window.
+
+    A deadline prevents starting a new turn; it never interrupts one in progress.
+    The existing cycle and per-instance lock still govern every reservation.
+    """
+    if chain_seconds is not None and chain_seconds <= 0:
+        raise ValueError("invalid chain duration")
+    deadline = None if chain_seconds is None else time.monotonic() + chain_seconds
+    widened = False
+    while True:
+        status = run_cycle_once(state_dir, instance, codex, cwd, launch=launch)
+        if deadline is None or status not in ("SUCCESS", "IDLE") or time.monotonic() >= deadline:
+            return status
+        if status == "SUCCESS":
+            widened = False
+            continue
+        # An idle linear turn gets one wider reassessment. Never alter another
+        # caller's active reservation or repeatedly reassess an idle review.
+        if widened:
+            return status
+        lock = runner.acquire(state_dir / ("codex-" + instance + ".lock"))
+        if lock is None:
+            return "BUSY"
+        try:
+            observed = runner.cycle_command(state_dir, instance, "status")
+            if observed.get("status") != "OBSERVED":
+                return observed.get("status", "UNKNOWN")
+            state = observed["state"]
+            last = state.get("last") or {}
+            if (state["mode"] != "auto" or state["active"] is not None
+                    or last.get("kind") != "LINEAR" or last.get("outcome") != "IDLE"):
+                return status
+            requested = runner.cycle_command(state_dir, instance, "reassess")
+            if requested.get("status") != "REASSESS_REQUESTED":
+                return requested.get("status", "UNKNOWN")
+            widened = True
+        finally:
+            runner.release(lock)
+        if time.monotonic() >= deadline:
+            return status
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Run one shared-cycle turn through codex exec")
     p.add_argument("--state-dir", type=Path, required=True)
     p.add_argument("--instance", required=True)
     p.add_argument("--codex", required=True, help="Absolute path of the codex executable")
     p.add_argument("--cwd", type=Path, required=True, help="Checkout the turn works in")
+    p.add_argument("--chain-minutes", type=int, help="Start successive turns within this window")
     args = p.parse_args(argv)
     if (not args.state_dir.is_absolute() or not args.state_dir.is_dir()
             or any((d / ".git").exists() for d in (args.state_dir.resolve(), *args.state_dir.resolve().parents))):
         p.error("--state-dir must be an existing absolute directory outside Git worktrees")
-    if not Path(args.codex).is_absolute() or not args.cwd.is_dir():
+    if (not Path(args.codex).is_absolute() or not args.cwd.is_dir()
+            or args.chain_minutes is not None and args.chain_minutes < 1):
         p.error("invalid --codex or --cwd")
     # Before any turn starts, so that every child is born inside the job.
     if os.name == "nt" and not claude_adapter._bind_children():
         print("children_not_bound=1", file=sys.stderr)
-    status = run_cycle_once(args.state_dir.resolve(), args.instance, args.codex, str(args.cwd))
+    status = run_cycle(args.state_dir.resolve(), args.instance, args.codex, str(args.cwd),
+                       chain_seconds=args.chain_minutes * 60 if args.chain_minutes else None)
     print(json.dumps({"status": status}))
     return 0 if status in ("SUCCESS", "IDLE", "PAUSED", "BUSY") else 1
 

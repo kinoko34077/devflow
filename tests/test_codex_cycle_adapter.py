@@ -788,6 +788,49 @@ class CodexTickEntryTests(unittest.TestCase):
 
         return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".", launch=launch)
 
+    def test_chain_runs_next_turn_and_reassesses_idle_once(self):
+        import json
+        from tools import codex_cycle_adapter as adapter
+        answers = iter(("done", "CYCLE_HOLD", "CYCLE_HOLD"))
+
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": next(answers)}},
+                    {"type": "turn.completed"}]
+            return 0, "\n".join(json.dumps(row) for row in rows), ""
+
+        self.assertEqual(adapter.run_cycle(self.state, "codex-main", "/bin/codex", ".",
+                                           chain_seconds=60, launch=launch), "IDLE")
+        self.assertEqual(len(self.calls), 3)
+        state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        self.assertEqual(state["last"]["kind"], "REASSESS")
+
+    def test_chain_respects_stop_before_next_turn(self):
+        import json
+        from tools import codex_cycle_adapter as adapter
+
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            self.runner.cycle_command(self.state, "codex-main", "mode", participation="stopped")
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}},
+                    {"type": "turn.completed"}]
+            return 0, "\n".join(json.dumps(row) for row in rows), ""
+
+        self.assertEqual(adapter.run_cycle(self.state, "codex-main", "/bin/codex", ".",
+                                           chain_seconds=60, launch=launch), "PAUSED")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_chain_deadline_does_not_start_another_turn(self):
+        from unittest import mock
+        from tools import codex_cycle_adapter as adapter
+        with mock.patch.object(adapter, "run_cycle_once", return_value="SUCCESS") as once, mock.patch.object(
+                adapter.time, "monotonic", side_effect=(0, 61)):
+            self.assertEqual(adapter.run_cycle(self.state, "codex-main", "/bin/codex", ".",
+                                               chain_seconds=60), "SUCCESS")
+        once.assert_called_once()
+
     def test_a_turn_is_launched_and_recorded(self):
         self.assertEqual(self.run_once("done"), "SUCCESS")
         self.assertEqual(self.calls[0][:3], ["/bin/codex", "exec", "--json"])
