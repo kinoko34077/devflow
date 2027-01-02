@@ -70,6 +70,13 @@ class NativeCodexCycleTests(unittest.TestCase):
                 self.assertFalse(_ordinary_luna_available(observation))
                 self.assertEqual(_ordinary_luna_block_reason(observation), reason)
 
+    def test_an_advisory_hold_with_a_reason_is_not_progress(self):
+        held = "No eligible task.\nCYCLE_HOLD"
+        for mode in ("advisory_reassessment", "advisory_discovery"):
+            with self.subTest(mode=mode):
+                self.assertEqual(native_outcome(events(held), 0, result_raw=held.encode(),
+                                                **{mode: True}), "idle")
+
     def test_structured_noedit_is_not_progress(self):
         noedit = '{"summary":"no justified edit","edits":[]}'
         candidate = '{"summary":"candidate","edits":[{"path":"a.py","before_sha256":"abc","before":"a","after":"b"}]}'

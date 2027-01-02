@@ -98,7 +98,8 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
                 return None
         except UnicodeError:
             return None
-    if final == "CYCLE_HOLD":
+    # An advisory answer is text, so a reason above the marker is still a hold.
+    if final == "CYCLE_HOLD" or advisory and _held(final):
         return "idle"
     if source_replacement:
         try:
