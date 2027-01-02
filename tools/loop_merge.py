@@ -7,10 +7,8 @@ required checks pass. Everything else is refused; a merge is undone by a revert 
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import posixpath
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,66 +20,15 @@ from tools import review_readiness  # noqa: E402
 
 SIGNATURE = "Signed: Claude Code headless "
 REQUIRED_CHECKS = ("verify", "pr-owner-metadata")
-# Owner-approved 2027-01-01: documentation, and code other than what judges,
-# merges, publishes, authenticates or runs in a workflow.
+# Documentation, plus the code files named here one by one (owner-approved
+# 2027-01-01). Excluding judgment code by imports or names leaked, so nothing is
+# admitted unless listed. Add a file only when it judges, writes, publishes and
+# authenticates nothing. This gate cannot list itself into more: it is not listed.
 _ROOTS = ("docs/", "features/")
-_GATES = ("loop_merge", "claude_cycle_adapter", "codex_cycle_adapter", "local_autorunner",
-          "local_result_publication", "devflow_read_cli")  # the last: a turn may run it
-_SENSITIVE = re.compile(
-    "auth|credential|secret|token|permission|bootstrap|publi|merge|review|gate|guard|admission"
-    "|writ|send|release|launcher|dispatch|private|safety|billing|rollout"
-    "|verif|policy|scope|evidence|sync|github|http|wsl|host|connection|(^|_)(ci|gh|pr|mcp)(_|$)")
-_SOURCE = Path(__file__).resolve().parents[1]
-
-
-def _imports(path):
-    """Names of the tools modules one source file imports."""
-    names = set()
-    for node in ast.walk(ast.parse(path.read_bytes())):
-        if isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            if module == "tools" or (node.level and not module):
-                names.update(alias.name for alias in node.names)
-            elif module.startswith("tools."):
-                names.add(module.split(".")[1])
-            elif node.level:
-                names.add(module.split(".")[0])
-        elif isinstance(node, ast.Import):
-            names.update(a.name.split(".")[1] for a in node.names if a.name.startswith("tools."))
-    return names
-
-
-def _protected(source=_SOURCE):
-    """The gates, what workflows run, and everything either imports."""
-    todo = list(_GATES)
-    for workflow in (source / ".github" / "workflows").glob("*.y*ml"):
-        todo += re.findall(r"tools[./](\w+)", workflow.read_text(encoding="utf-8"))
-    # Workflows also run scripts/, which import tools of their own.
-    for script in (source / "scripts").rglob("*.py"):
-        todo += _imports(script)
-    seen = set()
-    while todo:
-        name = todo.pop()
-        path = source / "tools" / (name + ".py")
-        if name not in seen:
-            seen.add(name)
-            if path.is_file():
-                todo += _imports(path)
-    return seen
-
-
-def _admitted(filename, protected):
-    """Whether the loop may merge a change to this file without another merger."""
-    if filename.startswith(_ROOTS) and filename.endswith(".md"):
-        return True
-    found = re.fullmatch(r"tools/(\w+)\.py|tests/test_(\w+)\.py", filename)
-    if not found:
-        return False
-    name = found.group(1) or found.group(2)
-    # A test is as sensitive as the module it is named for, which must exist or
-    # arrive with it; a new module must not shadow the standard library.
-    return not (name in protected or name == "__init__" or name in sys.stdlib_module_names
-                or _SENSITIVE.search(name))
+_CODE = frozenset((
+    "tools/projection_schedule_probe.py",
+    "tests/test_projection_schedule_probe.py",
+))
 
 
 def _gh(argv):
@@ -90,6 +37,10 @@ def _gh(argv):
     if done.returncode != 0:
         raise RuntimeError("gh api failed")
     return json.loads(done.stdout)
+
+
+def _admitted(filename):
+    return filename in _CODE or filename.startswith(_ROOTS) and filename.endswith(".md")
 
 
 def blockers(repository, instance, number, *, run=_gh, readers=None):
@@ -133,10 +84,9 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
         return sha, reasons + ["INVALID_COMPARISON"]
     files = comparison["files"]
     # Removed and renamed files are refused with everything else.
-    protected = _protected()
     if not files or len(files) >= 100 or any(
             f.get("status") not in ("added", "modified")
-            or not _admitted(str(f.get("filename") or ""), protected) for f in files):
+            or not _admitted(str(f.get("filename") or "")) for f in files):
         reasons.append("PATHS_NEED_ANOTHER_MERGER")
     else:
         # A symlink or submodule can be named like a document.

@@ -85,16 +85,14 @@ class LoopMergeTests(unittest.TestCase):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
 
-    def test_code_is_admitted_unless_it_judges_publishes_or_runs_in_ci(self):
-        protected = loop_merge._protected()
-        admitted = lambda name: loop_merge._admitted(name, protected)
-        for name in ("docs/a.md", "tools/chat_worker_profile.py", "tests/test_chat_worker_profile.py"):
-            self.assertTrue(admitted(name), name)
-        for name in ("tools/loop_merge.py", "tools/review_readiness.py", "tests/test_loop_merge.py",
-                     "tools/pr_scope_effect.py", "tools/reference_seed_provider.py", "tools/bootstrap_token_probe.py", "tools/json.py",
-                     "tools/__init__.py", "tools/diagnostics/a.py", "tests/helpers.py",
+    def test_only_listed_code_is_admitted(self):
+        for name in ("docs/a.md", *loop_merge._CODE):
+            self.assertTrue(loop_merge._admitted(name), name)
+        for name in ("tools/loop_merge.py", "tools/kaep_discovery_reader.py", "tools/a.py",
                      ".github/workflows/a.yml", "AGENTS.md", "docs/a.py"):
-            self.assertFalse(admitted(name), name)
+            self.assertFalse(loop_merge._admitted(name), name)
+        root = Path(loop_merge.__file__).resolve().parents[1]
+        self.assertTrue(all((root / name).is_file() for name in loop_merge._CODE))
 
     def test_the_comparison_follows_main_not_the_pull_requests_old_base(self):
         # pr() still reports the old base; only the ref says where main is now.
