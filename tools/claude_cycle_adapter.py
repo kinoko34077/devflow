@@ -250,7 +250,7 @@ def usage_limit_reset_at(returncode, stdout, observed_at):
         result = json.loads(stdout)
         if (type(result) is not dict or result.get("type") != "result"
                 or result.get("is_error") is not True or result.get("terminal_reason") != "api_error"
-                or result.get("api_error_status") != 429 or result.get("modelUsage") != {}
+                or result.get("api_error_status") != 429 or type(result.get("modelUsage")) is not dict
                 or not isinstance(result.get("result"), str)):
             return None
         match = _USAGE_LIMIT.fullmatch(result["result"])
@@ -711,13 +711,17 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if expired:
             return "AUTH_BLOCKED"
         if quota is not None:
-            if not retained:
+            # The limit can arrive after partial model use. Keep the native usage
+            # intact and do not resume an unexpectedly attributed pinned model.
+            usage = json.loads(result[1])["modelUsage"]
+            quota_mismatch = model is not None and bool(usage) and not _used_only(result[1], model)
+            if not retained or quota_mismatch:
                 # A known limit without durable reset evidence cannot safely auto-resume.
                 # Narrow only this instance via the existing participation mode.
                 paused = _command(state_dir, instance, "mode", participation="manual")
                 if paused["status"] != "MODE_SET":
                     return "UNKNOWN"
-            return "LIMITED"
+            return "MODEL_MISMATCH" if quota_mismatch else "LIMITED"
         if denied:
             print("permission_denials=%d tools=%s" % (len(denied), ",".join(sorted(set(denied)))),
                   file=sys.stderr)

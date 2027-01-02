@@ -340,6 +340,8 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         native = {"type": "result", "subtype": "success", "is_error": True,
                   "terminal_reason": "api_error", "api_error_status": 429, "modelUsage": {},
                   "result": "You've hit your 5-hour limit · resets 2pm (Asia/Tokyo)"}
+        # The first native 429 may report partial usage of the approved model.
+        native["modelUsage"] = {"claude-sonnet-5-6": {"inputTokens": 1}}
         refused = (1, json.dumps(native, ensure_ascii=False), "")
         with patch.object(adapter.time, "time", return_value=now):
             self.assertEqual(self.run_cycle(refused, max_runs=None), "LIMITED")
@@ -352,6 +354,25 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             self.assertEqual(self.run_cycle(OK), "SUCCESS")
         self.assertEqual(len(self.calls), 2)
 
+
+
+    def test_explicit_quota_with_unapproved_partial_model_does_not_resume(self):
+        from datetime import datetime, timezone
+
+        now = datetime(2027, 1, 2, 4, 39, tzinfo=timezone.utc).timestamp()
+        native = {"type": "result", "subtype": "success", "is_error": True,
+                  "terminal_reason": "api_error", "api_error_status": 429,
+                  "modelUsage": {"claude-other": {"inputTokens": 1}},
+                  "result": "You've hit your 5-hour limit · resets 2pm (Asia/Tokyo)"}
+        def launch(argv, cwd, env):
+            self.calls.append(argv)
+            return 1, json.dumps(native, ensure_ascii=False), ""
+        with patch.object(adapter.time, "time", return_value=now), patch.object(adapter, "_pin_conflict", return_value=False):
+            self.assertEqual(adapter.run_cycle(self.root, "claude", "/bin/claude", str(self.root),
+                             launch=launch, auth_check=lambda *_: True, max_runs=None,
+                             model="claude-sonnet-5-6", effort="low"), "MODEL_MISMATCH")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.state()["mode"], "manual")
 
     def test_quota_receipt_write_failure_narrows_only_this_instance(self):
         from datetime import datetime, timezone
@@ -385,7 +406,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                   "result": "You've hit your 5-hour limit · resets 2pm (Asia/Tokyo)"}
         self.assertEqual(adapter.usage_limit_reset_at(1, json.dumps(native), now), reset)
         for changed in ({"api_error_status": 500}, {"is_error": False},
-                        {"terminal_reason": "unknown"}, {"modelUsage": {"model": {}}},
+                        {"terminal_reason": "unknown"}, {"modelUsage": []},
                         {"result": "rate limited"}, {"result": native["result"].replace("Asia/Tokyo", "Unknown/Zone")},
                         {"result": native["result"].replace("2pm", "8pm")}):
             with self.subTest(changed=changed):
