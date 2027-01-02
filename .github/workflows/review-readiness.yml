@@ -22,10 +22,13 @@ jobs:
     # Keep review evidence events and the ready_for_review evaluation.
     # Limit read-only bot reevaluation to the verified GitHub actor. A summary
     # that still says "running" has no result to evaluate; Codex edits it again.
+    # A closed PR has no merge decision left, and an issue_comment run reports on
+    # main, so evaluating one only leaves a failed check on a main commit.
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
       (github.event_name != 'issue_comment' ||
        (github.event.issue.pull_request != null &&
+        github.event.issue.state == 'open' &&
         github.event.comment.user.id == 199175422 &&
         !contains(github.event.comment.body, '"status":"running"')))
     runs-on: ubuntu-latest
