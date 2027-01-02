@@ -27,7 +27,7 @@ from typing import Callable
 from tools import local_autorunner as runner
 from tools import claude_cycle_adapter as claude_adapter
 from tools.claude_cycle_adapter import (_AFTER_FAILURE, _AFTER_HOLD, _IDLE_INSTRUCTION,
-                                       _held, _launch)
+                                       _held, _launch, _quoted_prompt_data)
 from tools.generated_artifact_packager import SOURCE_REPLACEMENT_OUTPUT_SCHEMA
 
 
@@ -768,16 +768,6 @@ def _ordinary_hold_reason(stdout: str):
         parts = [v.strip() for v in final.splitlines() if v.strip()]
         return parts[0] if len(parts) == 2 and not _held(parts[0]) else None
     return None
-
-
-def _quoted_prompt_data(value: str) -> str:
-    # The existing Windows launcher may be a .cmd. Keep dynamic data a
-    # single JSON string and never insert raw command-shell metacharacters.
-    quoted = json.dumps(value, ensure_ascii=os.name == "nt")
-    if os.name == "nt":
-        for char in "&|<>^%!":
-            quoted = quoted.replace(char, "\\u%04x" % ord(char))
-    return quoted
 
 
 def _prior_hold_reason(retained, metadata, last):
