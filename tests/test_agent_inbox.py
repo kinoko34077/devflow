@@ -2388,7 +2388,7 @@ class AgentInboxProjectionTests(unittest.TestCase):
                     agent_inbox.select_task_records(view, **options)
 
     def test_excessive_comment_history_is_unknown(self):
-        rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}} for i in range(agent_inbox.MAX_ISSUE_COMMENTS + 1)]
+        rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}} for i in range(501)]
         result = agent_inbox.build_agent_inbox(
             fake_work_view([task()]), recipient="claude-code",
             comments_by_issue={21: rows})
