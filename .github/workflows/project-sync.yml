@@ -1,8 +1,8 @@
 name: Project sync
 
 on:
-  issues:
-    types: [opened, edited, reopened, closed]
+  # No automatic Issue trigger: the Project is display-only and nothing in the
+  # autonomy cycle reads it. Sync runs only when asked (#39).
   # Owner-authored Issue command is the native transport for ChatGPT clients
   # without workflow_dispatch OAuth access; no account-wide App key.
   issue_comment:

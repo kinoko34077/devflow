@@ -411,6 +411,20 @@ def _retain(state_dir, instance, run_id, stdout):
         print("result_not_retained=%s" % run_id, file=sys.stderr)
 
 
+def _retain_status(state_dir, instance, status):
+    """Keep why the last turn ended: a scheduled job records only an exit code.
+
+    BUSY is another adapter's turn, so it does not replace the reason.
+    """
+    if status == "BUSY":
+        return
+    try:
+        runner.save(state_dir / ("claude-" + instance + ".last-status.json"),
+                    {"status": status, "at": runner.stamp(runner.now())})
+    except (OSError, ValueError):
+        print("status_not_retained=%s" % status, file=sys.stderr)
+
+
 def _launch(argv, cwd, env=None):
     done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                           env=None if env is None else {**os.environ, **env},
@@ -677,6 +691,7 @@ def main(argv=None):
                        model=args.model, effort=args.effort,
                        allow_devflow_read=args.allow_devflow_read,
                        github_repo=args.github_repo)
+    _retain_status(state_dir, args.instance, status)
     print(json.dumps({"status": status}))
     return 0 if status in ("SUCCESS", "PAUSED", "BUSY", "IDLE") else 1
 

@@ -212,6 +212,17 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             adapter.main(args + ["--continuous", "--max-runs", "2"])
 
+    def test_last_status_stays_readable_for_a_scheduled_job(self):
+        args = ["--state-dir", str(self.root), "--instance", "claude",
+                "--claude", str(self.root / "claude"), "--cwd", str(self.root)]
+        path = self.root / "claude-claude.last-status.json"
+        with patch.object(adapter, "_bind_children", return_value=True), redirect_stdout(StringIO()):
+            with patch.object(adapter, "run_cycle", return_value="AUTH_BLOCKED"):
+                self.assertEqual(adapter.main(args), 1)
+            with patch.object(adapter, "run_cycle", return_value="BUSY"):
+                self.assertEqual(adapter.main(args), 0)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "AUTH_BLOCKED")
+
     def test_continuous_runs_immediately_until_stopped(self):
         def stop():
             runner.cycle_command(self.root, "claude", "mode", participation="stopped")

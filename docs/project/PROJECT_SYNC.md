@@ -64,6 +64,11 @@ Project custom TEXT fields are **bounded display projections**, not alternative 
 
 Workflow: `.github/workflows/project-sync.yml`
 
+There is no automatic `issues` trigger (owner decision 2027-01-01, #39): the
+Project is display-only and the autonomy cycle does not read it. Sync runs by
+`workflow_dispatch` or the owner-only command below. The `issues` admission
+rules described later apply only if that trigger is restored.
+
 ### Owner-only GitHub-native command transport (accepted on main; devflow [#395](https://github.com/kinoko34077/devflow/issues/395) / [PR #405](https://github.com/kinoko34077/devflow/pull/405))
 
 On accepted default-branch code, a trusted owner-authored Issue comment may
@@ -84,7 +89,7 @@ non-PR Issue authored by GitHub user ID `79015263`, and both commenter and
 sender with the same owner ID; it rejects any other body. The comment content
 is **never used as a shell expression or executable argument**: it selects
 a fixed mode, with an empty issue_number (full scope). Existing manual
-`workflow_dispatch` and normal `issues` event behavior remain unchanged.
+`workflow_dispatch` behavior is unchanged.
 A successful run does not imply Sync Health PASS: check the actual run and
 machine Health #41 before advancing or calling reconcile → verify complete.
 
