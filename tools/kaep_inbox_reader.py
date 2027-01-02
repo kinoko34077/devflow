@@ -85,11 +85,13 @@ def parse_pages(text: str, *, repository: str, issue: int) -> list[dict[str, Any
                 # Ordinary discussion is not agent instruction and is not emitted.
                 pass
             prev = cid
+            actor_id = user.get("id")
             output.append({
                 "id": cid,
                 "body": body,
                 "actor_login": user["login"],
-                "actor_id": user.get("id"),
+                # Never project a malformed value as a numeric identity.
+                "actor_id": actor_id if type(actor_id) is int and actor_id > 0 else None,
             })
     return output
 
