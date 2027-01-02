@@ -183,6 +183,42 @@ class FixedPublisherTests(unittest.TestCase):
         self.assertEqual(result, {"sha": merged, "pr": 7, "review": 4})
         ci.assert_called_once_with(Path("/gh"), merged)
 
+    def test_reviewed_patch_replays_over_unrelated_base_drift(self):
+        main = self.git("branch", "--show-current")
+        self.git("checkout", "-b", "reviewed")
+        self.runner.write_bytes(self.runner.read_bytes() + b"\n# reviewed\n")
+        head = self.commit("reviewed change")
+        self.git("checkout", main)
+        self.runner.write_bytes(b"# unrelated base change\n" + self.runner.read_bytes())
+        parent = self.commit("base drift")
+        self.git("merge", "--squash", "reviewed")
+        merged = self.commit("formal squash")
+        tree = self.git("rev-parse", merged + "^{tree}")
+        before = self.git("write-tree")
+        self.assertTrue(publisher.reviewed_delta_matches(
+            self.repo, self.initial, head, parent, merged, tree))
+        self.assertEqual(self.git("write-tree"), before)
+        self.runner.write_bytes(self.runner.read_bytes() + b"# unreviewed\n")
+        extra = self.commit("unreviewed addition")
+        extra_tree = self.git("rev-parse", extra + "^{tree}")
+        self.assertFalse(publisher.reviewed_delta_matches(
+            self.repo, self.initial, head, parent, extra, extra_tree))
+
+    def test_conflicting_base_drift_is_rejected(self):
+        main = self.git("branch", "--show-current")
+        file = self.repo / "conflict"
+        file.write_text("original\n")
+        base = self.commit("common file")
+        self.git("checkout", "-b", "reviewed")
+        file.write_text("reviewed\n")
+        head = self.commit("reviewed change")
+        self.git("checkout", main)
+        file.write_text("different\n")
+        parent = self.commit("conflicting base")
+        tree = self.git("rev-parse", parent + "^{tree}")
+        self.assertFalse(publisher.reviewed_delta_matches(
+            self.repo, base, head, parent, parent, tree))
+
     def test_fixed_owner_profile_still_binds_the_owning_issue(self):
         merged, pr, read = self.reviewed_fixture()
         pr["base"]["repo"] = {"full_name": "kinoko34077/execution-coordinator", "id": 1389535500}
