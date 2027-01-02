@@ -147,6 +147,26 @@ class LocalResultPublicationTests(unittest.TestCase):
             validate_pr_owner_metadata_event(event, "o/r")["status"], "VALID")
         self.assertIn("title=Fix a", calls[1])
         self.assertIn(SIGNED, calls[1][-1])
+        # Another repository gets no review request.
+        self.assertEqual((len(calls), result["review_request"]), (2, "NOT_ATTEMPTED"))
+
+    def test_review_request_follows_the_accepted_route_and_never_fails_publish(self):
+        calls = []
+
+        def posted(argv, cwd):
+            calls.append(argv)
+            return json.dumps({"id": 9}).encode()
+
+        ask = lambda run: publication._request_review(
+            ".", "kinoko34077/devflow", 541, 7, "a" * 40, SIGNED, run)
+        self.assertEqual(ask(posted), 9)
+        self.assertIn("repos/kinoko34077/devflow/issues/7/comments", calls[0])
+        self.assertTrue(calls[0][-1].startswith("body=@Dot(ChatGPT)宛のレビュー依頼です。#541"))
+        self.assertIn("a" * 40, calls[0][-1])
+        for error in (RuntimeError(), OSError(), subprocess.TimeoutExpired("gh", 1)):
+            def failed(argv, cwd, error=error):
+                raise error
+            self.assertEqual(ask(failed), "UNKNOWN")
 
     def test_unreviewed_head_is_not_pushed(self):
         self.commit({"tools/a.py": "x = 2\n"})
