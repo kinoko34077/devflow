@@ -147,6 +147,26 @@ def _earlier_attempt(cwd, repository, branch, sha, run):
     return "HOLD"
 
 
+def _request_review(cwd, repository, issue, number, sha, signature, run):
+    """Ask Dot to review on the PR itself, only on its accepted #541 route.
+
+    Returns the posted comment id, "NOT_ATTEMPTED", or "UNKNOWN" (may or may
+    not have been posted; never resent). A posted id is not Dot's receipt, and
+    the patrol remains the fallback in every case.
+    """
+    if (repository, issue) != ("kinoko34077/devflow", 541):
+        return "NOT_ATTEMPTED"
+    body = ("@Dot(ChatGPT)宛のレビュー依頼です。#541 の正規依頼: この PR の head `%s` を独立レビューし、"
+            "阻害指摘の件数を含む正式な COMMENT review を投稿してください。実装は Claude Code(無人ループ)です。"
+            "\n\n%s" % (sha, signature))
+    try:
+        posted = run(["gh", "api", "repos/%s/issues/%d/comments" % (repository, number),
+                      "-f", "body=" + body], cwd)
+        return int(json.loads(posted)["id"])
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return "UNKNOWN"  # The PR exists: the publish itself stays PUBLISHED.
+
+
 def publish(cwd, head, repository, issue, reviewed_head, run=_run):
     """Push the checked commit to claude/direct-<sha> and open a PR."""
     if not _REPOSITORY.fullmatch(repository) or issue < 1:
@@ -199,15 +219,8 @@ def publish(cwd, head, repository, issue, reviewed_head, run=_run):
               "- Implementer-Model: unknown\n\nUnattended local commits %s. "
               "Tests were not run by the author; CI runs them.\n\n%s" % (issue, sha, signature)], cwd)
     number = json.loads(pr)["number"]
-    # A comment on the PR itself is what starts the other system's review.
-    try:
-        run(["gh", "api", "repos/%s/issues/%d/comments" % (repository, number), "-f",
-             "body=@Dot(ChatGPT): #%d の依頼です。head `%s` を独立レビューし、阻害指摘の件数を含む"
-             "正式な COMMENT review を投稿してください。実装は Claude Code(無人ループ)です。\n\n%s"
-             % (issue, sha, signature)], cwd)
-    except RuntimeError:
-        pass  # The PR exists; a lost request must not report a failed publish.
-    return {**result, "verdict": "PUBLISHED", "branch": branch, "pull_request": number}
+    return {**result, "verdict": "PUBLISHED", "branch": branch, "pull_request": number,
+            "review_request": _request_review(cwd, repository, issue, number, sha, signature, run)}
 
 
 def main(argv=None):
