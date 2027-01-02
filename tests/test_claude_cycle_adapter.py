@@ -443,6 +443,11 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(OK), "SUCCESS")
         self.assertEqual([adapter._AFTER_HOLD in call[2] for call in self.calls], [False, True])
 
+    def test_hold_reason_keeps_every_line_above_the_marker(self):
+        self.assertEqual(adapter._hold_reason("a\n\nb\nCYCLE_HOLD"), "a b")
+        self.assertIsNone(adapter._hold_reason("CYCLE_HOLD\nCYCLE_HOLD"))
+        self.assertIsNone(adapter._hold_reason("a\nb"))
+
     def test_turn_after_a_hold_is_given_its_one_line_reason(self):
         def held(text):
             body = json.loads(OK[1])
