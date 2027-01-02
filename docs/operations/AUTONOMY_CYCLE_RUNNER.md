@@ -67,6 +67,14 @@ a kill-on-close Job Object, so that its child processes end with it. If it could
 covers its lifetime. Do not configure `--continuous` in a timed fixed
 job.
 
+To start the next turn as soon as one ends, add `"--chain-minutes", "20"` to
+`argv`. It behaves like `--continuous`, but starts no new turn once that many
+minutes have passed. Keep it well below `timeout_minutes`: the last turn may
+still run for the remaining time, and one that outlives the timeout is killed
+and recorded as failed. The runner lock is held for the whole chain, so other
+jobs, including the source update, wait until it ends. Each turn uses the
+subscription's allowance.
+
 Every mode asks the turn to answer exactly `CYCLE_HOLD` when no eligible work
 can be selected. The adapter then records the reservation as idle and returns
 `IDLE`: it does not advance the linear count or consume a pending reassessment,
