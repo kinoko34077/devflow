@@ -23,21 +23,16 @@ from tools import review_readiness  # noqa: E402
 
 SIGNATURE = "Signed: Claude Code headless "
 REQUIRED_CHECKS = ("verify", "pr-owner-metadata")
-# Owner-approved 2027-01-01: documentation, and code other than what judges,
-# merges, publishes, authenticates or runs in a workflow.
+# Owner-approved 2027-01-02: documentation and code, including code that other
+# modules or workflows use. Left for another merger: what decides a merge, what
+# sets the turn's permissions, what scans a publication for secrets, and the CLI
+# a turn may run.
 _ROOTS = ("docs/", "features/")
-_GATES = ("loop_merge", "claude_cycle_adapter", "codex_cycle_adapter", "local_autorunner",
-          "local_result_publication", "devflow_read_cli")  # the last: a turn may run it
-_SENSITIVE = re.compile(
-    "auth|credential|secret|token|permission|bootstrap|publi|merge|review|gate|guard|admission"
-    "|writ|send|release|launcher|dispatch|private|safety|billing|rollout"
-    "|verif|policy|scope|evidence|sync|github|http|wsl|host|connection|(^|_)(ci|gh|pr|mcp)(_|$)")
+_GATES = frozenset(("loop_merge", "review_readiness", "claude_cycle_adapter",
+                    "codex_cycle_adapter", "local_autorunner",
+                    "local_result_publication", "devflow_read_cli",
+                    "pr_scope_effect", "pr_owner_metadata"))  # a merger; a required check
 _SOURCE = Path(__file__).resolve().parents[1]
-
-
-def _imports(path):
-    """Names of the tools modules one source file imports."""
-    return _imported(path.read_bytes())
 
 
 def _imported(text):
@@ -62,29 +57,7 @@ def _reached(text):
     return _imported(text) | {name.decode() for name in named}
 
 
-def _protected(source=_SOURCE):
-    """The gates, what workflows and procedures run, and everything those import."""
-    todo = list(_GATES)
-    for workflow in (source / ".github" / "workflows").glob("*.y*ml"):
-        todo += re.findall(r"tools[./](\w+)", workflow.read_text(encoding="utf-8"))
-    # Workflows also run scripts/, which import tools of their own.
-    for script in (source / "scripts").rglob("*.py"):
-        todo += _imports(script)
-    # Agents run the modules the procedure documents name, so those judge too.
-    for document in (source / "AGENTS.md", *(source / "docs" / "operations").glob("*.md")):
-        todo += re.findall(r"tools[./](\w+)", document.read_text(encoding="utf-8"))
-    seen = set()
-    while todo:
-        name = todo.pop()
-        path = source / "tools" / (name + ".py")
-        if name not in seen:
-            seen.add(name)
-            if path.is_file():
-                todo += _imports(path)
-    return seen
-
-
-def _admitted(filename, protected, source=_SOURCE):
+def _admitted(filename, source=_SOURCE):
     """Whether the loop may merge a change to this file without another merger."""
     if filename.startswith(_ROOTS) and filename.endswith(".md"):
         return True
@@ -92,14 +65,13 @@ def _admitted(filename, protected, source=_SOURCE):
     if not found:
         return False
     name = found.group(1) or found.group(2)
-    # A test is as sensitive as the module it is named for, which must exist or
-    # arrive with it; a new module must not shadow the standard library.
-    if (name in protected or name == "__init__" or name in sys.stdlib_module_names
-            or _SENSITIVE.search(name)):
+    # A test is as sensitive as the module it is named for; a new module must not
+    # shadow the standard library.
+    if name in _GATES or name == "__init__" or name in sys.stdlib_module_names:
         return False
-    # Whatever its own name, a test that reaches a protected module guards it.
+    # Whatever its own name, a test that reaches a gate guards it.
     test = source / filename
-    return not (found.group(2) and test.is_file() and _reached(test.read_bytes()) & protected)
+    return not (found.group(2) and test.is_file() and _reached(test.read_bytes()) & _GATES)
 
 
 def _gh(argv):
@@ -151,10 +123,9 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
         return sha, reasons + ["INVALID_COMPARISON"]
     files = comparison["files"]
     # Removed and renamed files are refused with everything else.
-    protected = _protected()
     if not files or len(files) >= 100 or any(
             f.get("status") not in ("added", "modified")
-            or not _admitted(str(f.get("filename") or ""), protected) for f in files):
+            or not _admitted(str(f.get("filename") or "")) for f in files):
         reasons.append("PATHS_NEED_ANOTHER_MERGER")
     else:
         # A symlink or submodule can be named like a document.
@@ -165,17 +136,17 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
                 modes.get(f["filename"]) != "100644" for f in files):
             reasons.append("NOT_A_REGULAR_FILE")
         # An import added by this head is not in the runner's own checkout.
-        elif any(_guards(run, root, entries[f["filename"]], protected) for f in files
+        elif any(_guards(run, root, entries[f["filename"]]) for f in files
                  if f["filename"].startswith("tests/")):
             reasons.append("PATHS_NEED_ANOTHER_MERGER")
     return sha, reasons
 
 
-def _guards(run, root, entry, protected):
-    """True when the test at this head reaches a protected module, or cannot be read."""
+def _guards(run, root, entry):
+    """True when the test at this head reaches a gate, or cannot be read."""
     try:
         blob = run([root + "/git/blobs/" + entry["sha"]])
-        return bool(_reached(base64.b64decode(blob["content"])) & protected)
+        return bool(_reached(base64.b64decode(blob["content"])) & _GATES)
     except (KeyError, TypeError, ValueError, SyntaxError, RuntimeError):
         return True
 

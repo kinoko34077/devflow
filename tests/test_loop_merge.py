@@ -88,18 +88,16 @@ class LoopMergeTests(unittest.TestCase):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
 
-    def test_code_is_admitted_unless_it_judges_publishes_or_runs_in_ci(self):
-        protected = loop_merge._protected()
-        admitted = lambda name: loop_merge._admitted(name, protected)
-        for name in ("docs/a.md", "tools/chat_worker_profile.py", "tests/test_boolean_fact_parser.py"):
-            self.assertTrue(admitted(name), name)
+    def test_code_is_admitted_unless_it_is_a_gate(self):
+        for name in ("docs/a.md", "tools/chat_worker_profile.py", "tests/test_boolean_fact_parser.py",
+                     "tools/goal_plan_assessment.py", "tools/kaep_inbox_reader.py",
+                     "tools/repository_bootstrap.py"):
+            self.assertTrue(loop_merge._admitted(name), name)
         for name in ("tests/test_local_autorunner_cli.py",  # named otherwise, guards a gate
-                     "tools/loop_merge.py", "tools/review_readiness.py", "tests/test_loop_merge.py",
-                     "tools/pr_scope_effect.py", "tools/reference_seed_provider.py",
-                     "tools/kaep_discovery_reader.py", "tools/task_checkpoint_cursor_transport.py", "tools/bootstrap_token_probe.py", "tools/json.py",
-                     "tools/__init__.py", "tools/diagnostics/a.py", "tests/helpers.py",
-                     ".github/workflows/a.yml", "AGENTS.md", "docs/a.py"):
-            self.assertFalse(admitted(name), name)
+                     "tests/test_loop_merge.py", "tools/json.py", "tools/__init__.py",
+                     "tools/diagnostics/a.py", "tests/helpers.py", ".github/workflows/a.yml",
+                     "AGENTS.md", "docs/a.py", *("tools/%s.py" % n for n in loop_merge._GATES)):
+            self.assertFalse(loop_merge._admitted(name), name)
 
     def test_a_test_is_judged_by_what_the_head_imports(self):
         files = ("tests/test_boolean_fact_parser.py",)
