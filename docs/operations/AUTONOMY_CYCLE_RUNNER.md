@@ -117,11 +117,14 @@ clean review by another system and passed checks. It does so only through
 `tools/loop_merge.py`: an open, ready `claude/` branch to `main`, signed by the
 loop, with a verified clean Codex review of the exact head, passed `verify` and
 `pr-owner-metadata`, and only adds or modifies Markdown under `docs/` or
-`features/`, or changes the code files that `_CODE` in that file names one by
-one (owner-approved 2027-01-01). Just before merging, the helper resolves the review threads that
+`features/`, or code the owner also admitted (2027-01-01): `tools/*.py` and
+`tests/test_*.py` that do not judge, merge, publish, authenticate or run in a
+workflow (see `_admitted` in that file). Just before merging, the helper resolves the review threads that
 Codex opened, because its clean review of the head supersedes them; other
 threads stay and block the merge. The comparison uses the current `main` ref, not the
-PR's recorded base, and the helper judges again right before it writes. Every other file, removals and renames are left for another merger. Undo a merge with a
+PR's recorded base, and the helper judges again right before it writes. Gates and what they import, modules that workflows or procedure documents run, sensitively
+named modules, workflows, removals, renames and everything else are left for
+another merger. Undo a merge with a
 revert PR. The owner decided (2027-01-01) that the admitted Markdown includes the
 procedure and policy documents: for these self-merges the clean review and
 passed checks are enough, with no separate confirmation per change. The command is offered only when the
