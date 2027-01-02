@@ -1076,7 +1076,8 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         root = message(issue=22)
         self.index_mock.return_value = demo_index((22, 31, root))
         # About 2.4 MiB as UTF-8; above the 4 MiB parser bound if \u-escaped.
-        discussion = issue_comment(32, "あ" * 800_000)
+        discussion = {"id": 32, "body": "あ" * 800_000,
+                      "user": {"id": 79015263, "login": OWNER}}
         # Unused REST metadata must not consume the bound either.
         discussion["reactions"] = {"unused": "x" * (3 * 1024 * 1024)}
         reader = fixture_reader(
