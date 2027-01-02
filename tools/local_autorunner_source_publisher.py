@@ -105,6 +105,28 @@ def git_bytes(repo: Path, *args: str) -> bytes:
                           check=True, timeout=60).stdout
 
 
+def reviewed_delta_matches(repo: Path, base: str, head: str, parent: str, merged: str, tree: str) -> bool:
+    """Accept only the exact reviewed patch replayed on the actual parent."""
+    diff = ("diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv")
+    patch = git_bytes(repo, *diff, base, head)
+    if patch == git_bytes(repo, *diff, parent, merged):
+        return True
+    # Base drift can change blob IDs and context without changing the reviewed
+    # patch. Replay it in a disposable index and require the exact merged tree.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        command = ["git", "-C", str(repo)]
+        def run(*args: str, data: bytes | None = None) -> subprocess.CompletedProcess:
+            return subprocess.run([*command, *args], input=data, capture_output=True,
+                                  env=env, timeout=60, check=False)
+        if run("read-tree", parent).returncode:
+            return False
+        if run("apply", "--cached", "--3way", "--binary", "--whitespace=nowarn", data=patch).returncode:
+            return False
+        result = run("write-tree")
+        return result.returncode == 0 and result.stdout.strip() == tree.encode("ascii")
+
+
 def runner_entrypoint(root: Path, sha: str) -> Path:
     release.validate_sha(sha)
     tree = root / "releases" / sha
@@ -156,13 +178,12 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, 
     git(repo, "fetch", "--no-tags", "origin", f"refs/pull/{number}/head")
     require(git(repo, "rev-parse", "FETCH_HEAD") == head, "reviewed head changed")
     reviewed_base = release.validate_sha(git(repo, "merge-base", parent, head))
-    diff = ("diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff")
-    require(git_bytes(repo, *diff, reviewed_base, head) == git_bytes(repo, *diff, parent, sha),
+    require(reviewed_delta_matches(repo, reviewed_base, head, parent, sha, tree),
             "reviewed versus actual merged delta mismatch")
     require(git(repo, "merge-tree", "--write-tree", parent, head) == tree,
             "real first-parent merge tree mismatch")
     (ci_gate or release.github_gate)(gh, sha)
-    # Review, the exact merged delta and main CI admit the source. A separate
+    # Review, the exact replayed tree and main CI admit the source. A separate
     # per-PR release record is not required; release holds stop an update.
     metadata = validate_pr_owner_metadata_event(
         {"repository": {"full_name": repository, "default_branch": "main"},
