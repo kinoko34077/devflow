@@ -32,9 +32,13 @@ An instance may pin one with both --model (full ID) and --effort; see
 Register the instance first (`cycle --event mode --participation auto`).
 An existing fixed AutoRunner job may invoke it; switching participation to
 manual or stopped ends the loop before the next run.
+An explicit, verified native five-hour usage limit pauses only this instance
+until the stated reset; the existing scheduled caller can re-enter after it.
 """
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
+import math
 from functools import partial
 import itertools
 import os
@@ -44,6 +48,7 @@ import subprocess
 import sys
 import time
 import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tools import local_autorunner as runner
 
@@ -224,6 +229,77 @@ def _login_expired(returncode, stdout, stderr):
             and _LOGIN_EXPIRED in (line.strip() for line in result["result"].splitlines()))
 
 
+_USAGE_LIMIT = re.compile(
+    r"You've hit your 5-hour limit · resets ([1-9]|1[0-2])(?::([0-5][0-9]))?(am|pm) "
+    r"\(([A-Za-z0-9_+/-]+)\)"
+)
+
+
+def usage_limit_reset_at(returncode, stdout, observed_at):
+    """Return an explicit native five-hour quota reset, not a generic 429 delay.
+
+    The receipt's observation time anchors the provider's stated local clock;
+    unknown formats, timezones and ambiguous/out-of-window times stay ordinary
+    failures rather than inventing a sleep or changing participation.
+    """
+    if returncode != 1 or type(observed_at) not in (int, float):
+        return None
+    try:
+        if not math.isfinite(observed_at):
+            return None
+        result = json.loads(stdout)
+        if (type(result) is not dict or result.get("type") != "result"
+                or result.get("is_error") is not True or result.get("terminal_reason") != "api_error"
+                or result.get("api_error_status") != 429 or type(result.get("modelUsage")) is not dict
+                or not isinstance(result.get("result"), str)):
+            return None
+        match = _USAGE_LIMIT.fullmatch(result["result"])
+        if match is None:
+            return None
+        hour, minute, period, name = match.groups()
+        try:
+            zone = ZoneInfo(name)
+        except ZoneInfoNotFoundError:
+            # Windows may have no IANA database. The actual provider's
+            # modern Japan Standard Time is explicitly UTC+09:00 (NICT).
+            # Do not guess offsets for any other zone or historical time.
+            if name != "Asia/Tokyo" or datetime.fromtimestamp(observed_at, timezone.utc).year < 1972:
+                return None
+            zone = timezone(timedelta(hours=9), name)
+        now = datetime.fromtimestamp(observed_at, zone)
+        local = now.replace(hour=int(hour) % 12 + (12 if period == "pm" else 0),
+                            minute=int(minute or 0), second=0, microsecond=0, fold=0)
+        if local.timestamp() <= observed_at:
+            local += timedelta(days=1)
+        # Reject ambiguous/nonexistent civil times and inconsistent 5-hour windows.
+        reset = local.timestamp()
+        if (local.replace(fold=1).utcoffset() != local.utcoffset()
+                or datetime.fromtimestamp(reset, zone).replace(tzinfo=None) != local.replace(tzinfo=None)
+                or not 0 < reset - observed_at <= 5 * 60 * 60):
+            return None
+        return reset
+    except (ValueError, TypeError, OSError, OverflowError, ZoneInfoNotFoundError):
+        return None
+
+
+def _prior_usage_reset(state_dir, instance, observed):
+    last = observed.get("last") or {}
+    if last.get("outcome") != "FAILURE":
+        return None
+    path = state_dir / ("claude-" + instance + ".last-result.json")
+    try:
+        retained = json.loads(path.read_text(encoding="utf-8"))
+        if retained.get("run_id") != last.get("run_id"):
+            return None
+        quota = retained.get("usage_limit")
+        if type(quota) is not dict or set(quota) != {"observed_at", "reset_at"}:
+            return None
+        reset = usage_limit_reset_at(1, retained.get("stdout"), quota["observed_at"])
+        return reset if reset is not None and reset == quota["reset_at"] else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def _bind_children():
     """Make the adapter's descendants end when it ends (Windows); True when bound.
 
@@ -398,18 +474,22 @@ def _used_only(stdout, model):
     return type(usage) is dict and list(usage) == [model]
 
 
-def _retain(state_dir, instance, run_id, stdout):
+def _retain(state_dir, instance, run_id, stdout, usage_limit=None):
     """Keep the latest CLI output so an answer or unknown outcome can be read.
 
     Best effort: a failed write never changes how the run is recorded.
     """
     if not stdout:
-        return
+        return False
     try:
-        runner.save(state_dir / ("claude-" + instance + ".last-result.json"),
-                    {"run_id": run_id, "stdout": stdout})
+        retained = {"run_id": run_id, "stdout": stdout}
+        if usage_limit is not None:
+            retained["usage_limit"] = usage_limit
+        runner.save(state_dir / ("claude-" + instance + ".last-result.json"), retained)
+        return True
     except OSError:
         print("result_not_retained=%s" % run_id, file=sys.stderr)
+        return False
 
 
 def _retain_status(state_dir, instance, status):
@@ -571,6 +651,9 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             observed = recorded
         if observed["state"]["mode"] != "auto":
             return "PAUSED"
+        reset = _prior_usage_reset(state_dir, instance, observed["state"])
+        if reset is not None and time.time() < reset:
+            return "LIMITED"
         if not auth_check(claude, cwd):
             return "AUTH_BLOCKED"
         if model is not None and _pin_conflict(cwd, model, effort):
@@ -604,11 +687,16 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             argv += ["--model", model, "--effort", effort]
             extra = (_pin_environment(model, effort),)
         idle = mismatch = expired = False
+        quota = None
+        retained = False
         denied = []
         try:
             result = launch(argv, cwd, *extra)
             # Before classifying: an unknown outcome needs the output most.
-            _retain(state_dir, instance, run_id, result[1])
+            observed_at = time.time()
+            reset = usage_limit_reset_at(result[0], result[1], observed_at)
+            quota = {"observed_at": observed_at, "reset_at": reset} if reset is not None else None
+            retained = _retain(state_dir, instance, run_id, result[1], quota)
             outcome = classify(*result)
             expired = outcome == "failure" and _login_expired(*result)
             if outcome == "success":
@@ -630,6 +718,18 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             return "UNKNOWN"
         if expired:
             return "AUTH_BLOCKED"
+        if quota is not None:
+            # The limit can arrive after partial model use. Keep the native usage
+            # intact and do not resume an unexpectedly attributed pinned model.
+            usage = json.loads(result[1])["modelUsage"]
+            quota_mismatch = model is not None and bool(usage) and not _used_only(result[1], model)
+            if not retained or quota_mismatch:
+                # A known limit without durable reset evidence cannot safely auto-resume.
+                # Narrow only this instance via the existing participation mode.
+                paused = _command(state_dir, instance, "mode", participation="manual")
+                if paused["status"] != "MODE_SET":
+                    return "UNKNOWN"
+            return "MODEL_MISMATCH" if quota_mismatch else "LIMITED"
         if denied:
             print("permission_denials=%d tools=%s" % (len(denied), ",".join(sorted(set(denied)))),
                   file=sys.stderr)
@@ -704,7 +804,7 @@ def main(argv=None):
                        github_repo=args.github_repo)
     _retain_status(state_dir, args.instance, status)
     print(json.dumps({"status": status}))
-    return 0 if status in ("SUCCESS", "PAUSED", "BUSY", "IDLE") else 1
+    return 0 if status in ("SUCCESS", "PAUSED", "BUSY", "IDLE", "LIMITED") else 1
 
 
 if __name__ == "__main__":
