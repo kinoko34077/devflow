@@ -100,7 +100,7 @@ Python 3.11+。依存を入れた環境で実行する(worktree外のvenvを推�
 ```sh
 python -m venv ../devflow-venv
 ../devflow-venv/bin/pip install -r requirements-mcp.txt   # Windows: ..\devflow-venv\Scripts\pip
-../devflow-venv/bin/python -B -m unittest discover -s tests
+../devflow-venv/bin/python -B -m unittest discover -s tests -b
 ```
 
 ## Templates

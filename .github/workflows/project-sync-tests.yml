@@ -94,7 +94,7 @@ jobs:
             python -W error -m unittest discover -v
           else
             # Keep stdout and skip/failure details; omit only routine success lines.
-            { python -W error -m unittest discover -v 2>&1 1>&3 |
+            { python -W error -m unittest discover -v -b 2>&1 1>&3 |
               sed -u -E '/^={70}$/,$b; /^test_[[:alnum:]_]+ \([[:alnum:]_.]+\) \.\.\. ok$/d' >&2; } 3>&1
           fi
       - name: Checkout exact public EC initial-publication consumer
