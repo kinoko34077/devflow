@@ -591,7 +591,7 @@ class GoalWorkProposalTests(unittest.TestCase):
             invalid = copy.deepcopy(self.proposal); invalid[field] = value
             with self.subTest(field=field), self.assertRaises(GoalContextError):
                 issue_goal_context.normalize_goal_work_proposal(invalid)
-        for path in ("/abs.py", "../escape.py", "a//b.py", "./x.py", "a\\b.py", "a\x00b.py"):
+        for path in (".", "/abs.py", "../escape.py", "a//b.py", "./x.py", "a\\b.py", "a\x00b.py"):
             invalid = copy.deepcopy(self.proposal);invalid["action_identity"]["source_scope"] = [path]
             with self.subTest(path=path), self.assertRaises(GoalContextError):
                 issue_goal_context.normalize_goal_work_proposal(invalid)
@@ -601,6 +601,26 @@ class GoalWorkProposalTests(unittest.TestCase):
         invalid = copy.deepcopy(self.proposal);invalid["goal_context"]["request_ref"] = "https://github.com/kinoko34077/devflow/issues/541"
         with self.assertRaises(GoalContextError):
             issue_goal_context.normalize_goal_work_proposal(invalid)
+
+
+    def test_json_line_separators_and_deep_malformed_input(self):
+        self.proposal["goal_context"]["request"] = "First\u2028second"
+        body = issue_goal_context.GOAL_WORK_ORDER_PROPOSAL_PREFIX + json.dumps(self.proposal, ensure_ascii=False)
+        self.assertEqual(issue_goal_context.parse_goal_work_proposal("summary\r\n" + body),
+                         issue_goal_context.normalize_goal_work_proposal(self.proposal))
+        with self.assertRaises(GoalContextError):
+            issue_goal_context.parse_goal_work_proposal(issue_goal_context.GOAL_WORK_ORDER_PROPOSAL_PREFIX + "[" * 1500 + "]" * 1500)
+
+    def test_evidence_owner_and_difficulty_validation(self):
+        import copy
+        for evidence in ([self.url + "#issuecomment-123"], [self.url, "https://github.com/other/repo/issues/1"]):
+            invalid = copy.deepcopy(self.proposal)
+            invalid["source_evidence"] = evidence
+            with self.subTest(evidence=evidence), self.assertRaises(GoalContextError):
+                issue_goal_context.normalize_goal_work_proposal(invalid)
+        self.proposal["work_requirements"]["difficulty"] = "HIGH"
+        with self.assertRaises(GoalContextError):
+            issue_goal_context.normalize_goal_work_proposal(self.proposal)
 
 
 if __name__ == "__main__":
