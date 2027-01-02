@@ -792,6 +792,7 @@ class CodexTickEntryTests(unittest.TestCase):
         self.assertEqual(self.run_once("done"), "SUCCESS")
         self.assertEqual(self.calls[0][:3], ["/bin/codex", "exec", "--json"])
         self.assertEqual(self.run_once("CYCLE_HOLD"), "IDLE")
+        self.assertEqual(self.run_once("No eligible task.\nCYCLE_HOLD"), "IDLE")
         retained = (self.state / "codex-codex-main.last-result.jsonl").read_text(encoding="utf-8")
         self.assertIn("CYCLE_HOLD", retained)  # the latest turn, not the first
 

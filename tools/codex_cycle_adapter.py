@@ -26,7 +26,7 @@ from typing import Callable
 
 from tools import local_autorunner as runner
 from tools import claude_cycle_adapter as claude_adapter
-from tools.claude_cycle_adapter import _IDLE_INSTRUCTION, _launch
+from tools.claude_cycle_adapter import _IDLE_INSTRUCTION, _held, _launch
 from tools.generated_artifact_packager import SOURCE_REPLACEMENT_OUTPUT_SCHEMA
 
 
@@ -732,6 +732,13 @@ _CYCLE_BOUND = "job-"
 _CYCLE_HELD = "held-"
 
 
+def _final_message(raw):
+    """The last agent message of a transcript `native_outcome` has accepted."""
+    rows = (json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip())
+    return [row["item"]["text"] for row in rows if row.get("type") == "item.completed"
+            and row["item"].get("type") == "agent_message"][-1]
+
+
 def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, launch=None):
     """Run one turn of the shared cycle through `codex exec` and return its status.
 
@@ -793,6 +800,10 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             except OSError:
                 pass
             event = native_outcome(raw, returncode, stderr=stderr.encode("utf-8"))
+            # This entry asks for CYCLE_HOLD and may get a reason above it,
+            # which is no more progress than the marker alone.
+            if event == "success" and _held(_final_message(raw)):
+                event = "idle"
         except OSError:
             event = "failure"  # the process never started, so the failure is known
         if event is None:
