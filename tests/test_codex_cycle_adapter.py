@@ -801,6 +801,23 @@ class CodexTickEntryTests(unittest.TestCase):
         self.assertEqual(self.run_once("done"), "SUCCESS")
         self.assertEqual(len(self.calls), 2)
 
+    @unittest.skipIf(os.name == "nt", "the lock is not inherited on Windows")
+    def test_an_interrupted_turn_does_not_unlock_a_surviving_child(self):
+        import subprocess, sys
+        from tools import codex_cycle_adapter as adapter
+        children = []
+
+        def interrupted(argv, cwd):
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"], close_fds=False))
+            raise KeyboardInterrupt
+
+        self.addCleanup(lambda: [child.kill() or child.wait() for child in children])
+        with self.assertRaises(KeyboardInterrupt):
+            adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".", launch=interrupted)
+        self.assertEqual(self.run_once(), "BUSY")
+        self.assertEqual(self.calls, [])
+
     def test_a_reservation_made_by_someone_else_is_left_alone(self):
         generation = self.runner.cycle_command(self.state, "codex-main", "status")["state"]["generation"]
         self.runner.cycle_command(self.state, "codex-main", "begin", run_id="manual-1",
