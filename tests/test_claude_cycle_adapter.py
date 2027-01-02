@@ -221,7 +221,10 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertEqual(adapter.main(args), 1)
             with patch.object(adapter, "run_cycle", return_value="BUSY"):
                 self.assertEqual(adapter.main(args), 0)
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "AUTH_BLOCKED")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "AUTH_BLOCKED")
+            with patch.object(adapter, "run_cycle", return_value="LIMITED"):
+                self.assertEqual(adapter.main(args), 0)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "LIMITED")
 
     def test_chain_starts_no_turn_after_its_time(self):
         clock = [0.0]
@@ -327,6 +330,44 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                     runner.cycle_command(self.root, "claude", "failure",
                                          run_id=active["run_id"], generation=active["generation"])
         self.assertEqual(len(self.calls), 5)
+
+
+    def test_explicit_usage_limit_no_chain_or_retry_before_reset(self):
+        from datetime import datetime, timezone
+
+        now = datetime(2027, 1, 2, 4, 39, tzinfo=timezone.utc).timestamp()
+        reset = datetime(2027, 1, 2, 5, 0, tzinfo=timezone.utc).timestamp()
+        native = {"type": "result", "subtype": "success", "is_error": True,
+                  "terminal_reason": "api_error", "api_error_status": 429, "modelUsage": {},
+                  "result": "You've hit your 5-hour limit · resets 2pm (Asia/Tokyo)"}
+        refused = (1, json.dumps(native, ensure_ascii=False), "")
+        with patch.object(adapter.time, "time", return_value=now):
+            self.assertEqual(self.run_cycle(refused, max_runs=None), "LIMITED")
+            self.assertEqual(self.run_cycle(max_runs=1), "LIMITED")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.state()["last"]["outcome"], "FAILURE")
+        self.assertIsNone(self.state()["active"])
+        self.assertEqual(self.state()["mode"], "auto")
+        with patch.object(adapter.time, "time", return_value=reset):
+            self.assertEqual(self.run_cycle(OK), "SUCCESS")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_usage_limit_recognizer_requires_native_evidence_and_explicit_reset(self):
+        from datetime import datetime, timezone
+
+        now = datetime(2027, 1, 2, 4, 39, tzinfo=timezone.utc).timestamp()
+        reset = datetime(2027, 1, 2, 5, 0, tzinfo=timezone.utc).timestamp()
+        native = {"type": "result", "subtype": "success", "is_error": True,
+                  "terminal_reason": "api_error", "api_error_status": 429, "modelUsage": {},
+                  "result": "You've hit your 5-hour limit · resets 2pm (Asia/Tokyo)"}
+        self.assertEqual(adapter.usage_limit_reset_at(1, json.dumps(native), now), reset)
+        for changed in ({"api_error_status": 500}, {"is_error": False},
+                        {"terminal_reason": "unknown"}, {"modelUsage": {"model": {}}},
+                        {"result": "rate limited"}, {"result": native["result"].replace("Asia/Tokyo", "Unknown/Zone")},
+                        {"result": native["result"].replace("2pm", "8pm")}):
+            with self.subTest(changed=changed):
+                self.assertIsNone(adapter.usage_limit_reset_at(1, json.dumps(native | changed), now))
+        self.assertIsNone(adapter.usage_limit_reset_at(0, json.dumps(native), now))
 
     def test_one_failure_is_followed_by_a_reassessment_and_work_resumes(self):
         # ERROR, reassess, linear, ERROR, reassess fails: no unbounded alternation.
