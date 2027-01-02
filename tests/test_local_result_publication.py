@@ -168,6 +168,33 @@ class LocalResultPublicationTests(unittest.TestCase):
                 raise error
             self.assertEqual(ask(failed), "UNKNOWN")
 
+    def test_review_request_names_other_open_loop_prs_on_the_same_files(self):
+        pulls = [{"number": n, "head": {"ref": ref}} for n, ref in (
+            (7, "claude/direct-new"), (5, "claude/direct-old"),
+            (6, "claude/direct-other"), (4, "dot/manual"))]
+        posted = []
+
+        def run(argv, cwd, broken=False):
+            if "state=open" in argv[2]:
+                if broken:
+                    raise RuntimeError()
+                return json.dumps(pulls).encode()
+            if "/files?" in argv[2]:
+                self.assertNotIn("/pulls/4/", argv[2])
+                name = "tools/a.py" if "/pulls/5/" in argv[2] else "tools/z.py"
+                return json.dumps([{"filename": name}]).encode()
+            posted.append(argv[-1])
+            return json.dumps({"id": 9}).encode()
+
+        ask = lambda run: publication._request_review(
+            ".", "kinoko34077/devflow", 541, 7, "a" * 40, SIGNED, run, ["tools/a.py"])
+        self.assertEqual(ask(run), 9)
+        self.assertIn("PR: #5。", posted[-1])
+        self.assertTrue(posted[-1].endswith(SIGNED))
+        # An unreadable list never holds back the request.
+        self.assertEqual(ask(lambda argv, cwd: run(argv, cwd, broken=True)), 9)
+        self.assertNotIn("未統合", posted[-1])
+
     def test_unreviewed_head_is_not_pushed(self):
         self.commit({"tools/a.py": "x = 2\n"})
 

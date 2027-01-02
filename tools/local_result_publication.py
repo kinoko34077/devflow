@@ -147,7 +147,28 @@ def _earlier_attempt(cwd, repository, branch, sha, run):
     return "HOLD"
 
 
-def _request_review(cwd, repository, issue, number, sha, signature, run):
+def _overlapping_pulls(cwd, repository, number, files, run):
+    """Other open claude/direct- PRs that change any of these files, or "UNKNOWN".
+
+    Advisory only: a shared file does not prove that one PR replaces another.
+    One page of 100 is read for each list.
+    """
+    try:
+        found = []
+        for pull in json.loads(run(["gh", "api", "repos/%s/pulls?state=open&per_page=100"
+                                    % repository], cwd)):
+            if pull["number"] == number or not pull["head"]["ref"].startswith("claude/direct-"):
+                continue
+            changed = json.loads(run(["gh", "api", "repos/%s/pulls/%d/files?per_page=100"
+                                      % (repository, pull["number"])], cwd))
+            if any(item["filename"] in files for item in changed):
+                found.append(pull["number"])
+        return sorted(found)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return "UNKNOWN"  # The PR exists: the publish itself stays PUBLISHED.
+
+
+def _request_review(cwd, repository, issue, number, sha, signature, run, files=()):
     """Ask Dot to review on the PR itself, only on its accepted #541 route.
 
     Returns the posted comment id, "NOT_ATTEMPTED", or "UNKNOWN" (may or may
@@ -158,7 +179,12 @@ def _request_review(cwd, repository, issue, number, sha, signature, run):
         return "NOT_ATTEMPTED"
     body = ("@Dot(ChatGPT)宛のレビュー依頼です。#541 の正規依頼: この PR の head `%s` を独立レビューし、"
             "阻害指摘の件数を含む正式な COMMENT review を投稿してください。実装は Claude Code(無人ループ)です。"
-            "\n\n%s" % (sha, signature))
+            % sha)
+    overlaps = _overlapping_pulls(cwd, repository, number, files, run) if files else []
+    if overlaps and overlaps != "UNKNOWN":
+        body += ("\n\n同じファイルを変える未統合の無人ループPR: %s。重複レビューを避けるため、"
+                 "後継関係を先に確認してください。" % ", ".join("#%d" % n for n in overlaps))
+    body += "\n\n" + signature
     try:
         posted = run(["gh", "api", "repos/%s/issues/%d/comments" % (repository, number),
                       "-f", "body=" + body], cwd)
@@ -220,7 +246,8 @@ def publish(cwd, head, repository, issue, reviewed_head, run=_run):
               "Tests were not run by the author; CI runs them.\n\n%s" % (issue, sha, signature)], cwd)
     number = json.loads(pr)["number"]
     return {**result, "verdict": "PUBLISHED", "branch": branch, "pull_request": number,
-            "review_request": _request_review(cwd, repository, issue, number, sha, signature, run)}
+            "review_request": _request_review(cwd, repository, issue, number, sha, signature,
+                                              run, result["files"])}
 
 
 def main(argv=None):
