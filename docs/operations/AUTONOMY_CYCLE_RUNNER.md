@@ -307,6 +307,37 @@ reservation left by an earlier version of the entry stays `BUSY`. On
 Windows that happens only for a run bound to the adapter's job; any other stays
 `BUSY` until it is reconciled. A job added to the file is not evidence that it ran.
 
+### Material scope and reading a result
+
+`--material-scope` is an opt-in for one known public devflow goal, given as JSON:
+`{"goal_issue": 1416, "sections": [["<H2>", "<H3>"]], "source_paths": ["tools/<file>.py"]}`.
+`sections` names the goal text when the Issue has no typed goal block. A turn
+runs only when that text, those files, the scope or the supplied
+`--owner-context` changed, or after a usage limit has cleared, and it runs with
+`--sandbox read-only`. Without a model call, a tick returns:
+
+- `MATERIAL_BASELINE`: the current material was only recorded.
+- `NO_CHANGED_INPUT`: nothing relevant changed.
+- `MATERIAL_UNKNOWN` (exit 1): the material could not be observed, or the last
+  record in `codex-<instance>.last-result.json` cannot be matched to the last turn.
+
+A read failure can clear on a later tick. If `MATERIAL_UNKNOWN` stays although
+GitHub reads work and no turn is active, move that `.json` file aside. The next
+tick records a new baseline, and that run can no longer be read with
+`read-result`. With a material scope, an unfinished reservation is not recorded
+as failed by the next tick: the tick returns `UNKNOWN` until it is reconciled as
+under Manual lifecycle.
+
+The last successful ordinary turn's final message can be read without a launch:
+
+```sh
+python -B -m tools.codex_cycle_adapter read-result --state-dir <state> --instance codex-main --run-id <run ID> --generation <generation>
+```
+
+It returns a body only for the current `SUCCESS` whose retained output still
+matches its record, and exits 1 when it cannot tell. The text is a result to
+read, not an approval.
+
 ### Manual lifecycle
 
 An already authorized Codex caller can use the same cycle instance lifecycle.
