@@ -145,7 +145,7 @@ class FixedPublisherTests(unittest.TestCase):
             self.assertEqual(publisher.main(self.publisher_args("status")), 3)
         self.assertEqual(stderr.getvalue(), "AutoRunner source adoption held; existing runner retained.\n")
 
-    def reviewed_fixture(self, mismatch=False, drift=False):
+    def reviewed_fixture(self, mismatch=False, drift=False, subject="formal squash"):
         main = self.git("branch", "--show-current")
         self.git("checkout", "-b", "reviewed")
         self.runner.write_bytes(self.runner.read_bytes() + b"\n# reviewed\n")
@@ -158,7 +158,7 @@ class FixedPublisherTests(unittest.TestCase):
         self.git("merge", "--squash", "reviewed")
         if mismatch:
             self.runner.write_bytes(self.runner.read_bytes() + b"\n# unreviewed\n")
-        merged = self.commit("formal squash")
+        merged = self.commit(subject)
         self.git("update-ref", "refs/pull/7/head", head)
         self.git("remote", "add", "origin", str(self.repo))
         tree = self.git("rev-parse", merged + "^{tree}")
@@ -186,6 +186,95 @@ class FixedPublisherTests(unittest.TestCase):
             result = publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None))
         self.assertEqual(result, {"sha": merged, "pr": 7, "review": 4})
         ci.assert_called_once_with(Path("/gh"), merged)
+
+    def test_missing_or_irrelevant_index_uses_only_one_exact_pr_hint(self):
+        merged, pr, original = self.reviewed_fixture(subject="formal squash (#7)")
+        unrelated = {**pr, "number": 8, "merge_commit_sha": "b" * 40}
+        foreign = {**pr, "number": 9, "base": {"ref": "main", "repo": {
+            "full_name": "other/repo", "id": 10}}}
+        for rows in ([], [unrelated], [unrelated, foreign], [unrelated, pr]):
+            with self.subTest(rows=rows):
+                read = mock.Mock(side_effect=lambda url: rows if "/pulls?" in url else original(url))
+                with mock.patch.object(publisher.review, "_github_review_packet_with_reader",
+                        return_value=((pr, [], [], set()), read, None)) as packet, mock.patch.object(
+                    publisher.review, "evaluate", return_value=publisher.review.ReadinessResult(True, "ready", 4)
+                ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)):
+                    result = publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None),
+                                                      ci_gate=lambda *a: None)
+                self.assertEqual(result["pr"], 7)
+                packet.assert_called_once_with(publisher.REPO, 7, readers=(read, None))
+                self.assertEqual(sum("/pulls?" in call.args[0] for call in read.call_args_list), 1)
+
+    def test_a_squash_hint_does_not_authorize_a_wrong_native_pr(self):
+        merged, pr, original = self.reviewed_fixture(subject="formal squash (#7)")
+        for invalid in ({**pr, "merge_commit_sha": "b" * 40},
+                        {**pr, "number": 8},
+                        {**pr, "merged": False},
+                        {**pr, "base": {"ref": "main", "repo": {"full_name": publisher.REPO, "id": 10}}}):
+            with self.subTest(invalid=invalid):
+                def read(url):
+                    return [] if "/pulls?" in url else original(url)
+                with mock.patch.object(publisher.review, "_github_review_packet_with_reader",
+                                       return_value=((invalid, [], [], set()), read, None)), mock.patch.object(
+                    publisher.review, "evaluate"
+                ) as evaluate, mock.patch.object(manager, "github_gate") as ci:
+                    with self.assertRaisesRegex(manager.ReleaseError, "native merged PR mismatch"):
+                        publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None))
+                evaluate.assert_not_called()
+                ci.assert_not_called()
+
+    def test_ambiguous_index_or_absent_hint_is_not_authority(self):
+        merged, pr, _ = self.reviewed_fixture()
+        for rows, error in (([], "source PR identity unavailable"),
+                            ([pr, {**pr, "number": 8}], "ambiguous source PR discovery")):
+            with self.subTest(rows=rows), mock.patch.object(
+                publisher.review, "_github_review_packet_with_reader"
+            ) as packet:
+                with self.assertRaisesRegex(manager.ReleaseError, error):
+                    publisher.reviewed_merge(self.repo, merged, Path("/gh"), (lambda _: rows, None))
+                packet.assert_not_called()
+
+    def test_exact_reviewed_object_ignores_stale_fetch_head(self):
+        merged, pr, read = self.reviewed_fixture()
+        self.git("fetch", "--no-tags", "origin", self.initial)
+        self.assertEqual(self.git("rev-parse", "FETCH_HEAD"), self.initial)
+        with mock.patch.object(publisher.review, "_github_review_packet_with_reader",
+                               return_value=((pr, [], [], set()), read, None)), mock.patch.object(
+            publisher.review, "evaluate", return_value=publisher.review.ReadinessResult(True, "ready", 4)
+        ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)), mock.patch.object(
+            publisher, "git", wraps=publisher.git
+        ) as git:
+            result = publisher.reviewed_merge(self.repo, merged, Path("/gh"), (read, None), ci_gate=lambda *a: None)
+        self.assertEqual(result["pr"], 7)
+        self.assertFalse(any(call.args[1] == "fetch" for call in git.call_args_list))
+        self.assertEqual(self.git("rev-parse", "FETCH_HEAD"), self.initial)
+
+    def test_missing_reviewed_object_fetches_exact_sha_once(self):
+        merged, pr, read = self.reviewed_fixture()
+        consumer = self.repo.parent / "consumer"
+        subprocess.run(["git", "clone", "--quiet", "--no-local", "--single-branch", "--no-tags",
+                        str(self.repo), str(consumer)], check=True, capture_output=True)
+        head = pr["head"]["sha"]
+        with self.assertRaises(manager.ReleaseError):
+            publisher.git(consumer, "cat-file", "-t", head)
+        with mock.patch.object(publisher.review, "_github_review_packet_with_reader",
+                               return_value=((pr, [], [], set()), read, None)), mock.patch.object(
+            publisher.review, "evaluate", return_value=publisher.review.ReadinessResult(True, "ready", 4)
+        ), mock.patch.object(publisher.scope, "_native_review_blockers", return_value=(False, False)), mock.patch.object(
+            publisher, "git", wraps=publisher.git
+        ) as git:
+            result = publisher.reviewed_merge(consumer, merged, Path("/gh"), (read, None), ci_gate=lambda *a: None)
+        self.assertEqual(result["pr"], 7)
+        fetch = [call.args[1:] for call in git.call_args_list if call.args[1] == "fetch"]
+        self.assertEqual(fetch, [("fetch", "--no-tags", "origin", head)])
+        self.assertEqual(publisher.git(consumer, "cat-file", "-t", head), "commit")
+
+    def test_noncommit_object_is_not_reviewed_head(self):
+        head = self.git("rev-parse", "HEAD:" + publisher.RUNNER)
+        with mock.patch.object(publisher, "git", wraps=publisher.git) as git:
+            with self.assertRaisesRegex(manager.ReleaseError, "reviewed head changed"):
+                publisher._ensure_reviewed_commit(self.repo, head)
+        self.assertFalse(any(call.args[1] == "fetch" for call in git.call_args_list))
 
     def test_reviewed_merge_tree_accepts_unrelated_base_drift(self):
         merged, pr, read = self.reviewed_fixture(drift=True)

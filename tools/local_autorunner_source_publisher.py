@@ -113,6 +113,42 @@ def runner_entrypoint(root: Path, sha: str) -> Path:
     return _fixed_file(tree / RUNNER, "local_autorunner.py")
 
 
+def _locate_reviewed_merge_pr(repo: Path, sha: str, api: str, get_json, *,
+                              repository: str, repository_id: int) -> int:
+    """Locate one candidate; only the native PR and review proof authorize it."""
+    associated = get_json(f"{api}/commits/{sha}/pulls?per_page=100")
+    require(isinstance(associated, list) and len(associated) < 100
+            and all(isinstance(row, dict) for row in associated),
+            "ambiguous source PR discovery")
+    numbers = [row.get("number") for row in associated
+               if row.get("merge_commit_sha") == sha and row.get("state") == "closed"
+               and (row.get("base") or {}).get("ref") == "main"
+               and ((row.get("base") or {}).get("repo") or {}).get("full_name") == repository
+               and ((row.get("base") or {}).get("repo") or {}).get("id") == repository_id]
+    require(len(numbers) <= 1, "ambiguous source PR discovery")
+    if not numbers:
+        # GitHub may omit an actual squash from the associated-PR index.
+        # A trailing native squash PR number only locates a candidate: the
+        # existing exact native PR identity and merge tree must still prove it.
+        hint = re.search(r" \(#([1-9][0-9]*)\)$", git(repo, "show", "-s", "--format=%s", sha))
+        require(hint is not None, "source PR identity unavailable")
+        numbers = [int(hint.group(1))]
+    require(type(numbers[0]) is int and numbers[0] > 0, "source PR identity unavailable")
+    return numbers[0]
+
+
+def _ensure_reviewed_commit(repo: Path, head: str) -> None:
+    # Reuse the exact immutable object if it already exists. Fetch only that
+    # object when absent; FETCH_HEAD is mutable and proves neither identity
+    # nor availability of the previously reviewed commit.
+    try:
+        kind = git(repo, "cat-file", "-t", head)
+    except release.ReleaseError:
+        git(repo, "fetch", "--no-tags", "origin", head)
+        kind = git(repo, "cat-file", "-t", head)
+    require(kind == "commit", "reviewed head changed")
+
+
 def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, repository_id=1385584542, fixed_owner=None, ci_gate=None) -> dict:
     """Tie one real first-parent squash tree to its formally reviewed head."""
     require((repository, repository_id, fixed_owner) in {
@@ -121,15 +157,8 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, 
     api = "https://api.github.com/repos/" + repository
     web = "https://github.com/" + repository
     get_json, get_graphql = readers
-    associated = get_json(f"{api}/commits/{sha}/pulls?per_page=100")
-    require(isinstance(associated, list) and len(associated) < 100,
-            "ambiguous source PR discovery")
-    numbers = [row["number"] for row in associated
-               if row.get("merge_commit_sha") == sha and row.get("state") == "closed"
-               and (row.get("base") or {}).get("ref") == "main"]
-    require(len(numbers) == 1 and type(numbers[0]) is int and numbers[0] > 0,
-            "source PR identity unavailable")
-    number = numbers[0]
+    number = _locate_reviewed_merge_pr(repo, sha, api, get_json,
+                                       repository=repository, repository_id=repository_id)
     packet, _, _ = review._github_review_packet_with_reader(repository, number, readers=readers)
     pr, reviews, comments, verified = packet
     head = release.validate_sha((pr.get("head") or {}).get("sha"))
@@ -152,9 +181,7 @@ def reviewed_merge(repo: Path, sha: str, gh: Path, readers, *, repository=REPO, 
     parent = release.validate_sha(git(repo, "rev-parse", sha + "^1"))
     tree = release.validate_sha(git(repo, "rev-parse", sha + "^{tree}"))
     native_merged_receipt(get_json, pr, base=parent, tree=tree, repository=repository)
-    # Fetch the real, exact reviewed PR head, not a guessed branch or source file.
-    git(repo, "fetch", "--no-tags", "origin", f"refs/pull/{number}/head")
-    require(git(repo, "rev-parse", "FETCH_HEAD") == head, "reviewed head changed")
+    _ensure_reviewed_commit(repo, head)
     # Bind the actual squash tree to the reviewed head and its real parent.
     require(git(repo, "merge-tree", "--write-tree", parent, head) == tree,
             "real first-parent merge tree mismatch")
