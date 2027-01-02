@@ -485,13 +485,23 @@ def _previous_hold(reason):
 
 
 def _prior_hold_reason(state_dir, instance, last):
-    """Reason of the held turn, from the existing last-result receipt only."""
+    """Reason of the held turn, from the existing last-result receipt only.
+
+    A longer answer keeps its first line, capped to fit a command line, so
+    the next turn still learns what was held.
+    """
     try:
         path = state_dir / ("claude-" + instance + ".last-result.json")
         retained = json.loads(path.read_text(encoding="utf-8"))
         if retained.get("run_id") != last.get("run_id"):
             return None
-        return _hold_reason(json.loads(retained.get("stdout")).get("result"))
+        response = json.loads(retained.get("stdout")).get("result")
+        if not _held(response):
+            return None
+        parts = [line.strip() for line in response.splitlines() if line.strip()]
+        if len(parts) < 2 or _held(parts[0]):
+            return None
+        return _hold_reason(response) or parts[0][:300]
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         return None
 

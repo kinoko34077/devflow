@@ -455,6 +455,15 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         told = ['"owner review is pending"' in call[2] for call in self.calls]
         self.assertEqual(told, [False, True, False])
 
+    def test_turn_after_a_long_hold_is_given_its_capped_first_line(self):
+        body = json.loads(OK[1])
+        body["result"] = "a" * 301 + "\n\n- later detail\n\nCYCLE_HOLD"
+        self.run_cycle((0, json.dumps(body), ""), max_runs=1)
+        self.run_cycle(OK, max_runs=1)
+        told = self.calls[-1][2]
+        self.assertIn('"' + "a" * 300 + '"', told)
+        self.assertNotIn("later detail", told)
+
     def test_turn_after_a_failure_is_told_to_resume_its_leftovers(self):
         self.assertEqual(self.run_cycle(ERROR, max_runs=1), "FAILURE")
         self.assertEqual(self.run_cycle(OK, OK, max_runs=2), "SUCCESS")
