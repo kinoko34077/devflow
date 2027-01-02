@@ -850,15 +850,21 @@ class CodexTickEntryTests(unittest.TestCase):
                     {"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}]
             return 1, "\n".join(map(json.dumps, rows)), ""
 
+        rate = {"ordinaryUsageAllowed": False, "rateLimits": {
+            "credits": {"hasCredits": False}, "spendControlReached": False,
+            "rateLimitReachedType": None}}
+
         def once():
-            return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".", launch=limited)
+            return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                                          launch=limited, probe=lambda codex, cwd: (rate, None))
 
         self.assertEqual(once(), "FAILURE")
         self.assertEqual(once(), "LIMITED")
+        rate["ordinaryUsageAllowed"] = True
+        rate["rateLimits"]["credits"]["hasCredits"] = True  # would be paid use
+        self.assertEqual(once(), "LIMITED")
         self.assertEqual(len(self.calls), 1)
-        retained = self.state / "codex-codex-main.last-result.jsonl"
-        old = retained.stat().st_mtime - adapter._LIMIT_WAIT_SECONDS
-        os.utime(retained, (old, old))
+        rate["rateLimits"]["credits"]["hasCredits"] = False
         self.assertEqual(once(), "FAILURE")
         self.assertEqual(len(self.calls), 2)
 
