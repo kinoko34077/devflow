@@ -759,7 +759,9 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             returncode, stdout, stderr = (launch or _launch)([codex, "exec", "--json", instruction], cwd)
             raw = stdout.encode("utf-8")
             try:
-                _write_retained(state_dir / ("codex-" + instance + ".last-result.jsonl"), raw)
+                retained = state_dir / ("codex-" + instance + ".last-result.jsonl")
+                retained.unlink(missing_ok=True)  # the writer only creates
+                _write_retained(retained, raw)
             except OSError:
                 pass
             event = native_outcome(raw, returncode, stderr=stderr.encode("utf-8"))
