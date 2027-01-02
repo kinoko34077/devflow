@@ -1085,6 +1085,45 @@ class CodexTickEntryTests(unittest.TestCase):
         self.assertEqual(once(), "NO_CHANGED_INPUT")
         self.assertEqual(len(self.calls), 1)
 
+    def test_material_rebaselines_after_later_ordinary_terminal(self):
+        from tools import codex_cycle_adapter as adapter
+        scope = {"goal_issue": 1416, "sections": [["goal"]], "source_paths": ["a.py"]}
+        material = {"digest": "a"*64, "scope_sha256": "b"*64, "head": "c"*40,
+                    "blobs": {"a.py": "d"*40}, "observed_only": True}
+        def observe(*args):
+            return dict(material), {"can_authorize_execution": False}
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            return 0, events("actual advice").decode(), ""
+        def once():
+            return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                launch=launch, material_scope=scope, observe_material=observe)
+        self.assertEqual(once(), "MATERIAL_BASELINE")
+        for digest, ordinary_outcome, native in (
+                ("e", "FAILURE", events("failed", terminal="turn.failed")),
+                ("f", "IDLE", events("CYCLE_HOLD"))):
+            material["digest"] = digest*64
+            self.assertEqual(once(), "SUCCESS")
+            metadata = self.state / "codex-codex-main.last-result.json"
+            old = runner.load(metadata, None)
+            self.assertEqual(adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                launch=lambda *_: (1 if ordinary_outcome == "FAILURE" else 0,
+                                   native.decode(), "")), ordinary_outcome)
+            self.assertEqual(runner.load(metadata, None), old)
+            count = len(self.calls)
+            material["digest"] = "9"*64
+            self.assertEqual(once(), "MATERIAL_BASELINE")
+            self.assertEqual(once(), "NO_CHANGED_INPUT")
+            self.assertEqual(len(self.calls), count)
+            rebased = runner.load(metadata, None)
+            self.assertEqual(rebased["run_id"], old["run_id"])
+            self.assertTrue(rebased["material"]["observed_only"])
+            # A mismatched pending record is not known terminal provenance.
+            runner.save(metadata, {"run_id": old["run_id"], "generation": old["generation"],
+                                   "outcome": "PENDING", "material": old["material"]})
+            self.assertEqual(once(), "MATERIAL_UNKNOWN")
+            runner.save(metadata, rebased)
+
     def test_material_chain_only_launches_immediately_for_new_material(self):
         from tools import codex_cycle_adapter as adapter
         scope = {"goal_issue": 1416, "sections": [["goal"]], "source_paths": ["a.py"]}
