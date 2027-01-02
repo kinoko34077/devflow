@@ -472,14 +472,16 @@ def _retain(state_dir, instance, run_id, stdout, usage_limit=None):
     Best effort: a failed write never changes how the run is recorded.
     """
     if not stdout:
-        return
+        return False
     try:
         retained = {"run_id": run_id, "stdout": stdout}
         if usage_limit is not None:
             retained["usage_limit"] = usage_limit
         runner.save(state_dir / ("claude-" + instance + ".last-result.json"), retained)
+        return True
     except OSError:
         print("result_not_retained=%s" % run_id, file=sys.stderr)
+        return False
 
 
 def _retain_status(state_dir, instance, status):
@@ -678,6 +680,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             extra = (_pin_environment(model, effort),)
         idle = mismatch = expired = False
         quota = None
+        retained = False
         denied = []
         try:
             result = launch(argv, cwd, *extra)
@@ -685,7 +688,7 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
             observed_at = time.time()
             reset = usage_limit_reset_at(result[0], result[1], observed_at)
             quota = {"observed_at": observed_at, "reset_at": reset} if reset is not None else None
-            _retain(state_dir, instance, run_id, result[1], quota)
+            retained = _retain(state_dir, instance, run_id, result[1], quota)
             outcome = classify(*result)
             expired = outcome == "failure" and _login_expired(*result)
             if outcome == "success":
@@ -708,6 +711,12 @@ def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, 
         if expired:
             return "AUTH_BLOCKED"
         if quota is not None:
+            if not retained:
+                # A known limit without durable reset evidence cannot safely auto-resume.
+                # Narrow only this instance via the existing participation mode.
+                paused = _command(state_dir, instance, "mode", participation="manual")
+                if paused["status"] != "MODE_SET":
+                    return "UNKNOWN"
             return "LIMITED"
         if denied:
             print("permission_denials=%d tools=%s" % (len(denied), ",".join(sorted(set(denied)))),

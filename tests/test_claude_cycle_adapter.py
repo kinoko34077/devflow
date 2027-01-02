@@ -352,6 +352,29 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
             self.assertEqual(self.run_cycle(OK), "SUCCESS")
         self.assertEqual(len(self.calls), 2)
 
+
+    def test_quota_receipt_write_failure_narrows_only_this_instance(self):
+        from datetime import datetime, timezone
+
+        now = datetime(2027, 1, 2, 4, 39, tzinfo=timezone.utc).timestamp()
+        native = {"type": "result", "subtype": "success", "is_error": True,
+                  "terminal_reason": "api_error", "api_error_status": 429, "modelUsage": {},
+                  "result": "You've hit your 5-hour limit · resets 2pm (Asia/Tokyo)"}
+        refused = (1, json.dumps(native, ensure_ascii=False), "")
+        original = runner.save
+        def fail_receipt(path, value):
+            if path.name.endswith(".last-result.json"):
+                raise OSError("simulated receipt write failure")
+            return original(path, value)
+        runner.cycle_command(self.root, "other", "mode", participation="auto")
+        with patch.object(adapter.time, "time", return_value=now), patch.object(runner, "save", side_effect=fail_receipt), redirect_stderr(StringIO()):
+            self.assertEqual(self.run_cycle(refused, max_runs=None), "LIMITED")
+            self.assertEqual(self.run_cycle(max_runs=1), "PAUSED")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.state()["mode"], "manual")
+        self.assertIsNone(self.state()["active"])
+        self.assertEqual(runner.cycle_command(self.root, "other", "status")["state"]["mode"], "auto")
+
     def test_usage_limit_recognizer_requires_native_evidence_and_explicit_reset(self):
         from datetime import datetime, timezone
 
