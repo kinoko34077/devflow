@@ -795,7 +795,15 @@ class CodexTickEntryTests(unittest.TestCase):
         retained = (self.state / "codex-codex-main.last-result.jsonl").read_text(encoding="utf-8")
         self.assertIn("CYCLE_HOLD", retained)  # the latest turn, not the first
 
-    def test_an_unproven_turn_stays_reserved_and_is_not_run_again(self):
+    @unittest.skipIf(os.name == "nt", "Windows recovers only job-bound runs")
+    def test_an_unproven_run_that_is_over_is_failed_and_the_next_one_starts(self):
         self.assertEqual(self.run_once(None), "UNKNOWN")
+        self.assertEqual(self.run_once("done"), "SUCCESS")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_reservation_made_by_someone_else_is_left_alone(self):
+        generation = self.runner.cycle_command(self.state, "codex-main", "status")["state"]["generation"]
+        self.runner.cycle_command(self.state, "codex-main", "begin", run_id="manual-1",
+                                  generation=generation)
         self.assertEqual(self.run_once(), "BUSY")
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls, [])

@@ -25,6 +25,7 @@ import uuid
 from typing import Callable
 
 from tools import local_autorunner as runner
+from tools import claude_cycle_adapter as claude_adapter
 from tools.claude_cycle_adapter import _IDLE_INSTRUCTION, _launch
 from tools.generated_artifact_packager import SOURCE_REPLACEMENT_OUTPUT_SCHEMA
 
@@ -724,6 +725,8 @@ def run_authorized_source_once(
 
 
 _CYCLE_PREFIX = "codex-adapter-"
+# A run reserved while its process tree was bound to the adapter (Windows).
+_CYCLE_BOUND = "job-"
 
 
 def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, launch=None):
@@ -731,23 +734,37 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
 
     This is the entry a fixed AutoRunner job calls. What the turn may do is
     whatever the operator's Codex configuration already allows; no sandbox,
-    approval or model option is added here. An active reservation is never
-    abandoned here: a Codex child may still be running, so it needs an operator.
+    approval or model option is added here. A reservation this entry made that
+    is still active while its lock is free belongs to a run that is over, and is
+    recorded as a failure. As for Claude, on Windows that is certain only for a
+    run bound to its adapter's job; any other stays BUSY for an operator.
     """
     runner.validate_cycle_instance(instance)
     lock = runner.acquire(state_dir / ("codex-" + instance + ".lock"))
     if lock is None:
         return "BUSY"
+    status = None
     try:
+        if os.name != "nt":
+            # A child that outlives this process keeps the lock.
+            os.set_inheritable(lock.fileno(), True)
         command = partial(runner.cycle_command, lock_timeout=5)
         observed = command(state_dir, instance, "status")
         if observed["status"] != "OBSERVED":
             return observed["status"]
-        if observed["state"]["active"] is not None:
-            return "BUSY"
+        active = observed["state"]["active"]
+        if active is not None:
+            ended = _CYCLE_PREFIX if os.name != "nt" else _CYCLE_PREFIX + _CYCLE_BOUND
+            if not active["run_id"].startswith(ended):
+                return "BUSY"
+            observed = command(state_dir, instance, "failure", run_id=active["run_id"],
+                               generation=active["generation"])
+            if observed["status"] != "RECORDED":
+                return observed["status"]
         if observed["state"]["mode"] != "auto":
             return "PAUSED"
-        run_id = _CYCLE_PREFIX + uuid.uuid4().hex
+        run_id = (_CYCLE_PREFIX + (_CYCLE_BOUND if claude_adapter._job is not None else "")
+                  + uuid.uuid4().hex)
         reserved = command(state_dir, instance, "begin", run_id=run_id,
                            generation=observed["state"]["generation"])
         if reserved["status"] != "RESERVED":
@@ -768,12 +785,18 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
         except OSError:
             event = "failure"  # the process never started, so the failure is known
         if event is None:
-            return "UNKNOWN"
+            status = "UNKNOWN"
+            return status
         recorded = command(state_dir, instance, event, run_id=run_id,
                            generation=reserved["state"]["active"]["generation"])
-        return event.upper() if recorded["status"] == "RECORDED" else "UNKNOWN"
+        status = event.upper() if recorded["status"] == "RECORDED" else "UNKNOWN"
+        return status
     finally:
-        runner.release(lock)
+        # Unknown or interrupted: only close, so a surviving child keeps it.
+        if status == "UNKNOWN":
+            lock.close()
+        else:
+            runner.release(lock)
 
 
 def main(argv=None):
@@ -788,6 +811,9 @@ def main(argv=None):
         p.error("--state-dir must be an existing absolute directory outside Git worktrees")
     if not Path(args.codex).is_absolute() or not args.cwd.is_dir():
         p.error("invalid --codex or --cwd")
+    # Before any turn starts, so that every child is born inside the job.
+    if os.name == "nt" and not claude_adapter._bind_children():
+        print("children_not_bound=1", file=sys.stderr)
     status = run_cycle_once(args.state_dir.resolve(), args.instance, args.codex, str(args.cwd))
     print(json.dumps({"status": status}))
     return 0 if status in ("SUCCESS", "IDLE", "PAUSED", "BUSY") else 1
