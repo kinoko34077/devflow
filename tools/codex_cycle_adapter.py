@@ -821,8 +821,6 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
         previous = (observed["state"]["last"] or {}).get("outcome")
         after = {"FAILURE": _AFTER_FAILURE, "IDLE": _AFTER_HOLD}.get(previous, "")
         instruction = reserved["instruction"] + _IDLE_INSTRUCTION + after + (
-            # A turn that cannot write would otherwise drop why it held.
-            " If you cannot record that reason, write it in one line above CYCLE_HOLD instead."
             " End every commit message with the line `Signed: Codex " + instance + " " + run_id + "`.")
         try:
             returncode, stdout, stderr = (launch or _launch)([codex, "exec", "--json", instruction], cwd)

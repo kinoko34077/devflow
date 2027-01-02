@@ -65,6 +65,8 @@ _IDLE_INSTRUCTION = (
     "unfinished items in the owning records, record the "
     "reason in the owning record when possible, then return exactly CYCLE_HOLD "
     "as the final response. Do not use that response after completing work."
+    # A turn that cannot write would otherwise drop why it held.
+    " If you cannot record that reason, write it in one line above CYCLE_HOLD instead."
 )
 
 # A fresh session would otherwise pick the held work again.
