@@ -290,9 +290,12 @@ The shared `tick` can start Codex with a job like the Claude one:
 Register `codex-main` as in Setup. One tick runs one `codex exec --json` turn.
 The turn can do only what that account's Codex configuration already allows
 (its default sandbox is read-only); this job adds no option. Each turn uses the
-subscription's allowance, so adding the job is the operator's decision. An
-unproven or interrupted turn stays reserved and later ticks answer `BUSY` until
-it is reconciled. A job added to the file is not evidence that it ran.
+subscription's allowance, so adding the job is the operator's decision. A turn
+whose outcome is unknown, or that was killed, stays reserved until the next
+tick finds its lock free, records it as failed and starts the next turn. A
+reservation left by an earlier version of the entry stays `BUSY`. On
+Windows that happens only for a run bound to the adapter's job; any other stays
+`BUSY` until it is reconciled. A job added to the file is not evidence that it ran.
 
 ### Manual lifecycle
 
