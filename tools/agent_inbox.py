@@ -29,9 +29,7 @@ except ImportError:  # direct stdio script from the tools directory
     from kaep_repository_validation import REPOSITORY
 
 MAX_INBOX_TASKS = 20
-# Interim count bound: live owner Issues already approach the former 500. The
-# normal Inbox read has no cumulative byte bound; only this count limits it.
-MAX_ISSUE_COMMENTS = 2000
+MAX_ISSUE_COMMENTS = 2000  # Live owner Issues are long; parsers also bound bytes.
 KNOWN_REPLY_KINDS = frozenset({"ACK", "ANSWER", "BLOCKED", "ERROR", "RESULT", "REVIEW_FEEDBACK"})
 MAX_TITLE_CHARS = 120
 

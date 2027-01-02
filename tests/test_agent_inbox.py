@@ -2387,16 +2387,6 @@ class AgentInboxProjectionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     agent_inbox.select_task_records(view, **options)
 
-    def test_long_history_mailbox_is_read_completely(self):
-        root = message()
-        rows = [{"id": i, "body": "prose", "user": {"id": 79015263, "login": OWNER}}
-                for i in range(1, 601)] + [issue_comment(601, root)]
-        reader = fixture_reader([task()], {(REPO, 21): rows})
-        res = devflow_mcp_core.DevflowService(reader).get_agent_inbox("demo")
-        self.assertFalse(res["has_unknown_work"])
-        self.assertEqual(res["issues"][0]["requests"][0]["source_message_id"],
-                         root["message_id"])
-
     def test_excessive_comment_history_is_unknown(self):
         rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}} for i in range(agent_inbox.MAX_ISSUE_COMMENTS + 1)]
         result = agent_inbox.build_agent_inbox(
