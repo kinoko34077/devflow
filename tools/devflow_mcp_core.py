@@ -359,6 +359,7 @@ class GitHubReader:
             raise DevflowMCPError("Invalid comment read bound.")
         _validate_github_page_size(per_page)
         comments: list[dict[str, Any]] = []
+        mail_count = mail_bytes = 0
         page = 1
         while True:
             query = urllib.parse.urlencode({"per_page": per_page, "page": page})
@@ -368,7 +369,21 @@ class GitHubReader:
                 raise DevflowMCPError("GitHub Issue comments response was not a list.")
             if any(not isinstance(item, dict) for item in batch):
                 raise DevflowMCPError("GitHub Issue comments response contained an invalid item.")
+            if max_comments is not None:
+                # Bounded reads are mailbox reads: reduce each page as it
+                # arrives so ordinary discussion text is not accumulated.
+                batch = [agent_inbox.mail_row(item) for item in batch]
+                for item in batch:
+                    body = item.get("body")
+                    if type(body) is str and body:
+                        mail_count += 1
+                        mail_bytes += len(body.encode("utf-8", "surrogatepass"))
+                if mail_bytes > agent_inbox.MAX_MAILBOX_BODY_BYTES:
+                    raise DevflowMCPError("GitHub Issue mailbox exceeds the read budget.")
             comments.extend(batch)
+            if mail_count > agent_inbox.MAX_ISSUE_COMMENTS:
+                # Enough to prove the mail limit; the parser rejects it.
+                return comments
             if max_comments is not None and len(comments) > max_comments:
                 # A single extra stored comment proves Inbox's parser limit.
                 # Never fetch the remainder or present this as complete history.
@@ -1834,7 +1849,7 @@ class DevflowService:
                     else:
                         comments_by_issue[number] = self.reader.list_issue_comments(
                             selected["repository"], number,
-                            max_comments=agent_inbox.MAX_ISSUE_COMMENTS)
+                            max_comments=agent_inbox.MAX_STORED_ISSUE_COMMENTS)
                 except DevflowMCPError:
                     errors_by_issue[number] = "GITHUB_COMMENT_READ_FAILED"
         return agent_inbox.build_agent_inbox(
@@ -1857,7 +1872,7 @@ class DevflowService:
             key = (repo, number)
             try:
                 rows = self.reader.list_issue_comments(
-                    repo, number, max_comments=agent_inbox.MAX_ISSUE_COMMENTS,
+                    repo, number, max_comments=agent_inbox.MAX_STORED_ISSUE_COMMENTS,
                 )
             except DevflowMCPError as exc:
                 # A known rate limit is already an observation of this exact
@@ -1878,15 +1893,7 @@ class DevflowService:
             # The shared parser bounds this text in UTF-8 bytes and reads only
             # these fields. Do not spend that bound on \u escapes (which double
             # Japanese text) or on unused GitHub comment metadata.
-            slim = []
-            for row in rows:
-                item = {name: row[name] for name in ("id", "body", "user") if name in row}
-                user = item.get("user")
-                if type(user) is dict:
-                    item["user"] = {
-                        name: user[name] for name in ("id", "login") if name in user
-                    }
-                slim.append(item)
+            slim = [agent_inbox.mail_row(row) for row in rows]
             pages = [
                 slim[i:i + 100] for i in range(0, len(slim), 100)
             ] or [[]]
