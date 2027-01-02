@@ -839,6 +839,13 @@ class CodexTickEntryTests(unittest.TestCase):
         retained = (self.state / "codex-codex-main.last-result.jsonl").read_text(encoding="utf-8")
         self.assertIn("CYCLE_HOLD", retained)  # the latest turn, not the first
 
+    def test_the_next_turn_is_told_of_a_hold(self):
+        from tools.claude_cycle_adapter import _AFTER_HOLD
+        self.run_once("CYCLE_HOLD")
+        self.assertNotIn(_AFTER_HOLD, self.calls[-1][-1])
+        self.run_once("done")
+        self.assertIn(_AFTER_HOLD, self.calls[-1][-1])
+
     @unittest.skipIf(os.name == "nt", "Windows recovers only job-bound runs")
     def test_an_unproven_run_that_is_over_is_failed_and_the_next_one_starts(self):
         self.assertEqual(self.run_once(None), "UNKNOWN")
