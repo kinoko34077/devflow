@@ -285,10 +285,10 @@ The shared `tick` can start Codex with a job like the Claude one:
  "argv": ["<absolute python executable>", "-B", "-m", "tools.codex_cycle_adapter",
           "--state-dir", "<absolute state directory>", "--instance", "codex-main",
           "--codex", "<absolute codex executable>", "--cwd", "<absolute checkout the turn works in>",
-          "--chain-minutes", "45"]}
+          "--chain-minutes", "20"]}
 ```
 
-Register `codex-main` as in Setup. Without `--chain-minutes`, one tick runs one `codex exec --json` turn. With it, known successful turns continue immediately within the selected start window. An idle linear turn requests one reassessment; an idle reassessment, failure, unknown result, stop or busy state ends the chain. The window never interrupts an active turn. Keep it shorter than the job timeout and enable only within the existing usage authorization.
+Register `codex-main` as in Setup. Without `--chain-minutes`, one tick runs one `codex exec --json` turn. With it, known successful turns continue immediately within the selected start window. An idle linear turn requests one reassessment; an idle reassessment, failure, unknown result, stop or busy state ends the chain. The window never interrupts an active turn. Choose a window well below the job timeout: the final turn can still be killed by that timeout. Enable only within the existing usage authorization.
 The turn can do only what that account's Codex configuration already allows
 (its default sandbox is read-only); this job adds no option. Each turn uses the
 subscription's allowance, so adding the job is the operator's decision. A turn
