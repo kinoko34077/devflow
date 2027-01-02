@@ -890,7 +890,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         rows = [issue_comment(11, root)] + [
             {"id": n + 100, "body": "ordinary discussion",
              "user": {"id": 79015263, "login": OWNER}}
-            for n in range(agent_inbox.MAX_ISSUE_COMMENTS)
+            for n in range(agent_inbox.MAX_STORED_ISSUE_COMMENTS)
         ]
         reader = fixture_reader([task()], comments={(REPO, 21): rows})
         result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
@@ -2387,8 +2387,17 @@ class AgentInboxProjectionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     agent_inbox.select_task_records(view, **options)
 
+    def test_ordinary_discussion_does_not_consume_the_mail_bound(self):
+        rows = [{"id": i + 1, "body": "prose"}
+                for i in range(agent_inbox.MAX_ISSUE_COMMENTS + 1)]
+        self.assertFalse(agent_inbox.mailbox_over_limit(rows))
+        body = issue_comment(1, message())["body"]
+        self.assertTrue(agent_inbox.mailbox_over_limit(
+            [{**row, "body": body} for row in rows]))
+
     def test_excessive_comment_history_is_unknown(self):
-        rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}} for i in range(501)]
+        rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}}
+                for i in range(agent_inbox.MAX_STORED_ISSUE_COMMENTS + 1)]
         result = agent_inbox.build_agent_inbox(
             fake_work_view([task()]), recipient="claude-code",
             comments_by_issue={21: rows})

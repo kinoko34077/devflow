@@ -1834,7 +1834,7 @@ class DevflowService:
                     else:
                         comments_by_issue[number] = self.reader.list_issue_comments(
                             selected["repository"], number,
-                            max_comments=agent_inbox.MAX_ISSUE_COMMENTS)
+                            max_comments=agent_inbox.MAX_STORED_ISSUE_COMMENTS)
                 except DevflowMCPError:
                     errors_by_issue[number] = "GITHUB_COMMENT_READ_FAILED"
         return agent_inbox.build_agent_inbox(
@@ -1857,7 +1857,7 @@ class DevflowService:
             key = (repo, number)
             try:
                 rows = self.reader.list_issue_comments(
-                    repo, number, max_comments=agent_inbox.MAX_ISSUE_COMMENTS,
+                    repo, number, max_comments=agent_inbox.MAX_STORED_ISSUE_COMMENTS,
                 )
             except DevflowMCPError as exc:
                 # A known rate limit is already an observation of this exact
@@ -1881,6 +1881,10 @@ class DevflowService:
             slim = []
             for row in rows:
                 item = {name: row[name] for name in ("id", "body", "user") if name in row}
+                # Ordinary discussion is never decoded; keep only its identity.
+                if (type(item.get("body")) is str
+                        and not agent_inbox.has_kaep_marker(item["body"])):
+                    item["body"] = ""
                 user = item.get("user")
                 if type(user) is dict:
                     item["user"] = {

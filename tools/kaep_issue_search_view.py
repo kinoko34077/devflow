@@ -198,7 +198,7 @@ def _verify_candidate_mailbox(
     collision, source scope or reply-chain verification.
     """
     pages = parse_pages(raw, repository=repo, issue=number)
-    if len(pages) > agent_inbox.MAX_ISSUE_COMMENTS:
+    if agent_inbox.mailbox_over_limit(pages):
         fail("ISSUE_COMMENTS_LIMIT")
     comments = [
         {"id": c["id"], "body": c["body"],

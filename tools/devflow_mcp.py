@@ -100,7 +100,7 @@ InboxLimit = Annotated[
         description=(
             f"TASK Issues to read in this page (1–{MAX_INBOX_TASKS}; default {MAX_INBOX_TASKS}). "
             "Strict JSON integer; numeric strings and floats are rejected. "
-            "This is a per-call TASK Issue mailbox bound; each Issue retains the 500-comment bound."
+            "This is a per-call TASK Issue mailbox bound; each Issue retains the 500-mail / 2000-comment bound."
         ),
     ),
 ]
@@ -279,7 +279,7 @@ def get_agent_inbox(
     """Read a bounded page of trusted TASK Issues for one exact KAEP recipient.
 
     The page limit applies to TASK Issue mailboxes, not comments; its bounds and default are
-    published in the input schema. Each Issue retains its existing 500-comment bound. Follow
+    published in the input schema. Each Issue retains its 500-mail / 2000-comment bound. Follow
     next_offset only when truncated is true. Coverage and
     filtered-zero results must be interpreted with their status fields; Inbox visibility is read-only and grants
     no execution, Claim, ACK, or delivery authority.
