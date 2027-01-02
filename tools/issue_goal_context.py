@@ -297,7 +297,7 @@ def _goal_work_candidate_path(value: object) -> bool:
             or any(ord(char) < 32 or char == "\\" for char in value)):
         return False
     candidate = PurePosixPath(value)
-    return (not candidate.is_absolute() and str(candidate) == value
+    return (bool(candidate.parts) and not candidate.is_absolute() and str(candidate) == value
             and all(part not in (".", "..", "") for part in candidate.parts))
 
 
@@ -351,16 +351,19 @@ def parse_goal_work_proposal(body: str, *, allow_advisory: bool = False) -> dict
     if type(body) is not str:
         raise GoalContextError("goal work proposal text must be a string")
     rows = [line[len(GOAL_WORK_ORDER_PROPOSAL_PREFIX):]
-            for line in body.splitlines() if line.startswith(GOAL_WORK_ORDER_PROPOSAL_PREFIX)]
+            for line in re.split(r"\r\n|\r|\n", body) if line.startswith(GOAL_WORK_ORDER_PROPOSAL_PREFIX)]
     if not rows:
         return None
     if len(rows) != 1:
         raise GoalContextError("goal work proposal contains multiple entries")
     try:
         proposal = json.loads(rows[0], object_pairs_hook=_unique_json_pairs)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise GoalContextError("invalid goal work proposal JSON") from exc
-    return normalize_goal_work_proposal(proposal, allow_advisory=allow_advisory)
+    try:
+        return normalize_goal_work_proposal(proposal, allow_advisory=allow_advisory)
+    except RecursionError as exc:
+        raise GoalContextError("invalid goal work proposal nesting") from exc
 
 
 def _parse_issue_reference(value: str) -> tuple[str, int]:
