@@ -26,7 +26,8 @@ from typing import Callable
 
 from tools import local_autorunner as runner
 from tools import claude_cycle_adapter as claude_adapter
-from tools.claude_cycle_adapter import _IDLE_INSTRUCTION, _held, _launch
+from tools.claude_cycle_adapter import (_AFTER_FAILURE, _AFTER_HOLD, _IDLE_INSTRUCTION,
+                                       _held, _launch)
 from tools.generated_artifact_packager import SOURCE_REPLACEMENT_OUTPUT_SCHEMA
 
 
@@ -788,7 +789,10 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             status = reserved["status"]
             return status
         # One line: a Windows .cmd launcher would cut the argument at a newline.
-        instruction = reserved["instruction"] + _IDLE_INSTRUCTION + (
+        # A fresh `codex exec` knows nothing of the last turn, as for Claude.
+        previous = (observed["state"]["last"] or {}).get("outcome")
+        after = {"FAILURE": _AFTER_FAILURE, "IDLE": _AFTER_HOLD}.get(previous, "")
+        instruction = reserved["instruction"] + _IDLE_INSTRUCTION + after + (
             # A turn that cannot write would otherwise drop why it held.
             " If you cannot record that reason, write it in one line above CYCLE_HOLD instead."
             " End every commit message with the line `Signed: Codex " + instance + " " + run_id + "`.")
