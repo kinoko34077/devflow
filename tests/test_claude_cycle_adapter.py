@@ -413,6 +413,24 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertIsNone(adapter.usage_limit_reset_at(1, json.dumps(native | changed), now))
         self.assertIsNone(adapter.usage_limit_reset_at(0, json.dumps(native), now))
 
+
+    def test_explicit_modern_jst_reset_without_system_iana_data(self):
+        from datetime import datetime, timezone
+
+        now = datetime(2027, 1, 2, 4, 39, tzinfo=timezone.utc).timestamp()
+        reset = datetime(2027, 1, 2, 5, 0, tzinfo=timezone.utc).timestamp()
+        native = {"type": "result", "subtype": "success", "is_error": True,
+                  "terminal_reason": "api_error", "api_error_status": 429,
+                  "modelUsage": {"claude-sonnet-5-6": {"inputTokens": 1}},
+                  "result": "You've hit your 5-hour limit · resets 2pm (Asia/Tokyo)"}
+        with patch.object(adapter, "ZoneInfo", side_effect=adapter.ZoneInfoNotFoundError("no IANA database")):
+            self.assertEqual(adapter.usage_limit_reset_at(1, json.dumps(native), now), reset)
+            unknown = native | {"result": native["result"].replace("Asia/Tokyo", "Europe/Paris")}
+            self.assertIsNone(adapter.usage_limit_reset_at(1, json.dumps(unknown), now))
+            with patch.object(adapter.time, "time", return_value=now):
+                self.assertEqual(self.run_cycle((1, json.dumps(native), ""), max_runs=None), "LIMITED")
+            self.assertEqual(len(self.calls), 1)
+
     def test_one_failure_is_followed_by_a_reassessment_and_work_resumes(self):
         # ERROR, reassess, linear, ERROR, reassess fails: no unbounded alternation.
         self.assertEqual(self.run_cycle(ERROR, OK, OK, ERROR, ERROR, max_runs=None), "FAILURE")

@@ -36,7 +36,7 @@ An explicit, verified native five-hour usage limit pauses only this instance
 until the stated reset; the existing scheduled caller can re-enter after it.
 """
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from functools import partial
@@ -257,7 +257,15 @@ def usage_limit_reset_at(returncode, stdout, observed_at):
         if match is None:
             return None
         hour, minute, period, name = match.groups()
-        zone = ZoneInfo(name)
+        try:
+            zone = ZoneInfo(name)
+        except ZoneInfoNotFoundError:
+            # Windows may have no IANA database. The actual provider's
+            # modern Japan Standard Time is explicitly UTC+09:00 (NICT).
+            # Do not guess offsets for any other zone or historical time.
+            if name != "Asia/Tokyo" or datetime.fromtimestamp(observed_at, timezone.utc).year < 1972:
+                return None
+            zone = timezone(timedelta(hours=9), name)
         now = datetime.fromtimestamp(observed_at, zone)
         local = now.replace(hour=int(hour) % 12 + (12 if period == "pm" else 0),
                             minute=int(minute or 0), second=0, microsecond=0, fold=0)
