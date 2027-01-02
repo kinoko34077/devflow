@@ -56,6 +56,12 @@ def _imported(text):
     return names
 
 
+def _reached(text):
+    """Modules a test imports or names, as `-m tools.x` or `importlib` would."""
+    named = re.findall(rb"\btools[./](\w+)", text)
+    return _imported(text) | {name.decode() for name in named}
+
+
 def _protected(source=_SOURCE):
     """The gates, what workflows and procedures run, and everything those import."""
     todo = list(_GATES)
@@ -91,9 +97,9 @@ def _admitted(filename, protected, source=_SOURCE):
     if (name in protected or name == "__init__" or name in sys.stdlib_module_names
             or _SENSITIVE.search(name)):
         return False
-    # Whatever its own name, a test that imports a protected module guards it.
+    # Whatever its own name, a test that reaches a protected module guards it.
     test = source / filename
-    return not (found.group(2) and test.is_file() and _imports(test) & protected)
+    return not (found.group(2) and test.is_file() and _reached(test.read_bytes()) & protected)
 
 
 def _gh(argv):
@@ -166,10 +172,10 @@ def blockers(repository, instance, number, *, run=_gh, readers=None):
 
 
 def _guards(run, root, entry, protected):
-    """True when the test at this head imports a protected module, or cannot be read."""
+    """True when the test at this head reaches a protected module, or cannot be read."""
     try:
         blob = run([root + "/git/blobs/" + entry["sha"]])
-        return bool(_imported(base64.b64decode(blob["content"])) & protected)
+        return bool(_reached(base64.b64decode(blob["content"])) & protected)
     except (KeyError, TypeError, ValueError, SyntaxError, RuntimeError):
         return True
 

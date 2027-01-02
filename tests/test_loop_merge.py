@@ -105,7 +105,8 @@ class LoopMergeTests(unittest.TestCase):
         files = ("tests/test_boolean_fact_parser.py",)
         outcome, merged = self.run_merge(files=files, status="added", blob="import json\n")
         self.assertEqual(outcome["verdict"], "MERGED")
-        for blob in ("from tools import local_autorunner\n", "def broken(:\n"):
+        for blob in ("from tools import local_autorunner\n", "def broken(:\n",
+                     'ARGV = ["python", "-m", "tools.local_autorunner"]\n'):
             outcome, merged = self.run_merge(files=files, status="added", blob=blob)
             self.assertEqual((outcome["reasons"], merged), (["PATHS_NEED_ANOTHER_MERGER"], []))
 
