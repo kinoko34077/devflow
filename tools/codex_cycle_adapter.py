@@ -6,8 +6,10 @@ registers participation or adds credentials. The caller owns current source,
 permission, stable request identity and next-work selection. Never treat model
 output as execution authority.
 """
+import argparse
 from datetime import datetime, timezone
 from enum import Enum
+from functools import partial
 import hashlib
 import json
 import os
@@ -16,11 +18,14 @@ import queue
 import re
 import stat
 import subprocess
+import sys
 import threading
 import time
+import uuid
 from typing import Callable
 
 from tools import local_autorunner as runner
+from tools.claude_cycle_adapter import _IDLE_INSTRUCTION, _launch
 from tools.generated_artifact_packager import SOURCE_REPLACEMENT_OUTPUT_SCHEMA
 
 
@@ -716,3 +721,77 @@ def run_authorized_source_once(
     result = _record_observed_terminal(state_dir, instance, run_id, active_generation, raw, event)
     return {**result, **context, "native_returncode": completed.returncode,
             "terminal_receipt_sha256": hashlib.sha256(receipt_bytes).hexdigest()}
+
+
+_CYCLE_PREFIX = "codex-adapter-"
+
+
+def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, launch=None):
+    """Run one turn of the shared cycle through `codex exec` and return its status.
+
+    This is the entry a fixed AutoRunner job calls. What the turn may do is
+    whatever the operator's Codex configuration already allows; no sandbox,
+    approval or model option is added here. An active reservation is never
+    abandoned here: a Codex child may still be running, so it needs an operator.
+    """
+    runner.validate_cycle_instance(instance)
+    lock = runner.acquire(state_dir / ("codex-" + instance + ".lock"))
+    if lock is None:
+        return "BUSY"
+    try:
+        command = partial(runner.cycle_command, lock_timeout=5)
+        observed = command(state_dir, instance, "status")
+        if observed["status"] != "OBSERVED":
+            return observed["status"]
+        if observed["state"]["active"] is not None:
+            return "BUSY"
+        if observed["state"]["mode"] != "auto":
+            return "PAUSED"
+        run_id = _CYCLE_PREFIX + uuid.uuid4().hex
+        reserved = command(state_dir, instance, "begin", run_id=run_id,
+                           generation=observed["state"]["generation"])
+        if reserved["status"] != "RESERVED":
+            return reserved["status"]
+        # One line: a Windows .cmd launcher would cut the argument at a newline.
+        instruction = reserved["instruction"] + _IDLE_INSTRUCTION + (
+            " End every commit message with the line `Signed: Codex " + instance + " " + run_id + "`.")
+        try:
+            returncode, stdout, stderr = (launch or _launch)([codex, "exec", "--json", instruction], cwd)
+            raw = stdout.encode("utf-8")
+            try:
+                retained = state_dir / ("codex-" + instance + ".last-result.jsonl")
+                retained.unlink(missing_ok=True)  # the writer only creates
+                _write_retained(retained, raw)
+            except OSError:
+                pass
+            event = native_outcome(raw, returncode, stderr=stderr.encode("utf-8"))
+        except OSError:
+            event = "failure"  # the process never started, so the failure is known
+        if event is None:
+            return "UNKNOWN"
+        recorded = command(state_dir, instance, event, run_id=run_id,
+                           generation=reserved["state"]["active"]["generation"])
+        return event.upper() if recorded["status"] == "RECORDED" else "UNKNOWN"
+    finally:
+        runner.release(lock)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Run one shared-cycle turn through codex exec")
+    p.add_argument("--state-dir", type=Path, required=True)
+    p.add_argument("--instance", required=True)
+    p.add_argument("--codex", required=True, help="Absolute path of the codex executable")
+    p.add_argument("--cwd", type=Path, required=True, help="Checkout the turn works in")
+    args = p.parse_args(argv)
+    if (not args.state_dir.is_absolute() or not args.state_dir.is_dir()
+            or any((d / ".git").exists() for d in (args.state_dir.resolve(), *args.state_dir.resolve().parents))):
+        p.error("--state-dir must be an existing absolute directory outside Git worktrees")
+    if not Path(args.codex).is_absolute() or not args.cwd.is_dir():
+        p.error("invalid --codex or --cwd")
+    status = run_cycle_once(args.state_dir.resolve(), args.instance, args.codex, str(args.cwd))
+    print(json.dumps({"status": status}))
+    return 0 if status in ("SUCCESS", "IDLE", "PAUSED", "BUSY") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
