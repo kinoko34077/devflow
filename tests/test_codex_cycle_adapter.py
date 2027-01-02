@@ -845,6 +845,16 @@ class CodexTickEntryTests(unittest.TestCase):
         self.assertNotIn(_AFTER_HOLD, self.calls[-1][-1])
         self.run_once("done")
         self.assertIn(_AFTER_HOLD, self.calls[-1][-1])
+        from tools.claude_cycle_adapter import _AFTER_FAILURE
+        state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        self.runner.cycle_command(self.state, "codex-main", "begin", run_id="manual-1",
+                                  generation=state["generation"])
+        state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        self.runner.cycle_command(self.state, "codex-main", "failure", run_id="manual-1",
+                                  generation=state["active"]["generation"])
+        self.run_once("done")
+        self.assertIn(_AFTER_FAILURE, self.calls[-1][-1])
+        self.assertNotIn(_AFTER_HOLD, self.calls[-1][-1])
 
     @unittest.skipIf(os.name == "nt", "Windows recovers only job-bound runs")
     def test_an_unproven_run_that_is_over_is_failed_and_the_next_one_starts(self):
