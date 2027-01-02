@@ -17,6 +17,11 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
+if __package__:
+    from .github_http_boundary import open_no_redirect
+else:
+    from github_http_boundary import open_no_redirect
+
 
 PLAN_MARKER_START = "<!-- DEVFLOW_GOAL_PLAN_V1_BEGIN -->"
 PLAN_MARKER_END = "<!-- DEVFLOW_GOAL_PLAN_V1_END -->"
@@ -300,7 +305,7 @@ def _parse_task_ref(task_ref: str) -> tuple[str, int] | None:
 
 
 def fetch_public_issue(repository: str, issue_number: int) -> dict[str, Any]:
-    """Read one public GitHub Issue anonymously; never uses a token or redirects off-host."""
+    """Read one public GitHub Issue anonymously; never uses a token or follows redirects."""
     if not isinstance(repository, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise PlanAssessmentError("SOURCE_UNAVAILABLE")
     if type(issue_number) is not int or issue_number < 1:
@@ -312,9 +317,8 @@ def fetch_public_issue(repository: str, issue_number: int) -> dict[str, Any]:
         "X-GitHub-Api-Version": "2022-11-28",
     })
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            final = urllib.parse.urlsplit(response.geturl())
-            if final.scheme != "https" or final.hostname != "api.github.com" or response.status != 200:
+        with open_no_redirect(request, timeout=10) as response:
+            if response.status != 200:
                 raise PlanAssessmentError("SOURCE_UNAVAILABLE")
             raw = response.read(1_000_001)
             if len(raw) > 1_000_000:
