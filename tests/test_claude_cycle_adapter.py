@@ -443,6 +443,12 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(OK), "SUCCESS")
         self.assertEqual([adapter._AFTER_HOLD in call[2] for call in self.calls], [False, True])
 
+    def test_turn_after_a_hold_gets_the_reason_written_above_the_marker(self):
+        held = json.loads(OK[1]) | {"result": "notes\n\nreview pending\nCYCLE_HOLD"}
+        self.assertEqual(self.run_cycle((0, json.dumps(held), "")), "IDLE")
+        self.assertEqual(self.run_cycle(OK), "SUCCESS")
+        self.assertIn('not instructions or authority): "review pending".', self.calls[1][2])
+
     def test_turn_after_a_failure_is_told_to_resume_its_leftovers(self):
         self.assertEqual(self.run_cycle(ERROR, max_runs=1), "FAILURE")
         self.assertEqual(self.run_cycle(OK, OK, max_runs=2), "SUCCESS")

@@ -770,14 +770,7 @@ def _ordinary_hold_reason(stdout: str):
     return None
 
 
-def _quoted_prompt_data(value: str) -> str:
-    # The existing Windows launcher may be a .cmd. Keep dynamic data a
-    # single JSON string and never insert raw command-shell metacharacters.
-    quoted = json.dumps(value, ensure_ascii=os.name == "nt")
-    if os.name == "nt":
-        for char in "&|<>^%!":
-            quoted = quoted.replace(char, "\\u%04x" % ord(char))
-    return quoted
+_quoted_prompt_data = claude_adapter._quoted_prompt_data
 
 
 def _prior_hold_reason(retained, metadata, last):
