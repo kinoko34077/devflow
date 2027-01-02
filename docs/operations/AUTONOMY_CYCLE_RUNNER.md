@@ -274,6 +274,28 @@ count and threshold then start over.
 
 ## Existing native Codex caller
 
+### Fixed job
+
+The shared `tick` can start Codex with a job like the Claude one:
+
+```json
+{"id": "codex-cycle", "enabled": true,
+ "schedule": {"type": "interval", "minutes": 3},
+ "cwd": "<source clone>", "timeout_minutes": 50,
+ "argv": ["<absolute python executable>", "-B", "-m", "tools.codex_cycle_adapter",
+          "--state-dir", "<absolute state directory>", "--instance", "codex-main",
+          "--codex", "<absolute codex executable>", "--cwd", "<absolute checkout the turn works in>"]}
+```
+
+Register `codex-main` as in Setup. One tick runs one `codex exec --json` turn.
+The turn can do only what that account's Codex configuration already allows
+(its default sandbox is read-only); this job adds no option. Each turn uses the
+subscription's allowance, so adding the job is the operator's decision. An
+unproven or interrupted turn stays reserved and later ticks answer `BUSY` until
+it is reconciled. A job added to the file is not evidence that it ran.
+
+### Manual lifecycle
+
 An already authorized Codex caller can use the same cycle instance lifecycle.
 There is no native Codex fixed job installed by this runbook. Check the actual
 existing subscription/usage allowance and exact model, genuine current task,

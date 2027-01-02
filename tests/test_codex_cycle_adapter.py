@@ -760,3 +760,40 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class CodexTickEntryTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from tools import local_autorunner as runner
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state, self.runner = Path(directory.name), runner
+        runner.cycle_command(self.state, "codex-main", "mode", participation="auto")
+        self.calls = []
+
+    def run_once(self, *answers, returncode=0):
+        import json
+        from tools import codex_cycle_adapter as adapter
+        queue = list(answers)
+
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            answer = queue.pop(0)
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"}]
+            if answer is not None:
+                rows += [{"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
+                         {"type": "turn.completed"}]
+            return returncode, "\n".join(json.dumps(row) for row in rows), ""
+
+        return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".", launch=launch)
+
+    def test_a_turn_is_launched_and_recorded(self):
+        self.assertEqual(self.run_once("done"), "SUCCESS")
+        self.assertEqual(self.calls[0][:3], ["/bin/codex", "exec", "--json"])
+        self.assertEqual(self.run_once("CYCLE_HOLD"), "IDLE")
+
+    def test_an_unproven_turn_stays_reserved_and_is_not_run_again(self):
+        self.assertEqual(self.run_once(None), "UNKNOWN")
+        self.assertEqual(self.run_once(), "BUSY")
+        self.assertEqual(len(self.calls), 1)
