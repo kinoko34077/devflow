@@ -133,7 +133,7 @@ loop, with a verified clean Codex review of the exact head, passed `verify` and
 `pr-owner-metadata`, and only adds or modifies Markdown under `docs/` or
 `features/`, or code the owner also admitted (2027-01-01): `tools/*.py` and
 `tests/test_*.py` that do not judge, merge, publish, authenticate or run in a
-workflow (see `_admitted` in that file). Just before merging, the helper resolves the review threads that
+workflow, nor a test that imports such a module (see `_admitted` in that file). Just before merging, the helper resolves the review threads that
 Codex opened, because its clean review of the head supersedes them; other
 threads stay and block the merge. The comparison uses the current `main` ref, not the
 PR's recorded base, and the helper judges again right before it writes. Gates and what they import, modules that workflows or procedure documents run, sensitively

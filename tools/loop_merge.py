@@ -73,7 +73,7 @@ def _protected(source=_SOURCE):
     return seen
 
 
-def _admitted(filename, protected):
+def _admitted(filename, protected, source=_SOURCE):
     """Whether the loop may merge a change to this file without another merger."""
     if filename.startswith(_ROOTS) and filename.endswith(".md"):
         return True
@@ -83,8 +83,12 @@ def _admitted(filename, protected):
     name = found.group(1) or found.group(2)
     # A test is as sensitive as the module it is named for, which must exist or
     # arrive with it; a new module must not shadow the standard library.
-    return not (name in protected or name == "__init__" or name in sys.stdlib_module_names
-                or _SENSITIVE.search(name))
+    if (name in protected or name == "__init__" or name in sys.stdlib_module_names
+            or _SENSITIVE.search(name)):
+        return False
+    # Whatever its own name, a test that imports a protected module guards it.
+    test = source / filename
+    return not (found.group(2) and test.is_file() and _imports(test) & protected)
 
 
 def _gh(argv):

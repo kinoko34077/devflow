@@ -88,9 +88,10 @@ class LoopMergeTests(unittest.TestCase):
     def test_code_is_admitted_unless_it_judges_publishes_or_runs_in_ci(self):
         protected = loop_merge._protected()
         admitted = lambda name: loop_merge._admitted(name, protected)
-        for name in ("docs/a.md", "tools/chat_worker_profile.py", "tests/test_chat_worker_profile.py"):
+        for name in ("docs/a.md", "tools/chat_worker_profile.py", "tests/test_boolean_fact_parser.py"):
             self.assertTrue(admitted(name), name)
-        for name in ("tools/loop_merge.py", "tools/review_readiness.py", "tests/test_loop_merge.py",
+        for name in ("tests/test_local_autorunner_cli.py",  # named otherwise, guards a gate
+                     "tools/loop_merge.py", "tools/review_readiness.py", "tests/test_loop_merge.py",
                      "tools/pr_scope_effect.py", "tools/reference_seed_provider.py",
                      "tools/kaep_discovery_reader.py", "tools/task_checkpoint_cursor_transport.py", "tools/bootstrap_token_probe.py", "tools/json.py",
                      "tools/__init__.py", "tools/diagnostics/a.py", "tests/helpers.py",
