@@ -740,7 +740,34 @@ def _final_message(raw):
             and row["item"].get("type") == "agent_message"][-1]
 
 
-def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, launch=None):
+def _refused_for_usage(retained):
+    """Whether the last turn was refused for the account's usage limit."""
+    try:
+        last = json.loads(retained.read_bytes().decode("utf-8").strip().splitlines()[-1])
+    except (OSError, UnicodeError, ValueError, IndexError, RecursionError):
+        return False
+    return (type(last) is dict and last.get("type") == "turn.failed"
+            and "usage limit" in json.dumps(last.get("error")).lower())
+
+
+def _usage_recovered(observation):
+    """Whether the status-only RPCs show ordinary, unpaid use is open again.
+
+    The refusal's own retry time carries no time zone, so it is not used.
+    """
+    if type(observation) is not tuple or type(observation[0]) is not dict:
+        return False
+    rate = observation[0]
+    limits = rate.get("rateLimits")
+    return (rate.get("ordinaryUsageAllowed") is True and type(limits) is dict
+            and type(limits.get("credits")) is dict
+            and limits["credits"].get("hasCredits") is False
+            and limits.get("spendControlReached") is False
+            and limits.get("rateLimitReachedType") is None)
+
+
+def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, launch=None,
+                   probe=None):
     """Run one turn of the shared cycle through `codex exec` and return its status.
 
     This is the entry a fixed AutoRunner job calls. What the turn may do is
@@ -778,6 +805,12 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
         if observed["state"]["mode"] != "auto":
             status = "PAUSED"
             return status
+        retained = state_dir / ("codex-" + instance + ".last-result.jsonl")
+        if ((observed["state"]["last"] or {}).get("outcome") == "FAILURE"
+                and _refused_for_usage(retained)
+                and not _usage_recovered((probe or _probe_native_status)(codex, Path(cwd)))):
+            status = "LIMITED"  # no model call, nothing reserved; a later tick checks again
+            return status
         if os.name != "nt":
             mark = _CYCLE_HELD
         else:
@@ -800,7 +833,6 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             returncode, stdout, stderr = (launch or _launch)([codex, "exec", "--json", instruction], cwd)
             raw = stdout.encode("utf-8")
             try:
-                retained = state_dir / ("codex-" + instance + ".last-result.jsonl")
                 retained.unlink(missing_ok=True)  # the writer only creates
                 _write_retained(retained, raw)
             except OSError:
@@ -890,7 +922,7 @@ def main(argv=None):
     status = run_cycle(args.state_dir.resolve(), args.instance, args.codex, str(args.cwd),
                        chain_seconds=args.chain_minutes * 60 if args.chain_minutes else None)
     print(json.dumps({"status": status}))
-    return 0 if status in ("SUCCESS", "IDLE", "PAUSED", "BUSY") else 1
+    return 0 if status in ("SUCCESS", "IDLE", "PAUSED", "BUSY", "LIMITED") else 1
 
 
 if __name__ == "__main__":
