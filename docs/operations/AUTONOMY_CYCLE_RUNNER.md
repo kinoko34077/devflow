@@ -212,9 +212,18 @@ python -B -m tools.local_autorunner cycle --state-dir <state> --instance claude-
 The job record holds only the exit code. The adapter's last status (for example
 `AUTH_BLOCKED`) and its time are in `claude-<instance>.last-status.json` in the
 state directory; a `BUSY` tick does not replace it.
-Exit 0 covers `SUCCESS`, `IDLE`, `PAUSED` and `BUSY`, so it does not show that
-a turn did any work. Success means the turn ended normally, not that the work
-was accepted.
+Exit 0 covers `SUCCESS`, `IDLE`, `PAUSED`, `BUSY` and `LIMITED`, so it does not
+show that a turn did any work. Success means the turn ended normally, not that
+the work was accepted.
+
+A Claude turn refused by the five-hour usage limit, with a verified stated
+reset time, is recorded as failed. Until that reset, ticks return `LIMITED`
+without a login check or model launch; afterwards the next eligible scheduled
+tick can resume under the existing auth and model checks. If the reset evidence
+cannot be saved, only that instance is switched to `manual`; set `auto` again
+by hand when appropriate. If the refused turn used a model other than the pinned
+one, the instance is switched to `manual` and returns `MODEL_MISMATCH`.
+Other limit messages are ordinary failures.
 
 `--participation manual` or `stopped` prevents the next run. It does not
 interrupt a running one.
