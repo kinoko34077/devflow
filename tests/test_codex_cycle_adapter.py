@@ -813,6 +813,27 @@ class CodexTickEntryTests(unittest.TestCase):
         state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
         self.assertEqual(state["last"]["kind"], "REASSESS")
 
+    def test_chain_reassesses_a_failed_linear_turn_once(self):
+        import json
+        from tools import codex_cycle_adapter as adapter
+        # None is a failed turn. A successful reassessment does not widen again.
+        answers = iter((None, "done", None))
+
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            answer = next(answers)
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"}]
+            if answer is None:
+                rows.append({"type": "turn.failed", "error": {"message": "broken"}})
+            else:
+                rows += [{"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
+                         {"type": "turn.completed"}]
+            return int(answer is None), "\n".join(json.dumps(row) for row in rows), ""
+
+        self.assertEqual(adapter.run_cycle(self.state, "codex-main", "/bin/codex", ".",
+                                           chain_seconds=60, launch=launch), "FAILURE")
+        self.assertEqual(len(self.calls), 3)
+
     def test_chain_respects_stop_before_next_turn(self):
         import json
         from tools import codex_cycle_adapter as adapter
