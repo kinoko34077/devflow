@@ -22,9 +22,15 @@ Scheduled Task use and continuous operation are not verified.
   "timeout_minutes": 50,
   "argv": ["<absolute python executable>", "-B", "-m", "tools.claude_cycle_adapter",
            "--state-dir", "<absolute state directory>", "--instance", "claude-main",
-           "--claude", "<absolute claude executable>", "--cwd", "<absolute checkout the turn works in>"]
+           "--claude", "<absolute claude executable>", "--cwd", "<absolute checkout the turn works in>",
+           "--github-repo", "kinoko34077/devflow"]
 }]}
 ```
+
+Without `--github-repo` a turn cannot read or write GitHub, so nothing it does
+leaves the machine (see below for what it allows). The turn's checkout must be
+a different one from the checkout that runs the adapter, or the turn is not
+offered the merge command.
 
 2. Validate, then register the instance. Run from the devflow checkout.
 
