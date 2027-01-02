@@ -865,7 +865,11 @@ def run_cycle(state_dir: Path, instance: str, codex: str, cwd: str, *, chain_sec
         if deadline is None or status not in ("SUCCESS", "IDLE") or time.monotonic() >= deadline:
             return status
         if status == "SUCCESS":
-            widened = False
+            # Only linear work renews the wider look: a reassessment that
+            # succeeds between two holds would otherwise repeat until the deadline.
+            if widened:
+                last = runner.cycle_command(state_dir, instance, "status").get("state", {}).get("last")
+                widened = (last or {}).get("kind") != "LINEAR"
             continue
         # An idle linear turn gets one wider reassessment. Never alter another
         # caller's active reservation or repeatedly reassess an idle review.
