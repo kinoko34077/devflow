@@ -1072,6 +1072,24 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertEqual(rows[0]["head_freshness"], "NOT_REVALIDATED")
         self.assertTrue(result["has_unknown_work"])
 
+    def test_workspace_original_bound_counts_utf8_text_not_escapes_or_metadata(self):
+        root = message(issue=22)
+        self.index_mock.return_value = demo_index((22, 31, root))
+        # About 2.4 MiB as UTF-8; above the 4 MiB parser bound if \u-escaped.
+        discussion = issue_comment(32, "あ" * 800_000)
+        # Unused REST metadata must not consume the bound either.
+        discussion["reactions"] = {"unused": "x" * (3 * 1024 * 1024)}
+        reader = fixture_reader(
+            [unclassified_issue(22)],
+            comments={(REPO, 22): [issue_comment(31, root), discussion]},
+        )
+        result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+            "demo", recipient="claude-code", include_recent_kaep=True)
+        messages = result["sections"]["messages"]
+        self.assertEqual([r["source_message_id"] for r in messages["entries"]],
+                         [root["message_id"]])
+        self.assertNotIn("MAILBOX_TOO_LARGE", str(messages["recent_discovery"]))
+
     def test_workspace_indexed_original_failure_preserves_independent_recent_request(self):
         old = message(issue=22)
         newer = message(issue=23)
