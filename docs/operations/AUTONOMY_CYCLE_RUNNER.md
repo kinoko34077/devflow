@@ -288,7 +288,7 @@ The shared `tick` can start Codex with a job like the Claude one:
           "--chain-minutes", "20"]}
 ```
 
-As for Claude, a turn that follows a hold or a known failure is told so. Register `codex-main` as in Setup. Without `--chain-minutes`, one tick runs one `codex exec --json` turn. With it, known successful turns continue immediately within the selected start window. An idle linear turn requests one reassessment; an idle reassessment, failure, unknown result, stop or busy state ends the chain. The window never interrupts an active turn. Choose a window well below the job timeout: the final turn can still be killed by that timeout. Enable only within the existing usage authorization.
+As for Claude, a turn that follows a hold or a known failure is told so. After a turn refused for the account's usage limit, ticks start nothing for 30 minutes (status `LIMITED`), then try once again. Register `codex-main` as in Setup. Without `--chain-minutes`, one tick runs one `codex exec --json` turn. With it, known successful turns continue immediately within the selected start window. An idle linear turn requests one reassessment; an idle reassessment, failure, unknown result, stop or busy state ends the chain. The window never interrupts an active turn. Choose a window well below the job timeout: the final turn can still be killed by that timeout. Enable only within the existing usage authorization.
 The turn can do only what that account's Codex configuration already allows
 (its default sandbox is read-only); this job adds no option. Each turn uses the
 subscription's allowance, so adding the job is the operator's decision. A turn

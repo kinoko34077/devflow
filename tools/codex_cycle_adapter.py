@@ -740,6 +740,24 @@ def _final_message(raw):
             and row["item"].get("type") == "agent_message"][-1]
 
 
+_LIMIT_WAIT_SECONDS = 30 * 60
+
+
+def _recently_limited(retained):
+    """Whether the last turn was just refused for the account's usage limit.
+
+    The refusal's retry time carries no time zone, so it is not parsed.
+    """
+    try:
+        if time.time() - retained.stat().st_mtime >= _LIMIT_WAIT_SECONDS:
+            return False
+        last = json.loads(retained.read_bytes().decode("utf-8").strip().splitlines()[-1])
+    except (OSError, UnicodeError, ValueError, IndexError, RecursionError):
+        return False
+    return (type(last) is dict and last.get("type") == "turn.failed"
+            and "usage limit" in json.dumps(last.get("error")).lower())
+
+
 def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, launch=None):
     """Run one turn of the shared cycle through `codex exec` and return its status.
 
@@ -778,6 +796,11 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
         if observed["state"]["mode"] != "auto":
             status = "PAUSED"
             return status
+        retained = state_dir / ("codex-" + instance + ".last-result.jsonl")
+        if ((observed["state"]["last"] or {}).get("outcome") == "FAILURE"
+                and _recently_limited(retained)):
+            status = "LIMITED"  # nothing reserved; a later tick tries again
+            return status
         if os.name != "nt":
             mark = _CYCLE_HELD
         else:
@@ -800,7 +823,6 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             returncode, stdout, stderr = (launch or _launch)([codex, "exec", "--json", instruction], cwd)
             raw = stdout.encode("utf-8")
             try:
-                retained = state_dir / ("codex-" + instance + ".last-result.jsonl")
                 retained.unlink(missing_ok=True)  # the writer only creates
                 _write_retained(retained, raw)
             except OSError:
@@ -890,7 +912,7 @@ def main(argv=None):
     status = run_cycle(args.state_dir.resolve(), args.instance, args.codex, str(args.cwd),
                        chain_seconds=args.chain_minutes * 60 if args.chain_minutes else None)
     print(json.dumps({"status": status}))
-    return 0 if status in ("SUCCESS", "IDLE", "PAUSED", "BUSY") else 1
+    return 0 if status in ("SUCCESS", "IDLE", "PAUSED", "BUSY", "LIMITED") else 1
 
 
 if __name__ == "__main__":

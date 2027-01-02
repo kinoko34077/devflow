@@ -841,6 +841,27 @@ class CodexTickEntryTests(unittest.TestCase):
         retained = (self.state / "codex-codex-main.last-result.jsonl").read_text(encoding="utf-8")
         self.assertIn("CYCLE_HOLD", retained)  # the latest turn, not the first
 
+    def test_a_usage_limit_is_waited_out_without_reserving(self):
+        from tools import codex_cycle_adapter as adapter
+
+        def limited(argv, cwd):
+            self.calls.append(argv)
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+                    {"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}]
+            return 1, "\n".join(map(json.dumps, rows)), ""
+
+        def once():
+            return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".", launch=limited)
+
+        self.assertEqual(once(), "FAILURE")
+        self.assertEqual(once(), "LIMITED")
+        self.assertEqual(len(self.calls), 1)
+        retained = self.state / "codex-codex-main.last-result.jsonl"
+        old = retained.stat().st_mtime - adapter._LIMIT_WAIT_SECONDS
+        os.utime(retained, (old, old))
+        self.assertEqual(once(), "FAILURE")
+        self.assertEqual(len(self.calls), 2)
+
     def test_the_next_turn_is_told_of_a_hold(self):
         from tools.claude_cycle_adapter import _AFTER_HOLD
         self.run_once("CYCLE_HOLD")
