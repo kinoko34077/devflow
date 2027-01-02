@@ -826,6 +826,73 @@ def _prior_usage_evidence(retained, metadata, last):
     return True, None
 
 
+def read_ordinary_result(state_dir: Path, instance: str, *, run_id: str, generation: int):
+    """Read the current ordinary native result, never launch, publish or authorize.
+
+    This is not the immutable authorized-source attempt reader: ordinary
+    turns retain only the latest stdout and its matching local metadata.
+    Repeated reads have no effect; stale/active/unknown results have no body.
+    """
+    unknown = {"status": "UNKNOWN", "body_available": False}
+    runner.validate_cycle_instance(instance)
+    if not isinstance(run_id, str) or not run_id or type(generation) is not int or generation < 1:
+        return unknown
+    state_dir = state_dir.resolve()
+    lock_path = state_dir / ("codex-" + instance + ".lock")
+    try:
+        # Reading an unregistered actor must not create a lock/registry.
+        for existing in (lock_path, state_dir / "state.lock", state_dir / "state.json"):
+            info = existing.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size == 0
+                    or (os.name == "posix" and info.st_uid != os.getuid())):
+                return unknown
+        lock = runner.acquire(lock_path)
+    except OSError:
+        return unknown
+    if lock is None:
+        return {"status": "BUSY", "body_available": False}
+    try:
+        observed = runner.cycle_command(state_dir, instance, "status", lock_timeout=5)
+        state = observed.get("state") or {}
+        last = state.get("last") or {}
+        if (observed.get("status") != "OBSERVED" or state.get("active") is not None
+                or last.get("run_id") != run_id or last.get("generation") != generation):
+            return unknown
+        identity = {"run_id": run_id, "generation": generation, "observed_outcome": last["outcome"]}
+        if last["outcome"] in ("IDLE", "FAILURE"):
+            return {"status": "TERMINAL_STATUS_ONLY", "body_available": False, **identity}
+        if last["outcome"] != "SUCCESS":
+            return unknown
+        prefix = "codex-" + instance + ".last-result"
+        receipt = json.loads(_read_attempt_file(state_dir / (prefix + ".json")))
+        if (type(receipt) is not dict
+                or set(receipt) != {"run_id", "generation", "stdout_sha256", "outcome"}
+                or receipt["run_id"] != run_id or type(receipt["generation"]) is not int
+                or receipt["generation"] != generation or receipt["outcome"] != "SUCCESS"):
+            return {**unknown, **identity}
+        raw = _read_attempt_file(state_dir / (prefix + ".jsonl"))
+        digest = hashlib.sha256(raw).hexdigest()
+        if receipt["stdout_sha256"] != digest or native_outcome(raw, 0) != "success":
+            return {**unknown, **identity}
+        # Native classification above has already established one complete
+        # turn with a final agent message. No tool result is returned.
+        for line in reversed(raw.splitlines()):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            item = row.get("item")
+            if (row.get("type") == "item.completed" and type(item) is dict
+                    and item.get("type") == "agent_message"):
+                return {"status": "RETAINED_ORDINARY_RESULT", "body_available": True,
+                        **identity, "stdout_sha256": digest, "final_message": item["text"],
+                        "can_authorize_execution": False}
+        return {**unknown, **identity}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return unknown
+    finally:
+        runner.release(lock)
+
+
 def _usage_reset_at(observation, now):
     """Use an explicit future reset of the provider's exhausted windows only.
 
@@ -979,6 +1046,11 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
                     runner.save(metadata, {"run_id": run_id, "generation": generation,
                                            "stdout_sha256": hashlib.sha256(raw).hexdigest(),
                                            "reset_at": None})
+                elif event == "success":
+                    # Same ordinary last-result receipt; no new ledger.
+                    runner.save(metadata, {"run_id": run_id, "generation": generation,
+                                           "stdout_sha256": hashlib.sha256(raw).hexdigest(),
+                                           "outcome": "SUCCESS"})
                 elif event == "idle":
                     reason = _ordinary_hold_reason(stdout)
                     if reason is not None:
@@ -1064,7 +1136,26 @@ def run_cycle(state_dir: Path, instance: str, codex: str, cwd: str, *, chain_sec
             return status
 
 
+def _read_result_main(argv):
+    p = argparse.ArgumentParser(description="Read the current ordinary Codex result without executing")
+    p.add_argument("--state-dir", type=Path, required=True)
+    p.add_argument("--instance", required=True)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--generation", type=int, required=True)
+    args = p.parse_args(argv)
+    if (not args.state_dir.is_absolute() or not args.state_dir.is_dir()
+            or any((d / ".git").exists() for d in (args.state_dir.resolve(), *args.state_dir.resolve().parents))):
+        p.error("--state-dir must be an existing absolute directory outside Git worktrees")
+    result = read_ordinary_result(args.state_dir, args.instance,
+                                  run_id=args.run_id, generation=args.generation)
+    print(json.dumps(result))
+    return 0 if result["status"] in ("RETAINED_ORDINARY_RESULT", "TERMINAL_STATUS_ONLY") else 1
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "read-result":
+        return _read_result_main(argv[1:])
     p = argparse.ArgumentParser(description="Run one shared-cycle turn through codex exec")
     p.add_argument("--state-dir", type=Path, required=True)
     p.add_argument("--instance", required=True)
