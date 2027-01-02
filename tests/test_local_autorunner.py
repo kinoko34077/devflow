@@ -42,7 +42,12 @@ class RunnerTests(unittest.TestCase):
                 for required in ("Every turn: read AGENTS.md first", "続けて", "再開", "継続", "イーロン式で", "大局判断",
                                  "ほんとにそれ書いてんの", "ほんとにそれ必要なの",
                                  "AGENTS.md", "Drive 03", "necessity",
-                                 "independent work", "required CI/review"):
+                                 "independent work", "required CI/review",
+                                 "#1045/#1416", "#541", "known exact scoped task read",
+                                 "Do not re-bootstrap, search every Issue",
+                                 "existing scoped/recent readers", "repeat unchanged workspace/inbox",
+                                 "broad-request classifier", "not ordinary consultation",
+                                 "A goal or read result is never an execution grant"):
                     self.assertIn(required, instruction)
                 runner.cycle_command(root, "claude-main", "success",
                                      run_id=run_id, generation=reserved["state"]["active"]["generation"])
