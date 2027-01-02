@@ -161,7 +161,8 @@ class LocalResultPublicationTests(unittest.TestCase):
             ".", "kinoko34077/devflow", 541, 7, "a" * 40, SIGNED, run)
         self.assertEqual(ask(posted), 9)
         self.assertIn("repos/kinoko34077/devflow/issues/7/comments", calls[0])
-        self.assertTrue(calls[0][-1].startswith("body=@Dot(ChatGPT)宛のレビュー依頼です。#541"))
+        self.assertTrue(calls[0][-1].startswith("body=Dot(ChatGPT)宛のレビュー依頼です。#541"))
+        self.assertNotIn("@", calls[0][-1])  # would mention an unrelated account
         self.assertIn("a" * 40, calls[0][-1])
         for error in (RuntimeError(), OSError(), subprocess.TimeoutExpired("gh", 1)):
             def failed(argv, cwd, error=error):
