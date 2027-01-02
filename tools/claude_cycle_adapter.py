@@ -461,11 +461,16 @@ def _held(response):
 
 
 def _hold_reason(response):
-    """The one-line reason written above the hold marker, or None."""
+    """The reason written above the hold marker as one line, or None.
+
+    A model does not always keep to one line; dropping the rest lost owner
+    dispositions and the next turn rebuilt settled work (#541).
+    """
     if not _held(response):
         return None
     parts = [line.strip() for line in response.splitlines() if line.strip()]
-    return parts[0] if len(parts) == 2 and not _held(parts[0]) else None
+    reason = " ".join(parts[:-1])
+    return reason if reason and not _held(reason) else None
 
 
 def _quoted_prompt_data(value: str) -> str:

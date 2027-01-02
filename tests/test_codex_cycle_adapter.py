@@ -1320,10 +1320,11 @@ class CodexTickEntryTests(unittest.TestCase):
         self.assertNotIn(reason, self.calls[-1][-1])
         self.assertNotIn("different result", self.calls[-1][-1])
 
-    def test_multiline_or_unbound_hold_does_not_supply_instructions(self):
-        self.run_once("line one\nline two\nCYCLE_HOLD")
+    def test_multiline_hold_is_kept_as_data_and_unbound_hold_is_not(self):
+        self.run_once("line one\n\nline two\nCYCLE_HOLD")
         self.assertEqual(self.run_once("done"), "SUCCESS")
-        self.assertNotIn("line one", self.calls[-1][-1])
+        self.assertIn(json.dumps("line one line two"), self.calls[-1][-1])
+        self.assertNotIn("\n", self.calls[-1][-1])
         self.run_once("old receipt\nCYCLE_HOLD")
         meta = self.state / "codex-codex-main.last-result.json"
         receipt = json.loads(meta.read_text())
