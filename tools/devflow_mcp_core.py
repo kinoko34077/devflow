@@ -1809,10 +1809,26 @@ class DevflowService:
             work_status=work_status,
         )
 
+    def _read_mailbox_comments(
+        self, repository: str, number: int, extra: list[int],
+    ) -> list[dict[str, Any]]:
+        """One Issue read charged to this call's shared over-500 allowance."""
+        bound = agent_inbox.MAX_ISSUE_COMMENTS + extra[0]
+        rows = self.reader.list_issue_comments(
+            repository, number, max_comments=bound)
+        extra[0] -= max(0, min(len(rows), bound) - agent_inbox.MAX_ISSUE_COMMENTS)
+        if len(rows) > bound:
+            # Truncated history is never parsed as a complete mailbox.
+            raise DevflowMCPError(
+                "Issue comment bound exceeded.",
+                reason_code="ISSUE_COMMENTS_LIMIT")
+        return rows
+
     def _agent_inbox_from_work_view(
         self, view: dict[str, Any], *, recipient: str,
         limit: int, offset: int, work_status: str | None,
         observed_comments: dict[tuple[str, int], list[dict[str, Any]] | DevflowMCPError | None] | None = None,
+        extra: list[int] | None = None,
     ) -> dict[str, Any]:
         """Reuse the live work view and, when supplied, this call's comment reads."""
         selected = agent_inbox.select_task_records(
@@ -1820,6 +1836,8 @@ class DevflowService:
             offset=offset, work_status=work_status)
         comments_by_issue: dict[int, list[dict[str, Any]]] = {}
         errors_by_issue: dict[int, str] = {}
+        if extra is None:
+            extra = [agent_inbox.MAX_CALL_EXTRA_COMMENTS]
         if (selected["source_status"] == "AVAILABLE"
                 and selected["source_freshness"] == "CURRENT"):
             for record in selected["selected"]:
@@ -1832,11 +1850,13 @@ class DevflowService:
                     if observed is not None:
                         comments_by_issue[number] = observed
                     else:
-                        comments_by_issue[number] = self.reader.list_issue_comments(
-                            selected["repository"], number,
-                            max_comments=agent_inbox.MAX_ISSUE_COMMENTS)
-                except DevflowMCPError:
-                    errors_by_issue[number] = "GITHUB_COMMENT_READ_FAILED"
+                        comments_by_issue[number] = self._read_mailbox_comments(
+                            selected["repository"], number, extra)
+                except DevflowMCPError as exc:
+                    errors_by_issue[number] = (
+                        exc.reason_code
+                        if exc.reason_code == "ISSUE_COMMENTS_LIMIT"
+                        else "GITHUB_COMMENT_READ_FAILED")
         return agent_inbox.build_agent_inbox(
             view, recipient=recipient, comments_by_issue=comments_by_issue,
             errors_by_issue=errors_by_issue, limit=limit, offset=offset,
@@ -1845,6 +1865,7 @@ class DevflowService:
     def _workspace_recent_kaep(
         self, repository: str, recipient: str,
         *, observed_comments: dict[tuple[str, int], list[dict[str, Any]] | DevflowMCPError | None] | None = None,
+        extra: list[int] | None = None,
     ) -> dict[str, Any]:
         """One selected-repository B6 union of untrusted index + fresh hints.
 
@@ -1853,18 +1874,20 @@ class DevflowService:
         If that index is absent, preserve the existing live-only route but
         report partial/unknown coverage instead of silently dropping requests.
         """
+        if extra is None:
+            extra = [agent_inbox.MAX_CALL_EXTRA_COMMENTS]
+
         def original_comments(repo: str, number: int) -> str:
             key = (repo, number)
             try:
-                rows = self.reader.list_issue_comments(
-                    repo, number, max_comments=agent_inbox.MAX_ISSUE_COMMENTS,
-                )
+                rows = self._read_mailbox_comments(repo, number, extra)
             except DevflowMCPError as exc:
                 # A known rate limit is already an observation of this exact
                 # shared read. Do not immediately repeat it through Inbox.
                 # Other transient failures retain the existing recovery path.
                 if (observed_comments is not None and key in observed_comments
-                        and exc.reason_code in {"GITHUB_HTTP_403_RATE_LIMIT", "GITHUB_HTTP_429"}):
+                        and exc.reason_code in {"GITHUB_HTTP_403_RATE_LIMIT", "GITHUB_HTTP_429",
+                                                "ISSUE_COMMENTS_LIMIT"}):
                     observed_comments[key] = exc
                 # B6 isolates original-source failure through InvalidMessage;
                 # do not discard unrelated verified recipient requests.
@@ -1881,6 +1904,10 @@ class DevflowService:
             slim = []
             for row in rows:
                 item = {name: row[name] for name in ("id", "body", "user") if name in row}
+                # Ordinary discussion is never decoded; keep only its identity.
+                if (type(item.get("body")) is str
+                        and not agent_inbox.has_kaep_marker(item["body"])):
+                    item["body"] = ""
                 user = item.get("user")
                 if type(user) is dict:
                     item["user"] = {
@@ -2268,6 +2295,8 @@ class DevflowService:
         observed_comments: dict[tuple[str, int], list[dict[str, Any]] | DevflowMCPError | None] | None = None
         recent: dict[str, Any] | None = None
         recent_discovery: dict[str, Any] | None = None
+        # B6 originals and Inbox mailboxes share one over-500 read allowance.
+        extra = [agent_inbox.MAX_CALL_EXTRA_COMMENTS]
         if include_recent_kaep:
             selected = agent_inbox.select_task_records(
                 view, recipient=recipient, limit=limit, offset=offset,
@@ -2288,7 +2317,7 @@ class DevflowService:
             try:
                 recent = self._workspace_recent_kaep(
                     view["repository"], recipient,
-                    observed_comments=observed_comments,
+                    observed_comments=observed_comments, extra=extra,
                 )
             except (DevflowMCPError, kaep_live_delta_view.InvalidMessage,
                     TypeError, ValueError, KeyError):
@@ -2297,6 +2326,7 @@ class DevflowService:
         inbox = self._agent_inbox_from_work_view(
             view, recipient=recipient, limit=limit, offset=offset,
             work_status=work_status, observed_comments=observed_comments,
+            extra=extra,
         )
         current = (
             view["source_status"] == "AVAILABLE"

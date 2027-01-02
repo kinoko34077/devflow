@@ -890,7 +890,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         rows = [issue_comment(11, root)] + [
             {"id": n + 100, "body": "ordinary discussion",
              "user": {"id": 79015263, "login": OWNER}}
-            for n in range(agent_inbox.MAX_ISSUE_COMMENTS)
+            for n in range(agent_inbox.MAX_STORED_ISSUE_COMMENTS)
         ]
         reader = fixture_reader([task()], comments={(REPO, 21): rows})
         result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
@@ -902,6 +902,43 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         self.assertIsNone(section["entries"])
         self.assertTrue(result["has_unknown_work"])
         self.assertFalse(result["can_authorize_execution"])
+
+    def test_call_shares_one_over_500_read_allowance_across_issues(self):
+        def mailbox(number, prose):
+            return [issue_comment(number, message(issue=number))] + [
+                {"id": number * 10000 + n, "body": "ordinary discussion",
+                 "user": {"id": 79015263, "login": OWNER}}
+                for n in range(prose)
+            ]
+
+        self.index_mock.return_value = demo_index()
+        sizes = {21: 1199, 22: 1199, 23: 1199, 24: 0}
+        for include_recent in (False, True):
+            with self.subTest(include_recent=include_recent):
+                reader = fixture_reader(
+                    [task(number) for number in sizes],
+                    comments={(REPO, number): mailbox(number, prose)
+                              for number, prose in sizes.items()})
+                original = reader.list_issue_comments
+                bounds = {}
+
+                def observed(repository, number, *, max_comments=None):
+                    bounds[number] = max_comments
+                    return original(repository, number, max_comments=max_comments)
+
+                reader.list_issue_comments = observed
+                result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
+                    "demo", recipient="claude-code",
+                    include_recent_kaep=include_recent)
+                # Read order decides which large mailbox stays unknown; the
+                # cumulative excess never exceeds the allowance.
+                self.assertEqual(sorted(bounds[n] for n in (21, 22, 23)),
+                                 [600, 1300, 2000])
+                section = result["sections"]["messages"]
+                self.assertEqual(section["task_cohort_status"], "PARTIAL")
+                found = {row["source_message_id"] for row in section["entries"]}
+                self.assertEqual(len(found), 3)
+                self.assertIn(message(issue=24)["message_id"], found)
 
     def test_workspace_b6_finds_strict_non_task_recipient_root_without_promotion(self):
         reader = fixture_reader(
@@ -2387,8 +2424,17 @@ class AgentInboxProjectionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     agent_inbox.select_task_records(view, **options)
 
+    def test_ordinary_discussion_does_not_consume_the_mail_bound(self):
+        rows = [{"id": i + 1, "body": "prose"}
+                for i in range(agent_inbox.MAX_ISSUE_COMMENTS + 1)]
+        self.assertFalse(agent_inbox.mailbox_over_limit(rows))
+        body = issue_comment(1, message())["body"]
+        self.assertTrue(agent_inbox.mailbox_over_limit(
+            [{**row, "body": body} for row in rows]))
+
     def test_excessive_comment_history_is_unknown(self):
-        rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}} for i in range(501)]
+        rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}}
+                for i in range(agent_inbox.MAX_STORED_ISSUE_COMMENTS + 1)]
         result = agent_inbox.build_agent_inbox(
             fake_work_view([task()]), recipient="claude-code",
             comments_by_issue={21: rows})

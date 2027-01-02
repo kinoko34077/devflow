@@ -178,7 +178,7 @@ class ExactSourceBindingTests(unittest.TestCase):
         if url == f"{base}/issues/{ISSUE}":
             return self.issue
         if url.startswith(f"{base}/issues/{ISSUE}/comments?"):
-            # Match the existing paginated reader, including its 501-comment bound.
+            # Match the existing paginated reader, including its bounded read.
             from urllib.parse import parse_qs, urlsplit
             query = parse_qs(urlsplit(url).query)
             page, size = int(query["page"][0]), int(query["per_page"][0])
@@ -337,7 +337,8 @@ class ExactSourceBindingTests(unittest.TestCase):
             ([comment(11, self.original), comment(12, dict(ack, in_reply_to="msg_missing"))],
              "UNKNOWN_PARENT"),
             ([{"id": n, "body": "ordinary", "user": {"login": OWNER, "id": 79015263}}
-              for n in range(1, 502)], "ISSUE_COMMENTS_LIMIT"),
+              for n in range(1, agent_inbox.MAX_STORED_ISSUE_COMMENTS + 2)],
+             "ISSUE_COMMENTS_LIMIT"),
         ):
             with self.subTest(code=code):
                 self.comments = comments
