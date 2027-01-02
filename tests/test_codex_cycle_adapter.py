@@ -1027,6 +1027,99 @@ class CodexTickEntryTests(unittest.TestCase):
         self.assertEqual(adapter._prior_usage_evidence(
             raw, meta, {"run_id": "old", "generation": 1})[1]["reset_at"], 999)
 
+    def test_ordinary_result_read_returns_only_exact_current_final_without_effect(self):
+        from tools import codex_cycle_adapter as adapter
+        final = "Ordinary native stdout is retained; status alone does not deliver advice. 日本語"
+        self.assertEqual(self.run_once(final), "SUCCESS")
+        state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        last = state["last"]
+        raw = self.state / "codex-codex-main.last-result.jsonl"
+        meta = self.state / "codex-codex-main.last-result.json"
+        receipt = json.loads(meta.read_text())
+        self.assertEqual(receipt, {"run_id": last["run_id"], "generation": last["generation"],
+                                   "stdout_sha256": hashlib.sha256(raw.read_bytes()).hexdigest(),
+                                   "outcome": "SUCCESS"})
+        before = {p.name: p.read_bytes() for p in self.state.iterdir() if p.is_file()}
+        kw = {"run_id": last["run_id"], "generation": last["generation"]}
+        result = adapter.read_ordinary_result(self.state, "codex-main", **kw)
+        self.assertEqual(result["status"], "RETAINED_ORDINARY_RESULT")
+        self.assertEqual(result["final_message"], final)
+        self.assertFalse(result["can_authorize_execution"])
+        self.assertEqual(adapter.read_ordinary_result(self.state, "codex-main", **kw), result)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.state.iterdir() if p.is_file()})
+        out = subprocess.check_output([sys.executable, "-B", "-m", "tools.codex_cycle_adapter",
+            "read-result", "--state-dir", str(self.state), "--instance", "codex-main",
+            "--run-id", kw["run_id"], "--generation", str(kw["generation"])], text=True)
+        self.assertEqual(json.loads(out), result)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_ordinary_result_never_returns_tool_outputs(self):
+        from tools import codex_cycle_adapter as adapter
+        def launch(argv, cwd):
+            rows = [{"type": "thread.started", "thread_id": "native"},
+                    {"type": "turn.started"},
+                    {"type": "item.completed", "item": {"type": "mcp_tool_call",
+                                                         "result": "fixture tool output not for handoff"}},
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": "advice only"}},
+                    {"type": "turn.completed"}]
+            return 0, "\n\n".join(map(json.dumps, rows)), ""
+        self.assertEqual(adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".", launch=launch), "SUCCESS")
+        last = self.runner.cycle_command(self.state, "codex-main", "status")["state"]["last"]
+        result = adapter.read_ordinary_result(self.state, "codex-main",
+            run_id=last["run_id"], generation=last["generation"])
+        self.assertEqual(result["final_message"], "advice only")
+        self.assertNotIn("fixture tool output", json.dumps(result))
+
+    def test_ordinary_result_rejects_unbound_stale_corrupt_or_active(self):
+        from tools import codex_cycle_adapter as adapter
+        self.run_once("known result")
+        old = self.runner.cycle_command(self.state, "codex-main", "status")["state"]["last"]
+        kw = {"run_id": old["run_id"], "generation": old["generation"]}
+        raw = self.state / "codex-codex-main.last-result.jsonl"
+        meta = self.state / "codex-codex-main.last-result.json"
+        original_raw, original_meta = raw.read_bytes(), meta.read_bytes()
+        def read(**overrides):
+            return adapter.read_ordinary_result(self.state, "codex-main", **{**kw, **overrides})
+        def absent(result):
+            self.assertFalse(result["body_available"])
+            self.assertNotIn("final_message", result)
+        absent(read(run_id="other"))
+        absent(read(generation=old["generation"]+1))
+        meta.unlink(); absent(read())
+        meta.write_bytes(original_meta);raw.write_bytes(events("different"));absent(read())
+        raw.write_bytes(original_raw);meta.write_text("invalid");absent(read())
+        meta.write_bytes(original_meta)
+        current = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        self.runner.cycle_command(self.state, "codex-main", "begin", run_id="next",
+                                  generation=current["generation"])
+        absent(read())
+
+    def test_ordinary_result_idle_and_failure_are_status_only(self):
+        from tools import codex_cycle_adapter as adapter
+        self.run_once("nothing eligible\nCYCLE_HOLD")
+        state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        last = state["last"]
+        result = adapter.read_ordinary_result(self.state, "codex-main",
+            run_id=last["run_id"], generation=last["generation"])
+        self.assertEqual(result["status"], "TERMINAL_STATUS_ONLY")
+        self.assertEqual(result["observed_outcome"], "IDLE")
+        self.assertFalse(result["body_available"])
+        start = self.runner.cycle_command(self.state, "codex-main", "begin", run_id="failed",
+                                         generation=state["generation"])
+        gen = start["state"]["active"]["generation"]
+        self.runner.cycle_command(self.state, "codex-main", "failure", run_id="failed", generation=gen)
+        fail = adapter.read_ordinary_result(self.state, "codex-main", run_id="failed", generation=gen)
+        self.assertEqual(fail["status"], "TERMINAL_STATUS_ONLY")
+        self.assertEqual(fail["observed_outcome"], "FAILURE")
+        self.assertNotIn("final_message", fail)
+
+    def test_ordinary_result_unregistered_read_creates_nothing(self):
+        from tools import codex_cycle_adapter as adapter
+        before = list(self.state.iterdir())
+        result = adapter.read_ordinary_result(self.state, "another", run_id="missing", generation=1)
+        self.assertEqual(result, {"status": "UNKNOWN", "body_available": False})
+        self.assertEqual(before, list(self.state.iterdir()))
+
     def test_the_next_turn_is_told_of_a_hold(self):
         from tools.claude_cycle_adapter import _AFTER_HOLD
         self.run_once("CYCLE_HOLD")
