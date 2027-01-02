@@ -76,7 +76,7 @@ class LoopMergeTests(unittest.TestCase):
         cases = [
             {"ready": False}, {"matched": None}, {"check": "failure"},
             {"comparison_base": "c" * 40}, {"mains": ("",)},
-            {"files": (".github/workflows/x.yml",)}, {"files": ("tools/a.py",)}, {"files": ("tests/test_a.py",)}, {"status": "renamed"}, {"mode": "120000"},
+            {"files": (".github/workflows/x.yml",)}, {"files": ("tools/loop_merge.py",)}, {"files": ("tests/test_loop_merge.py",)}, {"status": "renamed"}, {"mode": "120000"},
             {"pull": pr(body=SIGNED.replace("claude-main", "claude-other"))},
             {"pull": pr(draft=True)}, {"pull": pr(body="unsigned")},
         ]
@@ -84,6 +84,18 @@ class LoopMergeTests(unittest.TestCase):
             with self.subTest(case=str(case)):
                 outcome, merged = self.run_merge(**case)
                 self.assertEqual((outcome["verdict"], merged), ("BLOCK", []))
+
+    def test_code_is_admitted_unless_it_judges_publishes_or_runs_in_ci(self):
+        protected = loop_merge._protected()
+        admitted = lambda name: loop_merge._admitted(name, protected)
+        for name in ("docs/a.md", "tools/chat_worker_profile.py", "tests/test_chat_worker_profile.py"):
+            self.assertTrue(admitted(name), name)
+        for name in ("tools/loop_merge.py", "tools/review_readiness.py", "tests/test_loop_merge.py",
+                     "tools/pr_scope_effect.py", "tools/reference_seed_provider.py",
+                     "tools/kaep_discovery_reader.py", "tools/task_checkpoint_cursor_transport.py", "tools/bootstrap_token_probe.py", "tools/json.py",
+                     "tools/__init__.py", "tools/diagnostics/a.py", "tests/helpers.py",
+                     ".github/workflows/a.yml", "AGENTS.md", "docs/a.py"):
+            self.assertFalse(admitted(name), name)
 
     def test_the_comparison_follows_main_not_the_pull_requests_old_base(self):
         # pr() still reports the old base; only the ref says where main is now.
