@@ -25,6 +25,58 @@ class GoalContextTests(unittest.TestCase):
             "exclusions": ["Separate offline preview panel"],
         }
 
+    def test_scoped_public_material_ignores_unrelated_head_and_goal_sections(self):
+        from tools import github_issue_trust
+        repo = "kinoko34077/devflow"
+        scope = {"goal_issue": 1416, "sections": [["残件", "D. 対象"]],
+                 "source_paths": ["tools/a.py"]}
+        class Reader:
+            head = "a" * 40
+            body = "## 残件\n### D. 対象\nactual D\n### E. other\nelse"
+            content = "actual source"
+            calls = 0
+            def get_issue(self, repository, number):
+                return {"number": number, "html_url": f"https://github.com/{repo}/issues/{number}",
+                        "url": f"https://api.github.com/repos/{repo}/issues/{number}",
+                        "repository_url": f"https://api.github.com/repos/{repo}",
+                        "state": "open", "body": self.body, "user": {
+                            "id": github_issue_trust.OWNER_ID, "login": github_issue_trust.OWNER_LOGIN},
+                        "author_association": "OWNER"}
+            def get_branch_head(self, repository, branch): return self.head
+            def get_file(self, repository, path, *, ref):
+                self.calls += 1
+                raw = self.content.encode()
+                return {"content": self.content,
+                        "sha": hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()}
+        reader = Reader()
+        def read(prior=None, context="known objective"):
+            return issue_goal_context.observe_public_goal_material(reader, repository=repo,
+                scope=scope, owner_context=context, previous=prior)
+        first, evidence = read()
+        self.assertEqual(evidence["goal"], {"残件 / D. 対象": "actual D"})
+        self.assertFalse(evidence["can_authorize_execution"])
+        self.assertEqual(evidence["other_feedback_coverage"], "UNKNOWN")
+        reader.body += " unrelated progress"
+        same, _ = read(first)
+        self.assertEqual(same["digest"], first["digest"])
+        self.assertEqual(reader.calls, 1)
+        reader.head = "b" * 40
+        unrelated, _ = read(same)
+        self.assertEqual(unrelated["digest"], first["digest"])
+        self.assertEqual(reader.calls, 2)
+        reader.content = "changed actual source"
+        reader.head = "c" * 40
+        changed, _ = read(unrelated)
+        self.assertNotEqual(changed["digest"], first["digest"])
+        reader.body = reader.body.replace("actual D", "new goal")
+        next_goal, _ = read(changed)
+        self.assertNotEqual(next_goal["digest"], changed["digest"])
+        feedback, _ = read(next_goal, "verified new owner context")
+        self.assertNotEqual(feedback["digest"], next_goal["digest"])
+        reader.body = "## other"
+        with self.assertRaises(GoalContextError):
+            read(feedback)
+
     def test_normalize_full_and_roundtrip_preserves_issue(self):
         before = "# Existing Issue\n\n<!-- DEVFLOW_REPOSITORY_ISSUE_METADATA_V1_BEGIN -->\n{}\n<!-- DEVFLOW_REPOSITORY_ISSUE_METADATA_V1_END -->\n"
         body = upsert_goal_context(before, self.full())

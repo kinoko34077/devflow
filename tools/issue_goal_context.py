@@ -303,6 +303,96 @@ def _goal_work_candidate_path(value: object) -> bool:
                     for part in candidate.parts))
 
 
+def normalize_public_material_scope(value):
+    """An opt-in existing owner scope, not a source admission or task grant."""
+    if (type(value) is not dict or set(value) != {"goal_issue", "sections", "source_paths"}
+            or type(value["goal_issue"]) is not int or value["goal_issue"] < 1
+            or type(value["sections"]) is not list or type(value["source_paths"]) is not list
+            or not value["source_paths"] or not all(_goal_work_candidate_path(p) for p in value["source_paths"])
+            or len(set(value["source_paths"])) != len(value["source_paths"])):
+        raise GoalContextError("invalid public material scope")
+    for section in value["sections"]:
+        if (type(section) is not list or not 1 <= len(section) <= 2
+                or any(type(v) is not str or not v.strip() or "\n" in v for v in section)):
+            raise GoalContextError("invalid scoped goal section")
+    if len({tuple(v) for v in value["sections"]}) != len(value["sections"]):
+        raise GoalContextError("duplicate scoped goal section")
+    return {"goal_issue": value["goal_issue"], "sections": value["sections"],
+            "source_paths": sorted(value["source_paths"])}
+
+
+def _material_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                    separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def valid_public_material(value):
+    return (type(value) is dict and set(value) == {"digest", "scope_sha256", "head", "blobs", "observed_only"}
+            and all(type(value[k]) is str and re.fullmatch(r"[0-9a-f]{64}", value[k])
+                    for k in ("digest", "scope_sha256"))
+            and type(value["head"]) is str and re.fullmatch(r"[0-9a-f]{40}", value["head"]) is not None
+            and type(value["blobs"]) is dict and bool(value["blobs"])
+            and all(_goal_work_candidate_path(k) and type(v) is str and re.fullmatch(r"[0-9a-f]{40}", v)
+                    for k, v in value["blobs"].items()) and type(value["observed_only"]) is bool)
+
+
+def observe_public_goal_material(reader, *, repository, scope, owner_context, previous=None):
+    """Scope material; the caller verifies current public repository identity.
+
+    Existing authenticated reader only. Whole main SHA and progress comments
+    are observations, not material. A verified external recipient context can
+    enter through the existing owner_context channel, never a grant. Callers
+    supply only relevant verified actionable context, not status chatter;
+    feedback outside this scope remains unknown.
+    """
+    from tools import github_issue_trust
+    from tools.markdown_sections import iter_heading_sections
+    from tools.devflow_mcp_core import verify_observed_issue_identity
+    scope = normalize_public_material_scope(scope)
+    scope_sha = _material_digest({"repository": repository, "scope": scope, "owner_context": owner_context})
+    issue = reader.get_issue(repository, scope["goal_issue"])
+    verify_observed_issue_identity(issue, repository, scope["goal_issue"])
+    if (not github_issue_trust.is_trusted_issue_author(issue) or issue.get("state") != "open"
+            or type(issue.get("body")) is not str):
+        raise GoalContextError("current owner goal unavailable")
+    body = issue["body"]
+    typed = parse_goal_context(body)
+    if typed is not None:
+        goal = typed
+    else:
+        if not scope["sections"]:
+            raise GoalContextError("untyped goal requires exact sections")
+        goal = {}
+        for section in scope["sections"]:
+            text = body
+            for i, heading in enumerate(section):
+                matches = [v for k, v in iter_heading_sections(text, level=2+i) if k == heading]
+                if len(matches) != 1:
+                    raise GoalContextError("current scoped goal section unavailable")
+                text = matches[0]
+            goal[" / ".join(section)] = text.strip()
+    head = reader.get_branch_head(repository, "main")
+    if (valid_public_material(previous) and previous["scope_sha256"] == scope_sha
+            and previous["head"] == head and set(previous["blobs"]) == set(scope["source_paths"])):
+        blobs = previous["blobs"]
+    else:
+        blobs = {}
+        for path in scope["source_paths"]:
+            value = reader.get_file(repository, path, ref=head)
+            if type(value) is not dict or type(value.get("content")) is not str:
+                raise GoalContextError("current scoped source unavailable")
+            raw = value["content"].encode("utf-8")
+            blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+            if value.get("sha") != blob:
+                raise GoalContextError("current scoped blob identity unavailable")
+            blobs[path] = blob
+    snapshot = {"digest": _material_digest({"scope": scope_sha, "goal": goal, "blobs": blobs}),
+                "scope_sha256": scope_sha, "head": head, "blobs": blobs, "observed_only": True}
+    return snapshot, {"goal_ref": issue["html_url"], "goal": goal, "source_head": head,
+                      "source_blobs": blobs, "other_feedback_coverage": "UNKNOWN",
+                      "can_authorize_execution": False}
+
+
 def normalize_goal_work_proposal(value: object, *, allow_advisory: bool = False) -> dict[str, Any]:
     """Normalize the existing typed candidate, without authorizing its work."""
     if type(value) is not dict:
