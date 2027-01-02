@@ -29,7 +29,9 @@ except ImportError:  # direct stdio script from the tools directory
     from kaep_repository_validation import REPOSITORY
 
 MAX_INBOX_TASKS = 20
-MAX_ISSUE_COMMENTS = 500
+MAX_ISSUE_COMMENTS = 500  # KAEP marker comments per Issue mailbox.
+MAX_STORED_ISSUE_COMMENTS = 2000  # Transport bound: ordinary discussion included.
+MAX_MAILBOX_BODY_BYTES = 4 * 1024 * 1024  # Retained mail, as the shared parser bound.
 KNOWN_REPLY_KINDS = frozenset({"ACK", "ANSWER", "BLOCKED", "ERROR", "RESULT", "REVIEW_FEEDBACK"})
 MAX_TITLE_CHARS = 120
 
@@ -163,6 +165,27 @@ def _trusted_comment_actor(comment: Mapping[str, Any], expected_actor: str) -> b
             and is_trusted_principal(comment))
 
 
+def mail_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only what a mailbox reader decodes; drop ordinary discussion text.
+
+    Malformed body/user values pass through so the parser still rejects them.
+    """
+    item = {name: row[name] for name in ("id", "body", "user") if name in row}
+    if type(item.get("body")) is str and not has_kaep_marker(item["body"]):
+        item["body"] = ""
+    user = item.get("user")
+    if type(user) is dict:
+        item["user"] = {name: user[name] for name in ("id", "login") if name in user}
+    return item
+
+
+def mailbox_over_limit(comments: Sequence[Mapping[str, Any]]) -> bool:
+    """Bound mail separately from ordinary discussion, which is never decoded."""
+    return (len(comments) > MAX_STORED_ISSUE_COMMENTS
+            or sum(has_kaep_marker(c.get("body")) for c in comments)
+            > MAX_ISSUE_COMMENTS)
+
+
 def _issue_messages_for_recipients(
     comments: Sequence[Mapping[str, Any]], *, repository: str,
     issue_number: int, recipients: Sequence[str], expected_actor: str,
@@ -174,7 +197,7 @@ def _issue_messages_for_recipients(
     The trust filter, strict decoder and reply correlation run once regardless
     of the number of requested recipients. This does not grant task authority.
     """
-    if len(comments) > MAX_ISSUE_COMMENTS:
+    if mailbox_over_limit(comments):
         raise InvalidMessage("ISSUE_COMMENTS_LIMIT")
     task_ref = f"{repository}#{issue_number}"
     trusted_actor_ids: set[int] = set()
@@ -405,7 +428,7 @@ def _observe_exact_implementation_original(
         require_open=require_open,
     )
     comments = reader.list_issue_comments(
-        repository, issue_number, max_comments=MAX_ISSUE_COMMENTS)
+        repository, issue_number, max_comments=MAX_STORED_ISSUE_COMMENTS)
     grouped, _ = _issue_messages_for_recipients(
         comments, repository=repository, issue_number=issue_number,
         recipients=(recipient,), expected_actor="kinoko34077",

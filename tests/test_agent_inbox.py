@@ -3,6 +3,7 @@ import json
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from execution_coordinator.model import (
     Claim,
@@ -890,7 +891,7 @@ class AgentWorkspaceProjectionTests(unittest.TestCase):
         rows = [issue_comment(11, root)] + [
             {"id": n + 100, "body": "ordinary discussion",
              "user": {"id": 79015263, "login": OWNER}}
-            for n in range(agent_inbox.MAX_ISSUE_COMMENTS)
+            for n in range(agent_inbox.MAX_STORED_ISSUE_COMMENTS)
         ]
         reader = fixture_reader([task()], comments={(REPO, 21): rows})
         result = devflow_mcp_core.DevflowService(reader).get_agent_workspace(
@@ -2387,8 +2388,56 @@ class AgentInboxProjectionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     agent_inbox.select_task_records(view, **options)
 
+    def test_ordinary_discussion_does_not_consume_the_mail_bound(self):
+        rows = [{"id": i + 1, "body": "prose"}
+                for i in range(agent_inbox.MAX_ISSUE_COMMENTS + 1)]
+        self.assertFalse(agent_inbox.mailbox_over_limit(rows))
+        body = issue_comment(1, message())["body"]
+        self.assertTrue(agent_inbox.mailbox_over_limit(
+            [{**row, "body": body} for row in rows]))
+
+    def test_paginated_reader_keeps_mail_and_drops_discussion_text(self):
+        root = message()
+        user = {"id": 79015263, "login": OWNER}
+        prose = [{"id": n, "body": "長い議論" * 2000, "user": {**user, "type": "User"},
+                  "html_url": "unused"} for n in range(100, 801)]
+
+        def inbox(rows, *, broken_page=None):
+            def transport(url, _headers):
+                page = int(parse_qs(urlsplit(url).query)["page"][0])
+                if page == broken_page:
+                    return {"message": "truncated"}
+                return rows[(page - 1) * 100:page * 100]
+            reader = devflow_mcp_core.GitHubReader(transport=transport)
+            try:
+                read = reader.list_issue_comments(
+                    REPO, 21, max_comments=agent_inbox.MAX_STORED_ISSUE_COMMENTS)
+            except devflow_mcp_core.DevflowMCPError:
+                return None, agent_inbox.build_agent_inbox(
+                    fake_work_view([task()]), recipient="claude-code",
+                    comments_by_issue={}, errors_by_issue={21: "GITHUB_COMMENT_READ_FAILED"})
+            return read, agent_inbox.build_agent_inbox(
+                fake_work_view([task()]), recipient="claude-code",
+                comments_by_issue={21: read})
+
+        real = issue_comment(11, root)
+        read, result = inbox([real] + prose)
+        self.assertEqual(len(read), 702)
+        self.assertEqual([row["body"] for row in read if row["body"]], [real["body"]])
+        self.assertEqual(result, inbox([real])[1])
+
+        # A missing page or an over-budget mailbox is never partial success.
+        self.assertIsNone(inbox([real] + prose, broken_page=5)[0])
+        huge = {**real, "body": real["body"] + "x" * agent_inbox.MAX_MAILBOX_BODY_BYTES}
+        self.assertIsNone(inbox([huge])[0])
+
+        # The real mail limit stops the read once it is proved.
+        mail = [{**real, "id": n} for n in range(1, 801)]
+        self.assertEqual(len(inbox(mail)[0]), 600)
+
     def test_excessive_comment_history_is_unknown(self):
-        rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}} for i in range(501)]
+        rows = [{"id":i+1,"body":"prose","user":{"login":OWNER}}
+                for i in range(agent_inbox.MAX_STORED_ISSUE_COMMENTS + 1)]
         result = agent_inbox.build_agent_inbox(
             fake_work_view([task()]), recipient="claude-code",
             comments_by_issue={21: rows})
