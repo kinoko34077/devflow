@@ -321,12 +321,32 @@ runs only when that text, those files, the scope or the supplied
 - `MATERIAL_UNKNOWN` (exit 1): the material could not be observed, or the last
   record in `codex-<instance>.last-result.json` cannot be matched to the last turn.
 
-A read failure can clear on a later tick. If `MATERIAL_UNKNOWN` stays although
-GitHub reads work and no turn is active, move that `.json` file aside. The next
-tick records a new baseline, and that run can no longer be read with
-`read-result`. With a material scope, an unfinished reservation is not recorded
-as failed by the next tick: the tick returns `UNKNOWN` until it is reconciled as
-under Manual lifecycle.
+`MATERIAL_UNKNOWN` covers different causes, and most of them are meant to hold.
+Find the cause first, and leave the metadata alone while fixing it:
+
+- A failed GitHub read can clear on a later tick.
+- A closed Owner Issue, a `sections` or `source_paths` entry that no longer
+  matches, or an unverifiable identity is fixed in the scope or its source.
+- A later known ordinary terminal is re-baselined by the adapter itself.
+
+Only a record that still cannot be matched to the last turn (for example a
+`PENDING` one) is a reason to set `codex-<instance>.last-result.json` aside:
+
+1. Set the instance to `manual` so that no next run starts, and confirm that no
+   job or process of it is still running. `active: null` read once is not enough.
+2. Match the recorded run ID, generation and outcome with the cycle state and the
+   retained output, and settle any unfinished reservation as under Manual
+   lifecycle. While the effect of that run is unknown, leave the file.
+3. Keep a copy of the metadata and retained output, record the decision in the
+   owning Issue, then move the `.json` file aside.
+4. Restore participation and confirm that the next tick returns
+   `MATERIAL_BASELINE`. It proves nothing about the earlier run, which
+   `read-result` can no longer read, and any usage-limit reset or hold reason in
+   the file is no longer applied.
+
+With a material scope, an unfinished reservation is not recorded as failed by the
+next tick: the tick returns `UNKNOWN` until it is reconciled as under Manual
+lifecycle.
 
 The last successful ordinary turn's final message can be read without a launch:
 
