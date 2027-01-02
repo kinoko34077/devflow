@@ -539,5 +539,69 @@ class GoalContextTests(unittest.TestCase):
                 "url": f"https://github.com/{repository}/issues/{number}", "body": body}
 
 
+class GoalWorkProposalTests(unittest.TestCase):
+    def setUp(self):
+        self.ref = "kinoko34077/devflow#1416"
+        self.url = "https://github.com/kinoko34077/devflow/issues/1416"
+        self.proposal = {
+            "goal_context": {"schema_version": 1, "request": "Fix the shared source contract",
+                             "request_ref": self.url, "parent_goal_ref": self.url,
+                             "success_conditions": ["Typed scope is preserved"],
+                             "fixed_constraints": [], "exclusions": []},
+            "action_identity": {"owner_ref": self.ref, "goal_ref": self.ref,
+                                "action": "shared-contract", "source_scope": ["tools/example.py", "tests/test_example.py"]},
+            "oracle": {"kind": "PYTHON_UNITTEST", "modules": ["tests.test_example"]},
+            "source_evidence": [self.url, self.url + "#issuecomment-123"],
+            "work_requirements": {"intent": "IMPLEMENT", "effect": "SOURCE_ONLY_IMPLEMENT", "difficulty": "LOW"},
+        }
+
+    def render(self, proposal):
+        return issue_goal_context.GOAL_WORK_ORDER_PROPOSAL_PREFIX + json.dumps(proposal)
+
+    def test_existing_typed_candidate_roundtrip(self):
+        normalized = issue_goal_context.normalize_goal_work_proposal(self.proposal)
+        self.assertEqual(normalized["goal_context"], normalize_goal_context(self.proposal["goal_context"]))
+        for k in ("action_identity", "oracle", "source_evidence", "work_requirements"):
+            self.assertEqual(normalized[k], self.proposal[k])
+        self.assertEqual(issue_goal_context.parse_goal_work_proposal("summary\n"+self.render(self.proposal)), normalized)
+        self.assertIsNone(issue_goal_context.parse_goal_work_proposal("summary"))
+
+    def test_no_implicit_advisory_or_execution_kind(self):
+        self.proposal["work_requirements"] = {"intent": "ANALYZE", "effect": "READ_ONLY", "difficulty": "MEDIUM"}
+        with self.assertRaises(GoalContextError):
+            issue_goal_context.normalize_goal_work_proposal(self.proposal)
+        self.assertEqual(issue_goal_context.normalize_goal_work_proposal(self.proposal, allow_advisory=True)["work_requirements"],
+                         self.proposal["work_requirements"])
+        self.proposal["work_requirements"]["effect"] = "SOURCE_ONLY_IMPLEMENT"
+        with self.assertRaises(GoalContextError):
+            issue_goal_context.normalize_goal_work_proposal(self.proposal, allow_advisory=True)
+
+    def test_reject_malformed_duplicate_multiline_and_non_line_marker(self):
+        marker = issue_goal_context.GOAL_WORK_ORDER_PROPOSAL_PREFIX
+        self.assertIsNone(issue_goal_context.parse_goal_work_proposal("prose " + self.render(self.proposal)))
+        for body in (marker + "{bad", marker + "{\n} output", marker + '{"goal_context":1,"goal_context":2}',
+                     self.render(self.proposal)+"\n"+self.render(self.proposal)):
+            with self.subTest(body=body), self.assertRaises(GoalContextError):
+                issue_goal_context.parse_goal_work_proposal(body)
+
+    def test_exact_shape_and_source_path_scope(self):
+        import copy
+        for field, value in (("action_identity", "text"), ("oracle", "text"),
+                             ("source_evidence", "text"), ("work_requirements", ["text"])):
+            invalid = copy.deepcopy(self.proposal); invalid[field] = value
+            with self.subTest(field=field), self.assertRaises(GoalContextError):
+                issue_goal_context.normalize_goal_work_proposal(invalid)
+        for path in ("/abs.py", "../escape.py", "a//b.py", "./x.py", "a\\b.py", "a\x00b.py"):
+            invalid = copy.deepcopy(self.proposal);invalid["action_identity"]["source_scope"] = [path]
+            with self.subTest(path=path), self.assertRaises(GoalContextError):
+                issue_goal_context.normalize_goal_work_proposal(invalid)
+        invalid = copy.deepcopy(self.proposal);invalid["schema_version"] = 1
+        with self.assertRaises(GoalContextError):
+            issue_goal_context.normalize_goal_work_proposal(invalid)
+        invalid = copy.deepcopy(self.proposal);invalid["goal_context"]["request_ref"] = "https://github.com/kinoko34077/devflow/issues/541"
+        with self.assertRaises(GoalContextError):
+            issue_goal_context.normalize_goal_work_proposal(invalid)
+
+
 if __name__ == "__main__":
     unittest.main()
