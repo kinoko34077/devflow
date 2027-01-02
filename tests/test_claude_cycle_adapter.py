@@ -268,7 +268,7 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
         self.assertRegex(self.calls[0][2], local_result_publication._SIGNATURE.pattern[1:-1].replace(
             "Signed", "`Signed"))
         self.assertIn(runner._CYCLE_INSTRUCTIONS["REASSESS"], self.calls[2][2])
-        self.assertIn("CYCLE_HOLD", self.calls[0][2])
+        self.assertIn("in one line above CYCLE_HOLD", self.calls[0][2])
         self.assertIsNone(self.state()["active"])
         self.assertEqual(self.state()["linear_completed"], 1)
         self.assertEqual(self.state()["last"]["outcome"], "IDLE")
