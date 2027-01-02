@@ -198,8 +198,16 @@ def publish(cwd, head, repository, issue, reviewed_head, run=_run):
               "- Different reviewer required: yes\n- Implementer-System: Claude Code\n"
               "- Implementer-Model: unknown\n\nUnattended local commits %s. "
               "Tests were not run by the author; CI runs them.\n\n%s" % (issue, sha, signature)], cwd)
-    return {**result, "verdict": "PUBLISHED", "branch": branch,
-            "pull_request": json.loads(pr)["number"]}
+    number = json.loads(pr)["number"]
+    # A comment on the PR itself is what starts the other system's review.
+    try:
+        run(["gh", "api", "repos/%s/issues/%d/comments" % (repository, number), "-f",
+             "body=@Dot(ChatGPT): #%d の依頼です。head `%s` を独立レビューし、阻害指摘の件数を含む"
+             "正式な COMMENT review を投稿してください。実装は Claude Code(無人ループ)です。\n\n%s"
+             % (issue, sha, signature)], cwd)
+    except RuntimeError:
+        pass  # The PR exists; a lost request must not report a failed publish.
+    return {**result, "verdict": "PUBLISHED", "branch": branch, "pull_request": number}
 
 
 def main(argv=None):

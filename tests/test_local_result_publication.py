@@ -147,6 +147,9 @@ class LocalResultPublicationTests(unittest.TestCase):
             validate_pr_owner_metadata_event(event, "o/r")["status"], "VALID")
         self.assertIn("title=Fix a", calls[1])
         self.assertIn(SIGNED, calls[1][-1])
+        # The other system's review is requested on the PR just opened.
+        self.assertIn("repos/o/r/issues/7/comments", calls[2])
+        self.assertIn(head, calls[2][-1])
 
     def test_unreviewed_head_is_not_pushed(self):
         self.commit({"tools/a.py": "x = 2\n"})
