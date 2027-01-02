@@ -834,6 +834,8 @@ class CodexTickEntryTests(unittest.TestCase):
     def test_a_turn_is_launched_and_recorded(self):
         self.assertEqual(self.run_once("done"), "SUCCESS")
         self.assertEqual(self.calls[0][:3], ["/bin/codex", "exec", "--json"])
+        self.assertIn("in one line above CYCLE_HOLD", self.calls[0][3])
+        self.assertNotIn("\n", self.calls[0][3])
         self.assertEqual(self.run_once("CYCLE_HOLD"), "IDLE")
         self.assertEqual(self.run_once("No eligible task.\nCYCLE_HOLD"), "IDLE")
         retained = (self.state / "codex-codex-main.last-result.jsonl").read_text(encoding="utf-8")
