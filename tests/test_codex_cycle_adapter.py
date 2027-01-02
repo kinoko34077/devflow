@@ -1053,6 +1053,148 @@ class CodexTickEntryTests(unittest.TestCase):
         self.assertEqual(json.loads(out), result)
         self.assertEqual(len(self.calls), 1)
 
+    def test_material_opt_in_baseline_and_changed_source_only(self):
+        from tools import codex_cycle_adapter as adapter
+        scope = {"goal_issue": 1416, "sections": [["残件", "D"]],
+                 "source_paths": ["tools/a.py"]}
+        current = {"digest": "a"*64, "scope_sha256": "b"*64, "head": "c"*40,
+                   "blobs": {"tools/a.py": "d"*40}, "observed_only": True}
+        def observe(*args):
+            return dict(current), {"goal": "known scope", "can_authorize_execution": False}
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            return 0, events("actual read-only advice").decode(), ""
+        def once():
+            return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                launch=launch, material_scope=scope, observe_material=observe)
+        self.assertEqual(once(), "MATERIAL_BASELINE")
+        self.assertEqual(once(), "NO_CHANGED_INPUT")
+        self.assertEqual(self.calls, [])
+        current["head"] = "e"*40
+        self.assertEqual(once(), "NO_CHANGED_INPUT")
+        current["digest"] = "f"*64
+        self.assertEqual(once(), "SUCCESS")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("--sandbox", self.calls[-1])
+        self.assertIn("read-only", self.calls[-1])
+        self.assertIn("Do not write", self.calls[-1][-1])
+        last = self.runner.cycle_command(self.state, "codex-main", "status")["state"]["last"]
+        result = adapter.read_ordinary_result(self.state, "codex-main",
+            run_id=last["run_id"], generation=last["generation"])
+        self.assertEqual(result["final_message"], "actual read-only advice")
+        self.assertEqual(once(), "NO_CHANGED_INPUT")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_material_rebaselines_after_later_ordinary_terminal(self):
+        from tools import codex_cycle_adapter as adapter
+        scope = {"goal_issue": 1416, "sections": [["goal"]], "source_paths": ["a.py"]}
+        material = {"digest": "a"*64, "scope_sha256": "b"*64, "head": "c"*40,
+                    "blobs": {"a.py": "d"*40}, "observed_only": True}
+        def observe(*args):
+            return dict(material), {"can_authorize_execution": False}
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            return 0, events("actual advice").decode(), ""
+        def once():
+            return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                launch=launch, material_scope=scope, observe_material=observe)
+        self.assertEqual(once(), "MATERIAL_BASELINE")
+        for digest, ordinary_outcome, native in (
+                ("e", "FAILURE", events("failed", terminal="turn.failed")),
+                ("f", "IDLE", events("CYCLE_HOLD"))):
+            material["digest"] = digest*64
+            self.assertEqual(once(), "SUCCESS")
+            metadata = self.state / "codex-codex-main.last-result.json"
+            old = runner.load(metadata, None)
+            self.assertEqual(adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                launch=lambda *_: (1 if ordinary_outcome == "FAILURE" else 0,
+                                   native.decode(), "")), ordinary_outcome)
+            self.assertEqual(runner.load(metadata, None), old)
+            count = len(self.calls)
+            material["digest"] = "9"*64
+            self.assertEqual(once(), "MATERIAL_BASELINE")
+            self.assertEqual(once(), "NO_CHANGED_INPUT")
+            self.assertEqual(len(self.calls), count)
+            rebased = runner.load(metadata, None)
+            self.assertEqual(rebased["run_id"], old["run_id"])
+            self.assertTrue(rebased["material"]["observed_only"])
+            # A mismatched pending record is not known terminal provenance.
+            runner.save(metadata, {"run_id": old["run_id"], "generation": old["generation"],
+                                   "outcome": "PENDING", "material": old["material"]})
+            self.assertEqual(once(), "MATERIAL_UNKNOWN")
+            runner.save(metadata, rebased)
+
+    def test_material_chain_only_launches_immediately_for_new_material(self):
+        from tools import codex_cycle_adapter as adapter
+        scope = {"goal_issue": 1416, "sections": [["goal"]], "source_paths": ["a.py"]}
+        material = {"digest": "a"*64, "scope_sha256": "b"*64, "head": "c"*40,
+                    "blobs": {"a.py": "d"*40}, "observed_only": True}
+        def observe(*args):
+            return dict(material), {"can_authorize_execution": False}
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            if len(self.calls) == 1:
+                material["digest"] = "f"*64
+            return 0, events("actual advice").decode(), ""
+        def chain():
+            return adapter.run_cycle(self.state, "codex-main", "/bin/codex", ".",
+                chain_seconds=120, launch=launch, material_scope=scope)
+        with patch.object(adapter, "_observe_ordinary_material", side_effect=observe):
+            self.assertEqual(chain(), "MATERIAL_BASELINE")
+            material["digest"] = "e"*64
+            self.assertEqual(chain(), "NO_CHANGED_INPUT")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_material_consumed_even_if_raw_result_retention_fails(self):
+        from tools import codex_cycle_adapter as adapter
+        scope = {"goal_issue": 1416, "sections": [["goal"]], "source_paths": ["a.py"]}
+        material = {"digest": "a"*64, "scope_sha256": "b"*64, "head": "c"*40,
+                    "blobs": {"a.py": "d"*40}, "observed_only": True}
+        def observe(*args):
+            return dict(material), {"can_authorize_execution": False}
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            return 0, events("actual advice").decode(), ""
+        def once():
+            return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                launch=launch, material_scope=scope, observe_material=observe)
+        self.assertEqual(once(), "MATERIAL_BASELINE")
+        material["digest"] = "e"*64
+        with patch.object(adapter, "_write_retained", side_effect=OSError("retention unavailable")):
+            self.assertEqual(once(), "SUCCESS")
+        self.assertEqual(once(), "NO_CHANGED_INPUT")
+        self.assertEqual(len(self.calls), 1)
+        last = runner.cycle_command(self.state, "codex-main", "status")["state"]["last"]
+        self.assertFalse(adapter.read_ordinary_result(self.state, "codex-main",
+            run_id=last["run_id"], generation=last["generation"])["body_available"])
+
+    def test_material_opt_in_unknown_and_idle_do_not_replay(self):
+        from tools import codex_cycle_adapter as adapter
+        scope = {"goal_issue": 1416, "sections": [["goal"]], "source_paths": ["a.py"]}
+        material = {"digest": "a"*64, "scope_sha256": "b"*64, "head": "c"*40,
+                    "blobs": {"a.py": "d"*40}, "observed_only": True}
+        def observe(*args):
+            return dict(material), {"can_authorize_execution": False}
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            return 0, events("known unchanged purpose\nCYCLE_HOLD").decode(), ""
+        def once(observe_fn=observe):
+            return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                launch=launch, material_scope=scope, observe_material=observe_fn)
+        self.assertEqual(once(), "MATERIAL_BASELINE")
+        material["digest"] = "e"*64
+        self.assertEqual(once(), "IDLE")
+        self.assertEqual(once(), "NO_CHANGED_INPUT")
+        def unknown(*args):
+            raise ValueError("unavailable")
+        self.assertEqual(once(unknown), "MATERIAL_UNKNOWN")
+        state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        self.runner.cycle_command(self.state, "codex-main", "begin", run_id="unproven",
+                                  generation=state["generation"])
+        material["digest"] = "f"*64
+        self.assertEqual(once(), "UNKNOWN")
+        self.assertEqual(len(self.calls), 1)
+
     def test_ordinary_result_never_returns_tool_outputs(self):
         from tools import codex_cycle_adapter as adapter
         def launch(argv, cwd):
