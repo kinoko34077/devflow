@@ -330,7 +330,18 @@ process. Retry only the same verified terminal event on lock contention, not
 the model call. Unknown terminal evidence stays reserved; an explicit hold
 or the existing structured source-replacement no-edit result records idle
 without increasing the linear count. Candidate bytes still require the
-existing independent Oracle/Owner/PR path. After a known terminal, an already
+existing independent Oracle/Owner/PR path.
+
+A reservation that no `codex-cycle` tick recovers (see Fixed job above), such as
+one from the manual lifecycle or a source-once run, is not released by a later
+tick while its terminal stays unknown, for example after its process was stopped
+before `turn.completed`. Whoever operates the host reconciles it: confirm that
+the reserved run's process tree has ended, then record `cycle --event failure`
+once with that run ID and generation. Do not resend the turn or accept its
+output, and record the evidence in the owning Issue. While the process cannot be
+shown to have ended, leave it.
+
+After a known terminal, an already
 authorized caller may select the next distinct eligible task immediately,
 checking mode and existing authorization again; manual/stopped prevent the
 next reservation. No new scheduling, permission, model or paid usage is
