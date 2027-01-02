@@ -862,7 +862,7 @@ def run_cycle(state_dir: Path, instance: str, codex: str, cwd: str, *, chain_sec
     widened = False
     while True:
         status = run_cycle_once(state_dir, instance, codex, cwd, launch=launch)
-        if deadline is None or status not in ("SUCCESS", "IDLE") or time.monotonic() >= deadline:
+        if deadline is None or status not in ("SUCCESS", "IDLE", "FAILURE") or time.monotonic() >= deadline:
             return status
         if status == "SUCCESS":
             # Only linear work renews the wider look: a reassessment that
@@ -871,8 +871,8 @@ def run_cycle(state_dir: Path, instance: str, codex: str, cwd: str, *, chain_sec
                 last = runner.cycle_command(state_dir, instance, "status").get("state", {}).get("last")
                 widened = (last or {}).get("kind") != "LINEAR"
             continue
-        # An idle linear turn gets one wider reassessment. Never alter another
-        # caller's active reservation or repeatedly reassess an idle review.
+        # A held or failed linear turn gets one wider reassessment. Never alter
+        # another caller's reservation or repeatedly reassess.
         if widened:
             return status
         lock = runner.acquire(state_dir / ("codex-" + instance + ".lock"))
@@ -885,11 +885,13 @@ def run_cycle(state_dir: Path, instance: str, codex: str, cwd: str, *, chain_sec
             state = observed["state"]
             last = state.get("last") or {}
             if (state["mode"] != "auto" or state["active"] is not None
-                    or last.get("kind") != "LINEAR" or last.get("outcome") != "IDLE"):
+                    or last.get("kind") != "LINEAR" or last.get("outcome") != status):
                 return status
-            requested = runner.cycle_command(state_dir, instance, "reassess")
-            if requested.get("status") != "REASSESS_REQUESTED":
-                return requested.get("status", "UNKNOWN")
+            # A failure already made the next turn a reassessment.
+            if status == "IDLE":
+                requested = runner.cycle_command(state_dir, instance, "reassess")
+                if requested.get("status") != "REASSESS_REQUESTED":
+                    return requested.get("status", "UNKNOWN")
             widened = True
         finally:
             runner.release(lock)

@@ -829,6 +829,47 @@ class CodexTickEntryTests(unittest.TestCase):
                                            chain_seconds=60, launch=launch), "IDLE")
         self.assertEqual(len(self.calls), 3)
 
+    def test_chain_reassesses_a_failed_linear_turn_once(self):
+        import json
+        from tools import codex_cycle_adapter as adapter
+        # None is a failed turn. A successful reassessment does not widen again.
+        answers = iter((None, "done", None))
+
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            answer = next(answers)
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"}]
+            if answer is None:
+                rows.append({"type": "turn.failed", "error": {"message": "broken"}})
+            else:
+                rows += [{"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
+                         {"type": "turn.completed"}]
+            return int(answer is None), "\n".join(json.dumps(row) for row in rows), ""
+
+        self.assertEqual(adapter.run_cycle(self.state, "codex-main", "/bin/codex", ".",
+                                           chain_seconds=60, launch=launch), "FAILURE")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_chain_does_not_launch_past_a_usage_limit(self):
+        import json
+        from tools import codex_cycle_adapter as adapter
+
+        def launch(argv, cwd):
+            self.calls.append(argv)
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+                    {"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}]
+            return 1, "\n".join(map(json.dumps, rows)), ""
+
+        rate = {"ordinaryUsageAllowed": False, "rateLimits": {
+            "credits": {"hasCredits": False}, "spendControlReached": False,
+            "rateLimitReachedType": None}}
+        with patch.object(adapter, "_probe_native_status", return_value=(rate, None)):
+            self.assertEqual(adapter.run_cycle(self.state, "codex-main", "/bin/codex", ".",
+                                               chain_seconds=60, launch=launch), "LIMITED")
+        self.assertEqual(len(self.calls), 1)
+        state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        self.assertIsNone(state["active"])
+
     def test_chain_respects_stop_before_next_turn(self):
         import json
         from tools import codex_cycle_adapter as adapter
