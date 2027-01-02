@@ -42,6 +42,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import uuid
 
 from tools import local_autorunner as runner
@@ -500,7 +501,8 @@ def approved_auth(claude, cwd):
 
 
 def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, auth_check=approved_auth,
-              model=None, effort=None, allow_devflow_read=False, github_repo=None):
+              model=None, effort=None, allow_devflow_read=False, github_repo=None,
+              chain_seconds=None):
     """Run up to max_runs successive turns and return the last status.
 
     One adapter per instance holds an OS lock for as long as it runs, so a
@@ -528,7 +530,7 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
             # stays BUSY. A release after a known result unlocks every holder.
             os.set_inheritable(lock.fileno(), True)
         status = _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check,
-                             model, effort, allow_devflow_read, github_repo)
+                             model, effort, allow_devflow_read, github_repo, chain_seconds)
         return status
     finally:
         # Unknown or interrupted: only close, so a surviving child keeps it.
@@ -539,10 +541,14 @@ def run_cycle(state_dir, instance, claude, cwd, *, max_runs=1, launch=_launch, a
 
 
 def _run_locked(state_dir, instance, claude, cwd, max_runs, launch, auth_check, model, effort,
-                allow_devflow_read, github_repo):
+                allow_devflow_read, github_repo, chain_seconds=None):
     status = "NOT_STARTED"
+    # No new turn starts after this, so that a timed job can chain turns.
+    deadline = None if chain_seconds is None else time.monotonic() + chain_seconds
     widened = False  # one extra reassessment (hold or failure), until a linear turn succeeds
-    for _ in (itertools.count() if max_runs is None else range(max_runs)):
+    for turn in (itertools.count() if max_runs is None else range(max_runs)):
+        if turn and deadline is not None and time.monotonic() >= deadline:
+            break
         observed = _command(state_dir, instance, "status")
         if observed["status"] != "OBSERVED":
             return observed["status"]
@@ -664,6 +670,9 @@ def main(argv=None):
     limit = p.add_mutually_exclusive_group()
     limit.add_argument("--max-runs", type=int, default=1)
     limit.add_argument("--continuous", action="store_true", help="Continue after each success until stopped or blocked")
+    limit.add_argument("--chain-minutes", type=int,
+                       help="As --continuous, but start no new turn after this many minutes; "
+                            "for a job that has a timeout")
     p.add_argument("--model", help="Full model ID to pin for this instance; requires --effort")
     p.add_argument("--effort", choices=_EFFORTS, help="Effort to pin; requires --model")
     p.add_argument("--allow-devflow-read", action="store_true",
@@ -681,13 +690,15 @@ def main(argv=None):
     state_dir = state_dir.resolve()
     if any((parent / ".git").exists() for parent in (state_dir, *state_dir.parents)):
         p.error("state must be outside Git worktrees")
-    if not Path(args.claude).is_absolute() or not args.cwd.is_dir() or args.max_runs < 1:
-        p.error("invalid --claude, --cwd or --max-runs")
+    if not Path(args.claude).is_absolute() or not args.cwd.is_dir() or args.max_runs < 1 or (
+            args.chain_minutes is not None and args.chain_minutes < 1):
+        p.error("invalid --claude, --cwd, --max-runs or --chain-minutes")
     # Before any turn starts, so that every child is born inside the job.
     if os.name == "nt" and not _bind_children():
         print("children_not_bound=1", file=sys.stderr)
     status = run_cycle(state_dir, args.instance, args.claude, str(args.cwd),
-                       max_runs=None if args.continuous else args.max_runs,
+                       max_runs=None if args.continuous or args.chain_minutes else args.max_runs,
+                       chain_seconds=args.chain_minutes * 60 if args.chain_minutes else None,
                        model=args.model, effort=args.effort,
                        allow_devflow_read=args.allow_devflow_read,
                        github_repo=args.github_repo)

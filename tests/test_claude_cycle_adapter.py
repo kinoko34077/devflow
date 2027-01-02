@@ -223,6 +223,31 @@ class ClaudeCycleAdapterTests(unittest.TestCase):
                 self.assertEqual(adapter.main(args), 0)
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "AUTH_BLOCKED")
 
+    def test_chain_starts_no_turn_after_its_time(self):
+        clock = [0.0]
+
+        def half_a_minute():
+            clock[0] += 30
+            return OK
+
+        with patch.object(adapter.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(self.run_cycle(half_a_minute, half_a_minute, max_runs=None,
+                                            chain_seconds=60), "SUCCESS")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.state()["linear_completed"], 2)
+
+    def test_chain_minutes_cli(self):
+        args = ["--state-dir", str(self.root), "--instance", "claude",
+                "--claude", str(self.root / "claude"), "--cwd", str(self.root)]
+        with patch.object(adapter, "_bind_children", return_value=True), \
+                patch.object(adapter, "run_cycle", return_value="SUCCESS") as run, redirect_stdout(StringIO()):
+            self.assertEqual(adapter.main(args + ["--chain-minutes", "20"]), 0)
+        self.assertIsNone(run.call_args.kwargs["max_runs"])
+        self.assertEqual(run.call_args.kwargs["chain_seconds"], 1200)
+        for extra in (["--chain-minutes", "0"], ["--chain-minutes", "5", "--continuous"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                adapter.main(args + extra)
+
     def test_continuous_runs_immediately_until_stopped(self):
         def stop():
             runner.cycle_command(self.root, "claude", "mode", participation="stopped")
