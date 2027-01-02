@@ -29,6 +29,13 @@ class NativeCodexCycleTests(unittest.TestCase):
     def test_native_terminal_classification(self):
         self.assertEqual(native_outcome(events("work"), 0), "success")
         self.assertEqual(native_outcome(events("CYCLE_HOLD"), 0), "idle")
+        held = "No eligible task.\n`CYCLE_HOLD`"
+        self.assertEqual(native_outcome(events(held), 0), "idle")
+        for advisory in ("advisory_reassessment", "advisory_discovery"):
+            self.assertEqual(native_outcome(events(held), 0, result_raw=held.encode(),
+                                            **{advisory: True}), "idle")
+        self.assertEqual(native_outcome(events("CYCLE_HOLD is not needed here"), 0), "success")
+        self.assertIsNone(native_outcome(events(held), 0, source_replacement=True))
         self.assertEqual(native_outcome(events("error", "turn.failed"), 1), "failure")
         self.assertIsNone(native_outcome(events("work"), 1))
         self.assertIsNone(native_outcome(events("error", "turn.failed"), 0))

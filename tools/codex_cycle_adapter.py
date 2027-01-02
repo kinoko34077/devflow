@@ -98,7 +98,9 @@ def native_outcome(stdout: bytes, returncode: int, *, source_replacement=False,
                 return None
         except UnicodeError:
             return None
-    if final == "CYCLE_HOLD":
+    # A reason written above the marker is no more progress than the marker alone.
+    # A source replacement is a JSON document, so only the bare marker holds it.
+    if final == "CYCLE_HOLD" or (not source_replacement and _held(final)):
         return "idle"
     if source_replacement:
         try:
@@ -733,13 +735,6 @@ _CYCLE_BOUND = "job-"
 _CYCLE_HELD = "held-"
 
 
-def _final_message(raw):
-    """The last agent message of a transcript `native_outcome` has accepted."""
-    rows = (json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip())
-    return [row["item"]["text"] for row in rows if row.get("type") == "item.completed"
-            and row["item"].get("type") == "agent_message"][-1]
-
-
 def _refused_for_usage(retained):
     """Whether the last turn was refused for the account's usage limit."""
     try:
@@ -838,10 +833,6 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             except OSError:
                 pass
             event = native_outcome(raw, returncode, stderr=stderr.encode("utf-8"))
-            # This entry asks for CYCLE_HOLD and may get a reason above it,
-            # which is no more progress than the marker alone.
-            if event == "success" and _held(_final_message(raw)):
-                event = "idle"
         except OSError:
             event = "failure"  # the process never started, so the failure is known
         if event is None:
