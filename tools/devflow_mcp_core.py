@@ -1875,10 +1875,30 @@ class DevflowService:
                 # Retain only selected Inbox mailboxes, not all B6 originals.
                 # Each consumer still validates the successful raw rows.
                 observed_comments[key] = rows
+            # The shared parser bounds this text in UTF-8 bytes and reads only
+            # these fields. Do not spend that bound on \u escapes (which double
+            # Japanese text) or on unused GitHub comment metadata.
+            slim = []
+            for row in rows:
+                item = {name: row[name] for name in ("id", "body", "user") if name in row}
+                user = item.get("user")
+                if type(user) is dict:
+                    item["user"] = {
+                        name: user[name] for name in ("id", "login") if name in user
+                    }
+                slim.append(item)
             pages = [
-                rows[i:i + 100] for i in range(0, len(rows), 100)
+                slim[i:i + 100] for i in range(0, len(slim), 100)
             ] or [[]]
-            return json.dumps(pages, ensure_ascii=True, separators=(",", ":"))
+            text = json.dumps(pages, ensure_ascii=False, separators=(",", ":"))
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                # A lone surrogate is an invalid source, isolated like any other.
+                raise kaep_live_delta_view.InvalidMessage(
+                    "SOURCE_READ_UNAVAILABLE"
+                ) from exc
+            return text
 
         def original_issue(repo: str, number: int) -> dict[str, Any]:
             try:
