@@ -327,6 +327,15 @@ class AuthorizedNativeCallerTests(unittest.TestCase):
             advisory_reassessment=advisory_reassessment, advisory_discovery=advisory_discovery,
             disabled_mcp_servers=disabled_mcp_servers)
 
+    def test_ordinary_quota_status_probe_does_not_list_models(self):
+        from tools import codex_cycle_adapter as adapter
+        self.settings("idle", ordinary=False)
+        rate, models = adapter._probe_native_status(str(self.codex), self.root, rate_only=True)
+        self.assertIs(rate["ordinaryUsageAllowed"], False)
+        self.assertIsNone(models)
+        self.assertEqual((self.root / "rpc.txt").read_text().splitlines(),
+                         ["initialize", "account/rateLimits/read"])
+
     def retained(self, run_id, result, *, advisory=True, discovery=False):
         return read_retained_native_terminal(
             self.state, run_id=run_id, generation=result["generation"],
@@ -922,15 +931,93 @@ class CodexTickEntryTests(unittest.TestCase):
             return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
                                           launch=limited, probe=lambda codex, cwd: (rate, None))
 
-        self.assertEqual(once(), "FAILURE")
+        self.assertEqual(once(), "LIMITED")
         self.assertEqual(once(), "LIMITED")
         rate["ordinaryUsageAllowed"] = True
         rate["rateLimits"]["credits"]["hasCredits"] = True  # would be paid use
         self.assertEqual(once(), "LIMITED")
         self.assertEqual(len(self.calls), 1)
         rate["rateLimits"]["credits"]["hasCredits"] = False
-        self.assertEqual(once(), "FAILURE")
+        self.assertEqual(once(), "LIMITED")
         self.assertEqual(len(self.calls), 2)
+
+    def test_native_quota_reset_skips_polling_and_resumes_on_verified_status(self):
+        from tools import codex_cycle_adapter as adapter
+        rate = {"ordinaryUsageAllowed": False, "rateLimits": {
+            "credits": {"hasCredits": False}, "spendControlReached": False,
+            "rateLimitReachedType": "rate_limit_reached",
+            "primary": {"usedPercent": 100, "resetsAt": 200},
+            "secondary": {"usedPercent": 100, "resetsAt": 220}}}
+        def limited(argv, cwd):
+            self.calls.append(argv)
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+                    {"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}]
+            return 1, "\n".join(map(json.dumps, rows)), ""
+        probe = unittest.mock.Mock(return_value=(rate, None))
+        def once(now):
+            with patch.object(adapter.time, "time", return_value=now):
+                return adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                                              launch=limited, probe=probe)
+        self.assertEqual(once(100), "LIMITED")
+        self.assertEqual(probe.call_count, 0)
+        initial = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        self.assertEqual(once(103), "LIMITED")
+        self.assertEqual(probe.call_count, 1)
+        metadata = self.state / "codex-codex-main.last-result.json"
+        receipt = json.loads(metadata.read_text())
+        self.assertEqual(receipt["run_id"], initial["last"]["run_id"])
+        self.assertEqual(receipt["generation"], initial["last"]["generation"])
+        raw = self.state / "codex-codex-main.last-result.jsonl"
+        self.assertEqual(receipt["stdout_sha256"], hashlib.sha256(raw.read_bytes()).hexdigest())
+        self.assertEqual(receipt["reset_at"], 220)
+        self.assertEqual(once(219), "LIMITED")
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(self.runner.cycle_command(self.state, "codex-main", "status")["state"], initial)
+        # Timestamp alone cannot authorize a model, even when ordinary use is
+        # available: the existing additional-credit restriction still applies.
+        rate["ordinaryUsageAllowed"] = True
+        rate["rateLimits"]["rateLimitReachedType"] = None
+        rate["rateLimits"]["credits"]["hasCredits"] = True
+        self.assertEqual(once(220), "LIMITED")
+        self.assertEqual(len(self.calls), 1)
+        rate["rateLimits"]["credits"]["hasCredits"] = False
+        with patch.object(adapter.time, "time", return_value=221), patch.object(
+                adapter, "_probe_native_status", return_value=(rate, None)) as default_probe:
+            self.assertEqual(self.run_once("done"), "SUCCESS")
+            default_probe.assert_called_once_with("/bin/codex", Path("."), rate_only=True)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_retention_failure_after_quota_refusal_localizes_manual_hold(self):
+        from tools import codex_cycle_adapter as adapter
+        def limited(argv, cwd):
+            self.calls.append(argv)
+            rows = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+                    {"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}]
+            return 1, "\n".join(map(json.dumps, rows)), ""
+        with patch.object(adapter, "_write_retained", side_effect=OSError("disk")):
+            self.assertEqual(adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                                                    launch=limited), "LIMITED")
+        state = self.runner.cycle_command(self.state, "codex-main", "status")["state"]
+        self.assertEqual(state["mode"], "manual")
+        self.assertIsNone(state["active"])
+        with patch.object(adapter, "_probe_native_status") as probe:
+            self.assertEqual(adapter.run_cycle_once(self.state, "codex-main", "/bin/codex", ".",
+                                                    launch=limited), "PAUSED")
+            probe.assert_not_called()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_old_or_mismatched_quota_receipt_cannot_defer_current_status(self):
+        from tools import codex_cycle_adapter as adapter
+        raw = self.state / "codex-codex-main.last-result.jsonl"
+        meta = self.state / "codex-codex-main.last-result.json"
+        raw.write_text(json.dumps({"type": "turn.failed", "error": {"message": "usage limit"}}))
+        meta.write_text(json.dumps({"run_id": "old", "generation": 1,
+                                    "stdout_sha256": hashlib.sha256(raw.read_bytes()).hexdigest(),
+                                    "reset_at": 999}))
+        self.assertEqual(adapter._prior_usage_evidence(
+            raw, meta, {"run_id": "new", "generation": 2}), (True, None))
+        self.assertEqual(adapter._prior_usage_evidence(
+            raw, meta, {"run_id": "old", "generation": 1})[1]["reset_at"], 999)
 
     def test_the_next_turn_is_told_of_a_hold(self):
         from tools.claude_cycle_adapter import _AFTER_HOLD

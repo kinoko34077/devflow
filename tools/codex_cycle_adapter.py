@@ -225,7 +225,7 @@ def _tool_config_isolated(result):
     return True
 
 
-def _probe_native_status(codex: str, cwd: Path, *, isolation_args=None):
+def _probe_native_status(codex: str, cwd: Path, *, isolation_args=None, rate_only=False):
     """Observe the existing local Codex account/model using status-only RPCs."""
     try:
         process = subprocess.Popen(
@@ -306,6 +306,8 @@ def _probe_native_status(codex: str, cwd: Path, *, isolation_args=None):
         if isinstance(rate, _StatusFailure):
             # This missing prerequisite already blocks the caller; a model
             # listing cannot change that result. No extra request or retry.
+            return rate, None
+        if rate_only:
             return rate, None
         models = request(3 + offset, "model/list", {"limit": 100, "includeHidden": False})
         return rate, models
@@ -735,14 +737,72 @@ _CYCLE_BOUND = "job-"
 _CYCLE_HELD = "held-"
 
 
-def _refused_for_usage(retained):
-    """Whether the last turn was refused for the account's usage limit."""
+def _usage_refusal(raw):
+    """The native refusal is not inferred from a generic CLI error."""
     try:
-        last = json.loads(retained.read_bytes().decode("utf-8").strip().splitlines()[-1])
-    except (OSError, UnicodeError, ValueError, IndexError, RecursionError):
+        last = json.loads(raw.decode("utf-8").strip().splitlines()[-1])
+    except (UnicodeError, ValueError, IndexError, RecursionError):
         return False
     return (type(last) is dict and last.get("type") == "turn.failed"
             and "usage limit" in json.dumps(last.get("error")).lower())
+
+
+def _prior_usage_evidence(retained, metadata, last):
+    """Keep the existing raw JSONL intact; bind its quota observation to a run."""
+    try:
+        raw = retained.read_bytes()
+    except OSError:
+        return False, None
+    if not _usage_refusal(raw):
+        return False, None
+    try:
+        receipt = runner.load(metadata, None)
+        if (type(receipt) is dict
+                and set(receipt) == {"run_id", "generation", "stdout_sha256", "reset_at"}
+                and receipt["run_id"] == last.get("run_id")
+                and type(receipt["generation"]) is int
+                and receipt["generation"] == last.get("generation")
+                and receipt["stdout_sha256"] == hashlib.sha256(raw).hexdigest()
+                and (receipt["reset_at"] is None or type(receipt["reset_at"]) is int)):
+            return True, receipt
+    except (OSError, ValueError, TypeError):
+        pass
+    # Older retained results may lack a run binding. Keep the existing
+    # conservative status-only recovery, not an inferred reset timestamp.
+    return True, None
+
+
+def _usage_reset_at(observation, now):
+    """Use an explicit future reset of the provider's exhausted windows only.
+
+    The human-readable refusal omits its timezone. Do not infer it, invent a
+    delay, or treat the timestamp as permission to use paid or denied models.
+    """
+    if type(observation) is not tuple or type(observation[0]) is not dict:
+        return None
+    rate = observation[0]
+    limits = rate.get("rateLimits")
+    if (rate.get("ordinaryUsageAllowed") is not False or type(limits) is not dict
+            or type(limits.get("credits")) is not dict
+            or limits["credits"].get("hasCredits") is not False
+            or limits.get("spendControlReached") is not False
+            or limits.get("rateLimitReachedType") is None):
+        return None
+    resets = []
+    for field in ("primary", "secondary"):
+        window = limits.get(field)
+        if window is None:
+            continue
+        if type(window) is not dict or type(window.get("usedPercent")) not in (int, float):
+            return None
+        if not 0 <= window["usedPercent"] <= 100:
+            return None
+        if window["usedPercent"] == 100:
+            reset = window.get("resetsAt")
+            if type(reset) is not int or reset <= now:
+                return None
+            resets.append(reset)
+    return max(resets) if resets else None
 
 
 def _usage_recovered(observation):
@@ -801,11 +861,28 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             status = "PAUSED"
             return status
         retained = state_dir / ("codex-" + instance + ".last-result.jsonl")
-        if ((observed["state"]["last"] or {}).get("outcome") == "FAILURE"
-                and _refused_for_usage(retained)
-                and not _usage_recovered((probe or _probe_native_status)(codex, Path(cwd)))):
-            status = "LIMITED"  # no model call, nothing reserved; a later tick checks again
-            return status
+        metadata = state_dir / ("codex-" + instance + ".last-result.json")
+        last = observed["state"]["last"] or {}
+        if last.get("outcome") == "FAILURE":
+            limited, receipt = _prior_usage_evidence(retained, metadata, last)
+            if limited:
+                reset = receipt["reset_at"] if receipt is not None else None
+                if reset is not None and time.time() < reset:
+                    status = "LIMITED"
+                    return status
+                observation = (probe(codex, Path(cwd)) if probe is not None else
+                               _probe_native_status(codex, Path(cwd), rate_only=True))
+                if not _usage_recovered(observation):
+                    if receipt is not None:
+                        reset = _usage_reset_at(observation, time.time())
+                        if reset is not None and reset != receipt["reset_at"]:
+                            try:
+                                runner.save(metadata, {**receipt, "reset_at": reset})
+                            except OSError:
+                                # The retained native refusal still prevents model use.
+                                pass
+                    status = "LIMITED"
+                    return status
         if os.name != "nt":
             mark = _CYCLE_HELD
         else:
@@ -822,23 +899,39 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
         after = {"FAILURE": _AFTER_FAILURE, "IDLE": _AFTER_HOLD}.get(previous, "")
         instruction = reserved["instruction"] + _IDLE_INSTRUCTION + after + (
             " End every commit message with the line `Signed: Codex " + instance + " " + run_id + "`.")
+        limited = retained_ok = False
+        generation = reserved["state"]["active"]["generation"]
         try:
             returncode, stdout, stderr = (launch or _launch)([codex, "exec", "--json", instruction], cwd)
             raw = stdout.encode("utf-8")
+            event = native_outcome(raw, returncode, stderr=stderr.encode("utf-8"))
+            limited = event == "failure" and _usage_refusal(raw)
             try:
                 retained.unlink(missing_ok=True)  # the writer only creates
                 _write_retained(retained, raw)
+                if limited:
+                    runner.save(metadata, {"run_id": run_id, "generation": generation,
+                                           "stdout_sha256": hashlib.sha256(raw).hexdigest(),
+                                           "reset_at": None})
+                retained_ok = True
             except OSError:
                 pass
-            event = native_outcome(raw, returncode, stderr=stderr.encode("utf-8"))
         except OSError:
             event = "failure"  # the process never started, so the failure is known
         if event is None:
             status = "UNKNOWN"
             return status
-        recorded = command(state_dir, instance, event, run_id=run_id,
-                           generation=reserved["state"]["active"]["generation"])
+        recorded = command(state_dir, instance, event, run_id=run_id, generation=generation)
         status = event.upper() if recorded["status"] == "RECORDED" else "UNKNOWN"
+        if limited and status == "FAILURE":
+            # Just like Claude, do not silently auto-retry a confirmed quota
+            # refusal if its durable evidence could not be saved.
+            if not retained_ok and recorded["state"]["mode"] == "auto":
+                paused = command(state_dir, instance, "mode", participation="manual")
+                if paused["status"] != "MODE_SET":
+                    status = "UNKNOWN"
+                    return status
+            status = "LIMITED"
         return status
     finally:
         # Unknown or interrupted: only close, so a surviving child keeps it.

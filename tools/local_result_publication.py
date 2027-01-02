@@ -156,7 +156,8 @@ def _request_review(cwd, repository, issue, number, sha, signature, run):
     """
     if (repository, issue) != ("kinoko34077/devflow", 541):
         return "NOT_ATTEMPTED"
-    body = ("@Dot(ChatGPT)宛のレビュー依頼です。#541 の正規依頼: この PR の head `%s` を独立レビューし、"
+    # No "@": GitHub would notify whoever owns that login; Dot is not a GitHub user.
+    body = ("Dot(ChatGPT)宛のレビュー依頼です。#541 の正規依頼: この PR の head `%s` を独立レビューし、"
             "阻害指摘の件数を含む正式な COMMENT review を投稿してください。実装は Claude Code(無人ループ)です。"
             "\n\n%s" % (sha, signature))
     try:
