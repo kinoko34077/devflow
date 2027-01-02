@@ -725,8 +725,11 @@ def run_authorized_source_once(
 
 
 _CYCLE_PREFIX = "codex-adapter-"
-# A run reserved while its process tree was bound to the adapter (Windows).
+# Runs whose end a free lock proves: the process tree was bound to the adapter
+# (Windows), or the child inherited the lock and it was never force-released
+# (POSIX). Reservations without these marks are left for an operator.
 _CYCLE_BOUND = "job-"
+_CYCLE_HELD = "held-"
 
 
 def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, launch=None):
@@ -755,7 +758,7 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
             return status
         active = observed["state"]["active"]
         if active is not None:
-            ended = _CYCLE_PREFIX if os.name != "nt" else _CYCLE_PREFIX + _CYCLE_BOUND
+            ended = _CYCLE_PREFIX + (_CYCLE_BOUND if os.name == "nt" else _CYCLE_HELD)
             if not active["run_id"].startswith(ended):
                 status = "BUSY"
                 return status
@@ -767,8 +770,11 @@ def run_cycle_once(state_dir: Path, instance: str, codex: str, cwd: str, *, laun
         if observed["state"]["mode"] != "auto":
             status = "PAUSED"
             return status
-        run_id = (_CYCLE_PREFIX + (_CYCLE_BOUND if claude_adapter._job is not None else "")
-                  + uuid.uuid4().hex)
+        if os.name != "nt":
+            mark = _CYCLE_HELD
+        else:
+            mark = _CYCLE_BOUND if claude_adapter._job is not None else ""
+        run_id = _CYCLE_PREFIX + mark + uuid.uuid4().hex
         reserved = command(state_dir, instance, "begin", run_id=run_id,
                            generation=observed["state"]["generation"])
         if reserved["status"] != "RESERVED":

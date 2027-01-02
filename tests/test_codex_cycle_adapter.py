@@ -818,9 +818,14 @@ class CodexTickEntryTests(unittest.TestCase):
         self.assertEqual(self.run_once(), "BUSY")
         self.assertEqual(self.calls, [])
 
-    def test_a_reservation_made_by_someone_else_is_left_alone(self):
-        generation = self.runner.cycle_command(self.state, "codex-main", "status")["state"]["generation"]
-        self.runner.cycle_command(self.state, "codex-main", "begin", run_id="manual-1",
-                                  generation=generation)
-        self.assertEqual(self.run_once(), "BUSY")
-        self.assertEqual(self.calls, [])
+    def test_a_reservation_this_entry_cannot_prove_over_is_left_alone(self):
+        # A manual run, and one from before the lock was inherited.
+        for instance, run_id in (("codex-main", "manual-1"), ("codex-old", "codex-adapter-abc")):
+            observed = self.runner.cycle_command(self.state, instance, "mode", participation="auto")
+            generation = observed["state"]["generation"]
+            self.runner.cycle_command(self.state, instance, "begin", run_id=run_id,
+                                      generation=generation)
+        from tools import codex_cycle_adapter as adapter
+        for instance in ("codex-main", "codex-old"):
+            self.assertEqual(adapter.run_cycle_once(
+                self.state, instance, "/bin/codex", ".", launch=lambda *a: self.fail("launched")), "BUSY")
