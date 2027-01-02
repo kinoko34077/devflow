@@ -298,7 +298,9 @@ def _goal_work_candidate_path(value: object) -> bool:
         return False
     candidate = PurePosixPath(value)
     return (bool(candidate.parts) and not candidate.is_absolute() and str(candidate) == value
-            and all(part not in (".", "..", "") for part in candidate.parts))
+            # Git metadata is never tracked source, whatever the consumer checks later.
+            and all(part not in (".", "..", "") and part.casefold() != ".git"
+                    for part in candidate.parts))
 
 
 def normalize_goal_work_proposal(value: object, *, allow_advisory: bool = False) -> dict[str, Any]:

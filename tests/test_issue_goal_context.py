@@ -591,7 +591,8 @@ class GoalWorkProposalTests(unittest.TestCase):
             invalid = copy.deepcopy(self.proposal); invalid[field] = value
             with self.subTest(field=field), self.assertRaises(GoalContextError):
                 issue_goal_context.normalize_goal_work_proposal(invalid)
-        for path in (".", "/abs.py", "../escape.py", "a//b.py", "./x.py", "a\\b.py", "a\x00b.py"):
+        for path in (".", "/abs.py", "../escape.py", "a//b.py", "./x.py", "a\\b.py", "a\x00b.py",
+                     ".git", ".git/config", "sub/.GIT/hooks/pre-commit"):
             invalid = copy.deepcopy(self.proposal);invalid["action_identity"]["source_scope"] = [path]
             with self.subTest(path=path), self.assertRaises(GoalContextError):
                 issue_goal_context.normalize_goal_work_proposal(invalid)
